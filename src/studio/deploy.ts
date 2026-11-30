@@ -231,10 +231,12 @@ async function patchCodec(installation: DshInstall | undefined): Promise<PatchCo
   }
 }
 
-function optionalFile(path: string): Buffer | undefined {
+function optionalFile(path: string, kind: 'profile' | 'bundle' = 'profile'): Buffer | undefined {
   const stat = lstatSync(path, noEntry)
   if (!stat) return
-  if (!stat.isFile() || stat.nlink !== 1 || stat.size > 4 * 1024 * 1024) throw new Error('Profile configuration must be a regular file')
+  if (!stat.isFile() || stat.nlink < 1 || (kind === 'profile' && stat.nlink !== 1) || stat.size > 4 * 1024 * 1024) {
+    throw new Error(kind === 'profile' ? 'Profile configuration must be a regular file' : 'Installed agent-studio bundle patch must be a regular file no larger than 4 MiB')
+  }
   return readFileSync(path)
 }
 
@@ -323,7 +325,8 @@ function installedStudioPatches(profileDir: string, install: DshInstall | undefi
     if (typeof value !== 'string') return []
     const file = resolve(root, value)
     if (!within(root, file) || realpathSync(file) !== file) throw new Error('Installed agent-studio bundle patch must be inside its package')
-    return codec.parse(optionalFile(file)?.toString('utf8') ?? '')
+    // 安装补丁只读解析；pnpm 可以把包文件硬链接到内容仓库，不能把它视同待写入的 profile 文件。
+    return codec.parse(optionalFile(file, 'bundle')?.toString('utf8') ?? '')
   })
 }
 

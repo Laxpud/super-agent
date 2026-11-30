@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync,
+import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync,
   rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
@@ -187,6 +187,32 @@ it('accepts Ubuntu-style group-writable profiles only behind an owner-only direc
   chmodSync(f.profileDir, 0o775)
   await expect(bootstrapStudio({ ...f.options, installRoot }, { build: f.build })).resolves.toMatchObject({ dryRun: false })
   expect(mode(installRoot)).toBe(0o700)
+})
+
+it('reads hardlinked pnpm bundle patches without accepting hardlinked profile configuration', async () => {
+  const f = fixture(), bundle = privateDir(join(f.profileDir, 'node_modules', 'agent-studio'))
+  const stored = join(privateDir(join(f.dir, 'pnpm-store')), 'bundle-patch'), patch = join(bundle, 'cordis.patch.yml')
+  privateFile(join(bundle, 'package.json'), JSON.stringify({ name: 'agent-studio', dsh: { bundle: { patch: './cordis.patch.yml' } } }))
+  const installedPatch = `- insert:\n    - id: agent-studio-managed-worker\n      name: ./studio-web/index.js\n      config: {stateDir: ${f.stateDir}}\n`
+  privateFile(stored, installedPatch); chmodSync(stored, 0o664); linkSync(stored, patch)
+  expect(lstatSync(patch).nlink).toBe(2)
+  privateFile(f.patchPath, '[]\n')
+  const args = ['--profile', f.profile, '--dsh-home', f.dshHome]
+  const status = () => cli(f, ['status', ...args, '--json'])
+  const dryRun = () => cli(f, ['bootstrap', ...args, '--install-root', f.installRoot, '--dsh-bin', f.options.dshBin, '--dry-run'])
+  for (const run of [status, dryRun]) {
+    const result = await run()
+    expect(result.code, result.stderr).toBe(0)
+    expect(JSON.parse(result.stdout)).toMatchObject({ npmBundleDetected: true, stateDir: f.stateDir })
+  }
+  expect(readFileSync(stored, 'utf8')).toBe(installedPatch)
+  const homePatch = join(f.dshHome, 'cordis.patch.yml'), extraLink = join(f.dir, 'profile-alias')
+  privateFile(homePatch, '[]\n')
+  for (const path of [f.patchPath, f.packagePath, homePatch]) {
+    linkSync(path, extraLink)
+    try { expect(await status()).toMatchObject({ code: 1, stderr: expect.stringContaining('Profile configuration must be a regular file') }) }
+    finally { rmSync(extraLink) }
+  }
 })
 
 it('takes over a profile, retains unrelated YAML expressions and creates a mode-restricted SQLite backup', async () => {
