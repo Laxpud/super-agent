@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { appendFileSync, closeSync, cpSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { computeReleaseManifest, RELEASE_ASSETS, verifyStudioClientBuild } from './build-info.ts'
+import { appendFileSync, closeSync, cpSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { BUILD_ID_PATTERN, computeReleaseManifest, RELEASE_ASSETS, verifyStudioClientBuild } from './build-info.ts'
 import { tryLocalFileLock } from './local-process.ts'
 import type { StudioSelfUpdateFailureCode, StudioSelfUpdatePhase, StudioSelfUpdateRecord } from './protocol.ts'
 import { updateRecordView } from './self-update-ledger.ts'
@@ -93,19 +93,25 @@ export function privateDirectory(path: string): string {
   return canonicalDirectory(path, true)
 }
 
-export function releaseTarget(installRoot: string): string {
-  canonicalDirectory(installRoot, true)
-  canonicalDirectory(join(installRoot, 'releases'), true)
-  const pointer = join(installRoot, 'current')
-  if (!lstatSync(pointer).isSymbolicLink()) throw new Error('Studio current must be a symbolic link')
-  const target = realpathSync(pointer)
-  if (!within(join(installRoot, 'releases'), target) || target === join(installRoot, 'releases')) throw new Error('Studio current leaves managed releases')
+/** 发布只允许引用 releases 中的物理直接子目录，不能经链接、嵌套目录或相对路径别名绕行。 */
+export function directReleaseDirectory(installRoot: string, target: string): string {
+  const root = canonicalDirectory(join(installRoot, 'releases'), true)
+  if (dirname(target) !== root || !BUILD_ID_PATTERN.test(relative(root, target))) throw new Error('Studio release must be a direct child of releases')
   return canonicalDirectory(target, true)
 }
 
+export function releaseTarget(installRoot: string): string {
+  canonicalDirectory(installRoot, true)
+  const pointer = join(installRoot, 'current')
+  if (!lstatSync(pointer).isSymbolicLink()) throw new Error('Studio current must be a symbolic link')
+  const link = readlinkSync(pointer), target = resolve(installRoot, link)
+  if (link !== target && link !== relative(installRoot, target)) throw new Error('Studio current must directly name a canonical release')
+  return directReleaseDirectory(installRoot, target)
+}
+
 export function switchRelease(installRoot: string, target: string, previous: string): void {
-  if (releaseTarget(installRoot) !== previous || !within(join(installRoot, 'releases'), canonicalDirectory(target, true))
-    || target === join(installRoot, 'releases')) throw new Error('Studio release pointer changed')
+  if (releaseTarget(installRoot) !== previous) throw new Error('Studio release pointer changed')
+  directReleaseDirectory(installRoot, target)
   const temporary = join(installRoot, `.current-${randomUUID()}`)
   symlinkSync(relative(installRoot, target), temporary, 'dir')
   renameSync(temporary, join(installRoot, 'current'))

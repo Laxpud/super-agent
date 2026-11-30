@@ -85,8 +85,15 @@ function fixture() {
   // 模拟仓库 pnpm 布局，同时保留真实三方依赖树供部署复制，测试时不访问注册表。
   symlinkSync(join(root, 'node_modules'), join(repo, 'node_modules'), 'dir')
   const shortSha = gitFixture(repo)
-  const script = join(dir, 'dsh-fixture.mjs')
+  const dshInstall = privateDir(join(dir, 'node_modules', '@deepseek-ai', 'dsh'))
+  const script = join(privateDir(join(dshInstall, 'lib')), 'bin.js')
+  privateFile(join(dshInstall, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.2-rc.5', type: 'module', bin: { dsh: 'lib/bin.js' } }))
   privateFile(script, '#!/usr/bin/env node\n'); chmodSync(script, 0o700)
+  for (const name of ['dsh-host-webserver', 'dsh-llm', 'dsh-session', 'schemastery']) {
+    const peer = privateDir(join(dshInstall, 'node_modules', '@deepseek-ai', name))
+    privateFile(join(peer, 'package.json'), JSON.stringify({ name: `@deepseek-ai/${name}`, type: 'module', main: './index.js' }))
+    privateFile(join(peer, 'index.js'), 'export {}\n')
+  }
   const patchText = `- id: webserver
   config:
     host: 127.0.0.1
@@ -110,9 +117,11 @@ function fixture() {
 ${retired.map(key => `    ${key}: {obsolete: true}`).join('\n')}
 `
   privateFile(patchPath, patchText)
-  privateFile(join(profileDir, 'package.json'), JSON.stringify({ dependencies: { 'agent-studio': '0.1.0' } }))
-  const options = { repo, profile, dshHome, installRoot, dshBin: script, nodeBin: process.execPath, port: 32017, skipCheck: true }
-  return { dir, repo, shortSha, dshHome, profile, profileDir, stateDir, installRoot, patchText, patchPath, db, build, options }
+  const packagePath = join(profileDir, 'package.json')
+  const packageText = JSON.stringify({ dependencies: { 'agent-studio': '0.1.0', 'other-bundle': '^1.0.0' }, dsh: { profile: { bundles: ['other-bundle', 'agent-studio'] } } })
+  privateFile(packagePath, packageText)
+  const options = { repo, profile, dshHome, installRoot, dshBin: script, nodeBin: process.execPath, port: 32017, skipCheck: true, removeBundle: true }
+  return { dir, repo, shortSha, dshHome, dshInstall, profile, profileDir, stateDir, installRoot, patchText, patchPath, packagePath, packageText, db, build, options }
 }
 
 function cli(f: ReturnType<typeof fixture>, args: string[]) {
@@ -125,8 +134,11 @@ it('plans a no-write bootstrap and rejects unsupported options or overlapping co
   const f = fixture()
   const before = readdirSync(f.dir).sort()
   const result = await bootstrapStudio({ ...f.options, dryRun: true }, { build: f.build })
-  expect(result).toMatchObject({ dryRun: true, stateDir: f.stateDir, existingHost: false, selfUpdate: { installRoot: f.installRoot, healthTimeoutMs: 30_000 } })
-  expect(JSON.stringify(result)).not.toContain(feishuSecret)
+  expect(result).toMatchObject({ dryRun: true, stateDir: f.stateDir, existingHost: false, npmBundleDetected: true, npmBundleRemovalPlanned: true,
+    selfUpdate: { installRoot: f.installRoot, healthTimeoutMs: 30_000,
+      reload: { nodeVersion: process.version, dshVersion: '0.2.2-rc.5', profile: f.profile, port: 32017, host: '127.0.0.1', configured: true } } })
+  expect(JSON.stringify(result)).not.toMatch(/secret-that|reloadCommand|node_modules/u)
+  expect(readFileSync(f.packagePath, 'utf8')).toBe(f.packageText)
   expect(readFileSync(f.patchPath, 'utf8')).toBe(f.patchText)
   expect(readdirSync(f.dir).sort()).toEqual(before)
   expect(readdirSync(f.stateDir)).toEqual([])
@@ -139,10 +151,19 @@ it('plans a no-write bootstrap and rejects unsupported options or overlapping co
   for (const port of [0, 65_536, 1.25, Number.NaN]) await expect(bootstrapStudio({ ...f.options, port, dryRun: true })).rejects.toThrow(/Port/u)
   await expect(bootstrapStudio({ ...f.options, profile: 'absent', dryRun: true })).rejects.toThrow(/does not exist/u)
   await expect(bootstrapStudio({ ...f.options, stateDir: 'relative', dryRun: true })).rejects.toThrow(/absolute/u)
+  await expect(bootstrapStudio({ ...f.options, stateDir: join(f.profileDir, 'state'), dryRun: true })).rejects.toThrow(/must not overlap the DSH profile/u)
   const shim = join(f.dir, 'dsh-shim.js')
   privateFile(shim, '#!/bin/sh\nexit 0\n'); chmodSync(shim, 0o700)
   await expect(bootstrapStudio({ ...f.options, dshBin: shim, dryRun: true })).rejects.toThrow(/not a wrapper/u)
   await expect(bootstrapStudio({ ...f.options, nodeBin: shim, dryRun: true })).rejects.toThrow(/not a wrapper/u)
+  const arbitrary = join(f.dir, 'arbitrary-entry.js')
+  privateFile(arbitrary, '#!/usr/bin/env node\n'); chmodSync(arbitrary, 0o700)
+  await expect(bootstrapStudio({ ...f.options, dshBin: arbitrary, dryRun: true })).rejects.toThrow(/@deepseek-ai\/dsh package whose bin/u)
+  await expect(bootstrapStudio({ ...f.options, nodeBin: '/usr/bin/true', dryRun: true })).rejects.toThrow(/Node.js 22 or newer/u)
+  const missingPeer = join(f.dshInstall, 'node_modules', '@deepseek-ai', 'dsh-session', 'index.js')
+  rmSync(missingPeer)
+  await expect(bootstrapStudio({ ...f.options, dryRun: true })).rejects.toThrow(/runtime peer: @deepseek-ai\/dsh-session/u)
+  for (const command of ['bootstrap', 'pack', 'status', 'rollback']) expect(await cli(f, [command, '-h'])).toMatchObject({ code: 0, stdout: expect.stringContaining(`Usage: scripts/studio-deploy ${command}`) })
   expect(await cli(f, ['status', '--bogus'])).toMatchObject({ code: 1, stderr: expect.stringContaining('Unknown option') })
   expect(await cli(f, ['bootstrap', '--install-root', f.installRoot, '--port', '5'])).toMatchObject({ code: 1, stderr: expect.stringContaining('Missing --profile') })
   expect(await cli(f, ['bootstrap', '--port', '1e3'])).toMatchObject({ code: 1, stderr: expect.stringContaining('Port') })
@@ -150,19 +171,37 @@ it('plans a no-write bootstrap and rejects unsupported options or overlapping co
 
 it('takes over a profile, retains unrelated YAML expressions and creates a mode-restricted SQLite backup', async () => {
   const f = fixture()
+  const legacy = f.patchText.replace('- id: agent-studio-managed-worker\n', `- id: include:agent-studio-managed-worker-preset
+  disabled: false
+- id: include:agent-studio-assistant-preset
+  disabled: false
+- id: include:agent-studio-leader-preset
+  disabled: false
+- id: include:agent-studio-managed-worker
+`).replace('    visible:', `    port: ${f.options.port}\n    visible:`).replace('- insert:\n    - id: unrelated', `- insert:
+    - id: agent-studio-github
+      name: agent-studio/github-watch
+    - id: include:agent-studio-feishu
+      name: agent-studio/feishu-watch
+    - id: unrelated`)
+  privateFile(f.patchPath, legacy)
   using db = new DatabaseSync(f.db)
   db.exec("PRAGMA journal_mode=WAL; CREATE TABLE facts(text TEXT); INSERT INTO facts VALUES ('from the live WAL');")
-  const result = await bootstrapStudio(f.options, { build: f.build })
+  const result = await bootstrapStudio({ ...f.options, port: undefined }, { build: f.build })
   if (result.dryRun) throw new Error('Expected applied bootstrap')
   expect(f.build).toHaveBeenCalledExactlyOnceWith(f.repo, result.buildId, 'build')
-  expect(result.warnings).toEqual([expect.stringContaining('old agent-studio bundle')])
+  expect(result.warnings).toEqual([])
+  expect(result.selfUpdate.reload.port).toBe(f.options.port)
+  expect(result.npmBundleRemovalPlanned).toBe(true)
+  expect(json(f.packagePath)).toEqual({ dependencies: { 'other-bundle': '^1.0.0' }, dsh: { profile: { bundles: ['other-bundle'] } } })
   const target = releaseTarget(f.installRoot)
   expect(readlinkSync(join(f.installRoot, 'current'))).toBe(`releases/${result.releaseId}`)
   expect(verifyRelease(target, result.buildId)).toBe(result.artifactFingerprint)
   expect(json(join(f.installRoot, '.studio-owner.json'))).toEqual({ stateDirHash: createHash('sha256').update(f.stateDir).digest('hex') })
   for (const path of [target, f.installRoot, join(f.installRoot, 'releases'), result.backupDir]) expect(mode(path)).toBe(0o700)
   for (const filename of ['cordis.patch.yml', 'package.json', STUDIO_DB]) expect(mode(join(result.backupDir, filename))).toBe(0o600)
-  expect(readFileSync(join(result.backupDir, 'cordis.patch.yml'), 'utf8')).toBe(f.patchText)
+  expect(readFileSync(join(result.backupDir, 'cordis.patch.yml'), 'utf8')).toBe(legacy)
+  expect(readFileSync(join(result.backupDir, 'package.json'), 'utf8')).toBe(f.packageText)
   using copy = new DatabaseSync(join(result.backupDir, STUDIO_DB), { readOnly: true })
   expect(copy.prepare('PRAGMA quick_check').get()).toEqual({ quick_check: 'ok' })
   expect(copy.prepare('SELECT text FROM facts').get()).toEqual({ text: 'from the live WAL' })
@@ -171,8 +210,10 @@ it('takes over a profile, retains unrelated YAML expressions and creates a mode-
   expect(req('@larksuiteoapi/node-sdk')).toHaveProperty('Client')
   const { parse } = await yamlCodec()
   const rows = parse(readFileSync(f.patchPath, 'utf8'))
-  expect(rows[0]).toEqual({ id: 'webserver', config: { host: '127.0.0.1', visible: { __jsExpr: "process.platform === 'linux'" } } })
-  expect(rows[1]).toMatchObject({ insert: [{ id: 'unrelated', config: { token: feishuSecret } }] })
+  expect(rows[0]).toEqual({ id: 'webserver', config: { host: '127.0.0.1', port: f.options.port, visible: { __jsExpr: "process.platform === 'linux'" } } })
+  expect(rows[1]).toMatchObject({ insert: [{ id: 'agent-studio-github', name: 'agent-studio/github-watch' },
+    { id: 'include:agent-studio-feishu', name: 'agent-studio/feishu-watch' }, { id: 'unrelated', config: { token: feishuSecret } }] })
+  expect(rows).toHaveLength(3)
   const inserted = rows[2]?.insert as { id: string; name: string; disabled?: boolean; config: Record<string, unknown> }[]
   expect(inserted.map(row => row.id)).toEqual(studioIds)
   expect(inserted.every(row => !row.disabled)).toBe(true)
@@ -186,9 +227,49 @@ it('takes over a profile, retains unrelated YAML expressions and creates a mode-
   expect(JSON.stringify(result)).not.toContain(feishuSecret)
 }, 20_000)
 
+it('refuses bundle, home-patch, Web origin and live HMR conflicts before applying any writes', async () => {
+  const f = fixture(), deps = { build: f.build }
+  const unchanged = () => {
+    expect(readFileSync(f.patchPath, 'utf8')).toBe(f.patchText)
+    expect(readFileSync(f.packagePath, 'utf8')).toBe(f.packageText)
+    expect(existsSync(f.installRoot)).toBe(false)
+    expect(f.build).not.toHaveBeenCalled()
+  }
+  const blocked = { ...f.options, removeBundle: false }
+  await expect(bootstrapStudio(blocked, deps)).rejects.toThrow(/plugin_manager.*--remove-bundle/u)
+  expect(await bootstrapStudio({ ...blocked, dryRun: true }, deps)).toMatchObject({ npmBundleDetected: true, npmBundleRemovalPlanned: false,
+    warnings: [expect.stringContaining('--remove-bundle')] })
+  unchanged()
+  const home = join(f.dshHome, 'cordis.patch.yml')
+  const conflicting = `- id: include:agent-studio-managed-worker\n  config: {stateDir: ${f.stateDir}}\n`
+  privateFile(home, conflicting)
+  await expect(bootstrapStudio(f.options, deps)).rejects.toThrow(/DSH home cordis.patch.yml contains conflicting Studio rows/u)
+  expect(readFileSync(home, 'utf8')).toBe(conflicting)
+  unchanged()
+  for (const config of ['{host: 0.0.0.0}', '{https: true}', '{ssl: {enabled: true}}', '{tls: {}}', '{port: 3082}']) {
+    privateFile(home, `- id: webserver\n  config: ${config}\n`)
+    await expect(bootstrapStudio(f.options, deps)).rejects.toThrow(/loopback|TLS|pass --port 3082/u)
+    unchanged()
+  }
+  privateFile(home, '- id: webserver\n  config: {host: "::1", port: 3082}\n')
+  const close = await lockStudioHostDirectory(f.stateDir, () => {})
+  try {
+    const applied = { ...f.options, port: undefined }
+    await expect(bootstrapStudio(applied, deps)).rejects.toThrow(/DSH HMR watches cordis.patch.yml.*--allow-live-patch/u)
+    const preview = await bootstrapStudio({ ...applied, stateDir: join(f.dir, 'new-state'), dryRun: true }, deps)
+    expect(preview).toMatchObject({ existingHost: true, warnings: [expect.stringContaining('--allow-live-patch')],
+      selfUpdate: { reload: { host: '::1', port: 3082 } } })
+    unchanged()
+    await expect(bootstrapStudio({ ...applied, allowLivePatch: true }, deps)).resolves.toMatchObject({ dryRun: false })
+  } finally { close() }
+}, 20_000)
+
 it('packages every release asset with normalized modes and four Cordis Include rows without warnings', async () => {
   const f = fixture(), outDir = join(f.dir, 'out')
-  const result = await packStudio({ repo: f.repo, outDir, dshVersion: '0.2.2-rc.5', stateDir: f.stateDir, skipBuild: true }, { build: f.build })
+  vi.stubEnv('DSH_HOME', f.dshHome)
+  const opt = { repo: f.repo, dshVersion: '0.2.2-rc.5', stateDir: f.stateDir, skipBuild: true }
+  for (const path of [f.dir, join(f.profileDir, 'out')]) await expect(packStudio({ ...opt, outDir: path })).rejects.toThrow(/overlap DSH home/u)
+  const result = await packStudio({ ...opt, outDir }, { build: f.build })
   expect(f.build).not.toHaveBeenCalled()
   expect(result).toMatchObject({ buildId: 'fixture-local', rows: 4, warnings: 0 })
   expect(result.version).toMatch(new RegExp(`^0\\.1\\.0-local\\.g${f.shortSha}\\.h[a-f0-9]{12}$`, 'u'))
@@ -230,11 +311,74 @@ it('projects only public status fields from a live private health socket and the
   expect(result.code, result.stderr).toBe(0)
   expect(result.stdout).not.toMatch(/secret-that|fixture-credential|ou_owner|reloadCommand/u)
   expect(JSON.parse(result.stdout)).toMatchObject({ profile: f.profile, stateDir: f.stateDir, current: { verified: true, releaseId: applied.releaseId },
+    hostState: 'running', runningBuildMatchesCurrent: true, npmBundleDetected: false, homeStudioConflict: false,
     selfUpdate: { repoPath: f.repo, installRoot: f.installRoot, port: 32017 }, health: { pid: process.pid, ready: true, phase: 'ready',
       buildId: applied.buildId, artifactFingerprint: applied.artifactFingerprint, origin: health.origin, sqlite: { ok: true, version: 2 }, feishu: 'disabled' },
     latestUpdate: { updateId, phase: 'recovery_required', failureCode: 'RECOVERY_UNCONFIRMED', logRef: 'controller.log' } })
   privateFile(join(releaseTarget(f.installRoot), 'locale/en.json'), 'tampered')
   expect(JSON.parse((await cli(f, args)).stdout).current).toEqual({ verified: false })
+}, 20_000)
+
+it('reports the effective legacy profile and distinguishes disabled, stopped, unreachable, missing and unreadable', async () => {
+  const f = fixture(), home = join(f.dshHome, 'cordis.patch.yml')
+  privateFile(f.patchPath, f.patchText.replace('- id: agent-studio-managed-worker\n', '- id: include:agent-studio-managed-worker\n'))
+  privateFile(home, '- id: webserver\n  config: {host: 127.0.0.2, port: 3093}\n')
+  const status = async () => {
+    const result = await cli(f, ['status', '--profile', f.profile, '--dsh-home', f.dshHome, '--json'])
+    expect(result.code, result.stderr).toBe(0)
+    return JSON.parse(result.stdout)
+  }
+  expect(await status()).toMatchObject({ stateDir: f.stateDir, hostState: 'disabled', runningBuildMatchesCurrent: null, npmBundleDetected: true,
+    webserver: { host: '127.0.0.2', port: 3093 }, sqlite: { state: 'missing', userVersion: null } })
+  privateFile(home, `- id: agent-studio-managed-worker\n  disabled: false\n  config: {stateDir: ${f.stateDir}}\n`)
+  privateFile(f.db, 'not a readable SQLite file')
+  expect(await status()).toMatchObject({ homeStudioConflict: true, hostState: 'stopped', sqlite: { state: 'unreadable', userVersion: null } })
+  rmSync(f.db)
+  {
+    using db = new DatabaseSync(f.db)
+    db.exec('PRAGMA journal_mode=WAL; PRAGMA user_version=27')
+  }
+  const close = await lockStudioHostDirectory(f.stateDir, () => {})
+  try {
+    expect(await status()).toMatchObject({ hostState: 'unreachable', sqlite: { state: 'readable', userVersion: 27 } })
+    expect(readdirSync(f.stateDir).sort()).toEqual([STUDIO_DB, 'runtime'].sort())
+  } finally { close() }
+})
+
+it('selects the baseline with --to even with a same-named candidate, and repairs invalid current pointers', async () => {
+  const f = fixture(), first = await bootstrapStudio(f.options, { build: f.build })
+  if (first.dryRun) throw new Error('Expected applied bootstrap')
+  const releases = join(f.installRoot, 'releases'), current = join(f.installRoot, 'current')
+  const id = randomUUID(), candidate = join(releases, id), baseline = `${candidate}-baseline`
+  copyRelease(releaseTarget(f.installRoot), candidate, first.buildId, first.artifactFingerprint)
+  copyRelease(releaseTarget(f.installRoot), baseline, first.buildId, first.artifactFingerprint)
+  const args = ['rollback', '--profile', f.profile, '--dsh-home', f.dshHome]
+  expect(await cli(f, [...args, '--to', id, '--update', id, '--yes'])).toMatchObject({ code: 1, stderr: expect.stringContaining('exactly one') })
+  for (const [selector, target] of [['--release', candidate], ['--to', baseline], ['--release', candidate], ['--update', baseline]]) {
+    const run = await cli(f, [...args, selector!, id, '--yes'])
+    expect(run.code, run.stderr).toBe(0)
+    expect(releaseTarget(f.installRoot)).toBe(target)
+  }
+  const updateDir = privateDir(join(f.stateDir, 'updates', id))
+  atomicJson(updateDir, 'state.json', { updateId: id, phase: 'succeeded', updatedAt: 1,
+    baselineBuildId: first.buildId, baselineFingerprint: first.artifactFingerprint, previousReleaseId: first.releaseId })
+  const nested = join(candidate, 'nested')
+  copyRelease(baseline, nested, first.buildId, first.artifactFingerprint)
+  for (const bad of ['releases/absent', `releases/${id}/nested`]) {
+    rmSync(current); symlinkSync(bad, current)
+    expect(() => releaseTarget(f.installRoot)).toThrow()
+    expect(await cli(f, [...args, '--release', `${id}/nested`, '--yes'])).toMatchObject({ code: 1 })
+    const run = await cli(f, [...args, '--to', id, '--yes'])
+    expect(run.code, run.stderr).toBe(0)
+    expect(releaseTarget(f.installRoot)).toBe(join(releases, first.releaseId))
+  }
+  rmSync(current); privateFile(current, 'old pointer contents')
+  const run = await cli(f, [...args, '--release', id, '--yes'])
+  expect(run.code, run.stderr).toBe(0)
+  const quarantine = JSON.parse(run.stdout).currentQuarantinePath
+  expect(readFileSync(quarantine, 'utf8')).toBe('old pointer contents')
+  expect(mode(quarantine)).toBe(0o600)
+  expect(releaseTarget(f.installRoot)).toBe(candidate)
 }, 20_000)
 
 it('previews rollback, switches verified releases, and restores only a sealed database while no Host is alive', async () => {
@@ -275,10 +419,37 @@ it('previews rollback, switches verified releases, and restores only a sealed da
   const close = await openStudioHealthSocket(f.stateDir, () => ({ pid: process.pid, ready: false, phase: 'starting', buildId: first.buildId,
     artifactFingerprint: first.artifactFingerprint, version: '0.1.0', sqlite: { ok: true, version: 2 }, ok: false, configOk: true, feishu: 'disabled' }))
   try { await expect(rollbackStudio({ ...restore, yes: true })).rejects.toThrow(/Host is still running/u) } finally { close() }
+  {
+    using standalone = new DatabaseSync(f.db)
+    standalone.exec("BEGIN IMMEDIATE; UPDATE fixture SET value = 'uncommitted standalone write'")
+    const before = readFileSync(f.db)
+    await expect(rollbackStudio({ ...restore, yes: true })).rejects.toThrow(/SQLite is locked by another writer/u)
+    expect(readCurrent()).toBe(`releases/${first.releaseId}`)
+    expect(readFileSync(f.db)).toEqual(before)
+    expect(standalone.prepare('SELECT value FROM fixture').get()).toEqual({ value: 'uncommitted standalone write' })
+    standalone.exec('ROLLBACK')
+  }
+  // 模拟无宿主的 SQLite 客户端退出后，已提交的写入仍只在原 WAL 中，不能用主库单文件代替恢复备份。
+  execFileSync(process.execPath, ['--no-warnings', '-e', `
+    const { DatabaseSync } = require('node:sqlite')
+    const db = new DatabaseSync(process.argv[1]); db.exec("PRAGMA journal_mode=WAL; UPDATE fixture SET value = 'from old WAL'");
+    process.exit(0)
+  `, f.db])
+  const sidecars = ['-wal', '-shm']
+  for (const suffix of sidecars) expect(existsSync(f.db + suffix)).toBe(true)
   const rolled = await rollbackStudio({ ...opts, to: updateId, restoreDb: true, yes: true })
   expect(rolled.releaseId).toMatch(/^rollback-/u)
   expect(readCurrent()).toBe(`releases/${rolled.releaseId}`)
   expect(verifyRelease(releaseTarget(f.installRoot), second.buildId)).toBe(second.artifactFingerprint)
+  const recovery = 'recoveryBackupDir' in rolled && rolled.recoveryBackupDir
+  if (!recovery) throw new Error('Expected original DB recovery directory')
+  expect(mode(recovery)).toBe(0o700)
+  for (const suffix of sidecars) {
+    expect(existsSync(f.db + suffix)).toBe(false)
+    expect(existsSync(join(recovery, STUDIO_DB + suffix))).toBe(true)
+  }
+  using beforeRestore = new DatabaseSync(join(recovery, STUDIO_DB), { readOnly: true })
+  expect(beforeRestore.prepare('SELECT value FROM fixture').get()).toEqual({ value: 'from old WAL' })
   using restored = new DatabaseSync(f.db, { readOnly: true })
   expect(restored.prepare('SELECT value FROM fixture').get()).toEqual({ value: 'baseline' })
   expect(readFileSync(join(f.repo, 'cordis.patch.yml'))).toEqual(readFileSync(join(root, 'cordis.patch.yml')))
@@ -291,11 +462,15 @@ it('runs the executable wrapper directly, with a build hint if its entry is abse
   copyFileSync(source, script); chmodSync(script, 0o700)
   privateFile(join(f.dir, 'package.json'), '{"type":"module"}')
   expect(spawnSync(script, ['--help'], { encoding: 'utf8' })).toMatchObject({ status: 1, stderr: expect.stringContaining('pnpm build') })
+  const entry = join(privateDir(join(f.dir, 'lib')), 'studio-deploy.js')
+  for (const broken of ["export { runStudioDeployCli } from './missing-chunk.js'", 'export const runStudioDeployCli = 42']) {
+    privateFile(entry, broken)
+    expect(spawnSync(script, ['--help'], { encoding: 'utf8' })).toMatchObject({ status: 1, stderr: expect.stringContaining('pnpm build') })
+  }
   // pnpm check 在测试后才构建；没有产物时在隔离目录验证入口签名和 argv 转发，不在单测内重建。
   const built = existsSync(join(root, 'lib/studio-deploy.js'))
   const help = await cli(f, ['--help'])
-  privateFile(join(privateDir(join(f.dir, 'lib')), 'studio-deploy.js'),
-    `export function runStudioDeployCli(args, {defaultRepo}) { if (args[0] !== '--help' || defaultRepo !== ${JSON.stringify(f.dir + '/')}) return 1; console.log(${JSON.stringify(help.stdout)}); return 0 }`)
+  privateFile(entry, `export function runStudioDeployCli(args, {defaultRepo}) { if (args[0] !== '--help' || defaultRepo !== ${JSON.stringify(f.dir + '/')}) return 1; console.log(${JSON.stringify(help.stdout)}); return 0 }`)
   const run = spawnSync(built ? source : script, ['--help'], { encoding: 'utf8' })
   expect(run.status, run.stderr).toBe(0)
   for (const command of ['bootstrap', 'pack', 'status', 'rollback']) expect(run.stdout).toContain(`scripts/studio-deploy ${command}`)

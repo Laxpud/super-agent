@@ -9,7 +9,7 @@ Agent Studio 是 DSH Web 左侧的独立入口。默认进入 **Assistant**，�
 先在可信的 Agent Studio 仓库按锁文件安装依赖，再运行 `pnpm build` 生成 [本地部署工具](../../scripts/studio-deploy)。仓库外使用时可用 `--repo /absolute/path/to/agent-studio` 显式选择源码。两种部署方式按需择一，不要在同一 profile 混用：
 
 - **受管安装（支持自举更新）**：用 `bootstrap` 接管一个已存在、明确命名的 DSH profile，建议先执行 `--dry-run`。命令不会安装、升级 DSH，也不会启动或停止宿主。完整用法见[自举更新与回滚](#自举更新与回滚)。
-- **本地 bundle（只安装 Studio）**：执行 `scripts/studio-deploy pack`，将输出的 `.tgz` 绝对路径交给 `dsh plugin` 或 `plugin_manager` 安装到指定 profile。默认重新构建，`--skip-build` 复用已验证的本地构建，`--dsh-version <version>` 可覆盖自动探测，`--out-dir` 指定输出目录。归档只启用四个 Studio 条目，不启用 GitHub Ticket；默认数据目录是目标 DSH Home 下的 `agent-studio`，如需为不同 profile 指定独立绝对目录，可在打包时传 `--state-dir`。打包不修改任何 profile；普通 bundle 不会自动获得受管自更新配置。
+- **本地 bundle（只启用 Studio）**：用 GNU tar 环境执行 `scripts/studio-deploy pack`，将输出的 `.tgz` 绝对路径交给 `dsh plugin` 或 `plugin_manager` 安装到指定 profile。默认重新构建，`--skip-build` 复用已验证的本地构建，`--dsh-version <version>` 可覆盖自动探测，`--out-dir` 指定输出目录且不能与 DSH Home 或 profile 重叠。归档补丁只启用 Studio Host 与三个 Studio 预设，不启用 GitHub Ticket；物理归档仍保留 [RELEASE_ASSETS](../../src/studio/build-info.ts) 所列的完整构建与运行资源（含 `lib`、`prompts`、`skills` 等），不是从产物中删除 Ticket 文件。默认数据目录是目标 DSH Home 下的 `agent-studio`，如需为不同 profile 指定独立绝对目录，可在打包时传 `--state-dir`。打包不修改任何 profile；普通 bundle 不会自动获得受管自更新配置。
 
 也可只从源码临时试用：将以下覆盖层保存到仓库外，替换 `stateDir` 为此 Studio 实例专用的绝对目录。示例禁用同一 bundle 的 GitHub Ticket 条目，仅用于隔离试用；已有 Ticket 实例不需要改动。
 
@@ -64,9 +64,11 @@ scripts/studio-deploy bootstrap --profile studio --dsh-home /absolute/path/to/st
   --install-root /absolute/path/to/studio-install --port 3080 --dry-run
 ```
 
-`--dry-run` 校验目录和配置、预览计划与重载参数，不构建也不写盘。核对后移除 `--dry-run` 才应用。默认运行固定的类型检查、测试和构建门禁；已另行验证时可用 `--skip-check` 仅运行 `pnpm build`。`--node-bin` 和 `--dsh-bin` 可指定真实 Node 可执行文件和 DSH 的 JavaScript 入口，而不是 shell 包装脚本。`--state-dir` 可显式指定数据目录；省略时沿用 profile 的配置，未配置才使用 `<dshHome>/agent-studio`。安装根不得与源码、Studio 数据目录或 DSH Home 嵌套；现有受管目录须为仅所有者可访问的真实目录。
+`--dry-run` 校验目录和配置、预览计划并显示脱敏的重载摘要；即使宿主正在运行，也不构建、不写盘。默认运行固定的类型检查、测试和构建门禁；已另行验证时可用 `--skip-check` 仅运行 `pnpm build`。`--node-bin` 和 `--dsh-bin` 可覆盖自动探测，分别指定 Node.js 22 或更高版本的可执行文件、以及由已安装的 `@deepseek-ai/dsh` 声明的 JavaScript 入口；该安装须能解析运行时依赖，shell 包装脚本不能用作入口。有效 `webserver` 必须监听回环 IP、使用 HTTP；若已配置固定端口，则沿用该端口，显式的 `--port` 必须与之相同；未配置且未传 `--port` 时用 `3080`。
 
-接管保持现有非 Studio 插件条目与 Studio 配置（六个已退役的旧键除外）。它将原补丁、已有的 profile `package.json` 及经 SQLite 备份接口验证的数据库快照写入 `<stateDir>/deploy-backups/` 下的私有目录，再发布并核对完整指纹。当 profile 已安装旧 `agent-studio` bundle 时先检查重复条目警告：Studio-only 旧 bundle 应在重启前移除；若同一旧 bundle 仍供 Ticket 使用，应先保留或迁移其独立 Ticket 配置，不要直接移除正在使用的服务。接管不会强停或自动重启 DSH；核对备份和重载参数后，由部署者重新启动目标 profile。
+接管保留原来的非 Studio 条目（含独立 Ticket 条目）以及受管 Studio Host 的配置，包括旧 `include:agent-studio-managed-worker` 的 `stateDir`、飞书会话绑定和凭据 ID；六个已退役的旧键除外。`--state-dir` 可显式覆盖数据目录；未配置时才默认 `<dshHome>/agent-studio`，不得与 profile 目录重叠。安装根不得与源码、Studio 数据目录或 DSH Home 嵌套；现有受管目录须为仅所有者可访问的真实目录。全局 `<dshHome>/cordis.patch.yml` 优先于 profile 补丁；若含冲突 Studio 条目，接管会停止，不会改动全局文件。
+
+若 profile 的 `package.json` 仍列出旧 `agent-studio`，先用 `dsh plugin` 或 `plugin_manager` 移除，或在接管时加 `--remove-bundle`。如果旧 bundle 仍提供 Ticket 功能，先将 Ticket 迁移到独立配置；删除旧 bundle 会取消其提供的挂载。应用时会把原补丁、已有的 `package.json`（`0600`）和经 SQLite 核验的快照保存到 `<stateDir>/deploy-backups/` 里的私有目录。DSH HMR 默认监听 `cordis.patch.yml`，所以应先停止目标 Host；检测到运行或无法确认退出时，除非显式加 `--allow-live-patch`，否则不会接管。该选项只授权冒热重载风险写配置，不会停止或重启 DSH；核对备份及计划后由部署者重启目标 profile。可用任一子命令的 `-h` 查看参数。
 
 ### 查看状态与应急恢复
 
@@ -75,9 +77,11 @@ scripts/studio-deploy status --profile studio --dsh-home /absolute/path/to/studi
 scripts/studio-deploy rollback --profile studio --dsh-home /absolute/path/to/studio-dsh-home --to <release-id-or-update-id>
 ```
 
-`status` 只读核验发布指针和指纹，显示最近更新状态及脱敏日志引用；宿主在线时还会经私有 socket 报告 PID、就绪状态和 SQLite/飞书健康。省略 `--json` 查看人类可读摘要。它不读取凭据或请求 Web 登录。
+`status` 只读检查有效的 Studio 配置、Web 监听地址和端口、旧 bundle 和全局冲突，并核验当前发布与指纹。它报告宿主状态（`disabled`、`stopped`、`running`、`unreachable`）及运行构建是否匹配当前指针；可访问的私有 socket 还报告 PID、就绪状态和 SQLite/飞书健康。SQLite 状态分别为 `missing`、`unreadable`、`readable`（附 `userVersion`）。省略 `--json` 查看人类可读摘要；状态不读取凭据或请求 Web 登录。
 
-`rollback` 默认只核验目标并预览，不修改发布指针或数据库；加 `--yes` 才在安装锁下切换 `current`。它接受保留的发布目录名，或更新 ID（将已验证的基线复制为新的回滚发布）。回滚不启动、不停止 DSH，也不会修改已登记的源码。只有需要恢复更新前数据库快照时，才以更新 ID 传 `--restore-db --yes`；先彻底停止当前宿主。工具会核验封存凭据并确认宿主已退出，在互斥锁保护下恢复数据库；此操作会用备份替换当前库，更新后写入不保留。一般发布回滚不应使用此选项。
+`rollback` 默认只核验目标并预览，不修改发布指针或数据库；加 `--yes` 才在安装锁下切换 `current`，也可修复损坏或悬空的指针。三种选择器互斥：`--release <releaseId>` 明确选择 `releases/` 下的同名直接子目录；`--update <updateId>` 明确选择更新的基线；`--to <id>` 若 ID 在更新账本中或存在 `<id>-baseline`，则选择基线（绝不选同名候选），否则视作发布 ID。旧版若只在更新目录留有基线，会先核验并复制为可选发布。回滚不启动、不停止 DSH，也不会修改已登记的源码。
+
+只有需要用封存快照替换当前数据库时，才以更新 ID 传 `--restore-db --yes`。先停止宿主并退出所有独立 SQLite 客户端。工具核验封存回执，并在宿主互斥锁及 SQLite 排他写锁检查保护下完成恢复。成功时返回 `recoveryBackupDir`，指向保存了原主库及旁文件的私有目录；恢复后的数据库不含快照之后的写入。一般发布回滚不应使用此选项。
 
 ### 受管安装契约
 

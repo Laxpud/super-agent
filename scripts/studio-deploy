@@ -1,13 +1,16 @@
 #!/usr/bin/env node
-import { existsSync, realpathSync } from 'node:fs'
+import { realpathSync } from 'node:fs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const script = pathToFileURL(realpathSync(fileURLToPath(import.meta.url)))
 const entry = new URL('../lib/studio-deploy.js', script)
-if (!existsSync(entry)) {
-  console.error('Studio deployment CLI is not built. Run pnpm build in the Agent Studio repository first.')
-  process.exitCode = 1
-} else {
+let cli
+try {
   const { runStudioDeployCli } = await import(entry.href)
-  process.exitCode = await runStudioDeployCli(process.argv.slice(2), { defaultRepo: fileURLToPath(new URL('../', script)) })
+  if (typeof runStudioDeployCli !== 'function') throw new Error('Missing Studio deployment CLI export')
+  cli = runStudioDeployCli
+} catch {
+  console.error('Studio deployment CLI build is missing or incomplete. Run pnpm build in the Agent Studio repository.')
+  process.exitCode = 1
 }
+if (cli) process.exitCode = await cli(process.argv.slice(2), { defaultRepo: fileURLToPath(new URL('../', script)) })

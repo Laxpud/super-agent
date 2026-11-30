@@ -1,8 +1,7 @@
-import { randomUUID } from 'node:crypto'
-import { copyFileSync, lstatSync, renameSync, unlinkSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { chmodSync, constants, copyFileSync, lstatSync, mkdtempSync, renameSync, rmdirSync, unlinkSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { syncPath } from '../studio/self-update-files.ts'
+import { atomicJson, syncPath } from '../studio/self-update-files.ts'
 
 export const V1_TABLES = [
   'studio_bot', 'studio_project', 'studio_project_leader', 'studio_session', 'studio_task', 'studio_task_execution',
@@ -49,20 +48,80 @@ export function unlinkIfPresent(path: string): void {
   try { unlinkSync(path) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
 }
 
-/** 仅在宿主锁排除所有写入者后使用。先验证私有备份与同目录临时文件，再替换数据库并删除已失败版本的旁文件。 */
-export function restoreStudioDatabase(path: string, backupPath: string, sealedRunId: string): void {
-  const info = lstatSync(backupPath)
-  if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o077)) throw new Error('Invalid Studio SQLite backup')
-  if (sqliteSidecars.some(suffix => lstatSync(backupPath + suffix, { throwIfNoEntry: false }))) throw new Error('Studio backup must be standalone')
-  validateStudioDatabase(backupPath, sealedRunId)
-  const staged = `${path}.restore-${randomUUID()}`
+/** 以零等待申请 SQLite 写锁，避免把宿主锁误当成独立 SQLite 连接不会写入的证明。 */
+function excludeSqliteWriter(path: string): DatabaseSync {
+  let db: DatabaseSync | undefined
   try {
-    copyFileSync(backupPath, staged)
+    db = new DatabaseSync(path)
+    db.exec('PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;')
+    return db
+  } catch (error) {
+    db?.close()
+    throw new Error('Studio SQLite is locked by another writer or its exclusive lock could not be acquired; no database was restored', { cause: error })
+  }
+}
+
+/** 在宿主退出并受宿主互斥保护后，验证独立快照，再替换主库；原库和旁文件始终可从同文件系统的恢复目录找回。 */
+export function restoreStudioDatabase(path: string, backupPath: string, sealedRunId: string, requireExclusive = false): string {
+  const lookup = { throwIfNoEntry: false } as const
+  const info = lstatSync(backupPath)
+  if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o077) || info.nlink !== 1) throw new Error('Invalid Studio SQLite backup')
+  if (sqliteSidecars.some(suffix => lstatSync(backupPath + suffix, lookup))) throw new Error('Studio backup must be standalone')
+  validateStudioDatabase(backupPath, sealedRunId)
+  const parent = dirname(path), originals = [path, ...sqliteSidecars.map(suffix => path + suffix)]
+  const existing = (file: string) => {
+    const stat = lstatSync(file, lookup)
+    if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error('Unsafe Studio SQLite file or sidecar')
+    return !!stat
+  }
+  const hadDatabase = existing(path)
+  originals.slice(1).forEach(existing)
+  const recovery = mkdtempSync(join(parent, '.sqlite-recovery-')), staged = join(recovery, 'replacement.sqlite')
+  const moved: string[] = []
+  let exclusive: DatabaseSync | undefined, installed = false, committed = false, recovered = false
+  const release = () => {
+    if (!exclusive) return
+    const db = exclusive; exclusive = undefined
+    try { db.exec('ROLLBACK;') } finally { db.close() }
+  }
+  try {
+    // 在原件搬移前准备并同步同文件系统的替换库和恢复清单；进程若中断，清单列出应在两处检查的文件。
+    copyFileSync(backupPath, staged, constants.COPYFILE_EXCL)
+    chmodSync(staged, 0o600)
     validateStudioDatabase(staged, sealedRunId)
     syncPath(staged)
-    for (const suffix of sqliteSidecars) unlinkIfPresent(path + suffix)
+    if (requireExclusive && hadDatabase) exclusive = excludeSqliteWriter(path)
+    const files = originals.filter(existing)
+    atomicJson(recovery, 'restore.json', { files: files.map(file => basename(file)) })
+    syncPath(parent)
+    for (const file of files) {
+      renameSync(file, join(recovery, basename(file)))
+      moved.push(file)
+    }
+    syncPath(recovery)
     renameSync(staged, path)
-    syncPath(dirname(path))
-    validateStudioDatabase(path, sealedRunId)
-  } finally { unlinkIfPresent(staged) }
+    installed = true
+    // WAL 锁保持到旧主库及旁文件搬离；此时关闭旧连接不会在原路径上对原库执行 checkpoint。
+    release()
+    syncPath(parent)
+    committed = true
+    return recovery
+  } catch (error) {
+    try {
+      release()
+      if (installed) unlinkSync(path)
+      for (const file of moved.reverse()) renameSync(join(recovery, basename(file)), file)
+      if (installed || moved.length) { syncPath(recovery); syncPath(parent) }
+      recovered = true
+    } catch (recoveryError) {
+      throw new AggregateError([error, recoveryError], `Studio SQLite restore could not be reverted; recover original files from ${recovery}`)
+    }
+    throw error
+  } finally {
+    if (!committed && recovered) {
+      unlinkIfPresent(staged)
+      unlinkIfPresent(join(recovery, 'restore.json'))
+      rmdirSync(recovery)
+    }
+  }
 }

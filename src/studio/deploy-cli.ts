@@ -2,10 +2,10 @@ import { parseArgs } from 'node:util'
 import { bootstrapStudio, packStudio, rollbackStudio, statusStudio, type StudioDeployDependencies } from './deploy.ts'
 
 const usage = {
-  bootstrap: 'bootstrap --profile <name> --install-root <absDir> --port <port> [--dsh-home <absDir>] [--state-dir <absDir>] [--repo <absDir>] [--dsh-bin <absPath>] [--node-bin <absPath>] [--skip-check] [--dry-run]',
+  bootstrap: 'bootstrap --profile <name> --install-root <absDir> [--port <port>] [--dsh-home <absDir>] [--state-dir <absDir>] [--repo <absDir>] [--dsh-bin <absPath>] [--node-bin <absPath>] [--remove-bundle] [--allow-live-patch] [--skip-check] [--dry-run]',
   pack: 'pack [--repo <absDir>] [--out-dir <absDir>] [--dsh-version <ver>] [--state-dir <absDir>] [--skip-build]',
   status: 'status --profile <name> [--dsh-home <absDir>] [--json]',
-  rollback: 'rollback --profile <name> --to <releaseId|updateId> [--dsh-home <absDir>] [--restore-db] [--yes]',
+  rollback: 'rollback --profile <name> (--release <releaseId> | --update <updateId> | --to <releaseId|updateId>) [--dsh-home <absDir>] [--restore-db] [--yes]',
 }
 const descriptions = {
   bootstrap: 'Back up a profile and configure it to load a managed Studio release.',
@@ -19,13 +19,14 @@ const help = (command?: Command) => command
   : `Manage a local Agent Studio deployment.\n\nUsage:\n${Object.values(usage).map(line => `  scripts/studio-deploy ${line}`).join('\n')}\n\nUse <subcommand> --help for command details.`
 const string = { type: 'string' } as const
 const boolean = { type: 'boolean' } as const
+const helpFlag = { ...boolean, short: 'h' } as const
 const profileFlags = { profile: string, 'dsh-home': string }
 const definitions = {
   bootstrap: { ...profileFlags, 'install-root': string, port: string, 'state-dir': string, repo: string, 'dsh-bin': string,
-    'node-bin': string, 'skip-check': boolean, 'dry-run': boolean, help: boolean },
-  pack: { repo: string, 'out-dir': string, 'dsh-version': string, 'state-dir': string, 'skip-build': boolean, help: boolean },
-  status: { ...profileFlags, json: boolean, help: boolean },
-  rollback: { ...profileFlags, to: string, 'restore-db': boolean, yes: boolean, help: boolean },
+    'node-bin': string, 'skip-check': boolean, 'dry-run': boolean, 'remove-bundle': boolean, 'allow-live-patch': boolean, help: helpFlag },
+  pack: { repo: string, 'out-dir': string, 'dsh-version': string, 'state-dir': string, 'skip-build': boolean, help: helpFlag },
+  status: { ...profileFlags, json: boolean, help: helpFlag },
+  rollback: { ...profileFlags, to: string, release: string, update: string, 'restore-db': boolean, yes: boolean, help: helpFlag },
 }
 
 interface CliOptions {
@@ -65,13 +66,13 @@ export async function runStudioDeployCli(argv: readonly string[], options: CliOp
     const flag = (key: string) => values[key] === true
     const profile = () => ({ profile: required('profile'), dshHome: value('dsh-home') })
     if (kind === 'bootstrap') {
-      const port = required('port')
-      if (!/^\d{1,5}$/u.test(port)) throw new Error('Port must be an integer between 1 and 65535')
-      const result = await bootstrapStudio({ ...profile(), repo: value('repo') ?? options.defaultRepo, port: Number(port), installRoot: required('install-root'),
-        stateDir: value('state-dir'), dshBin: value('dsh-bin'), nodeBin: value('node-bin'), skipCheck: flag('skip-check'), dryRun: flag('dry-run') }, dependencies)
+      const port = value('port')
+      if (port !== undefined && !/^\d{1,5}$/u.test(port)) throw new Error('Port must be an integer between 1 and 65535')
+      const result = await bootstrapStudio({ ...profile(), repo: value('repo') ?? options.defaultRepo, port: port === undefined ? undefined : Number(port),
+        installRoot: required('install-root'), stateDir: value('state-dir'), dshBin: value('dsh-bin'), nodeBin: value('node-bin'), skipCheck: flag('skip-check'),
+        dryRun: flag('dry-run'), removeBundle: flag('remove-bundle'), allowLivePatch: flag('allow-live-patch') }, dependencies)
       stdout(JSON.stringify(result, null, 2))
-      if (result.existingHost) stderr('The existing Studio Host was not stopped. Restart the profile to load its new entry.')
-      else if (!result.dryRun) stderr('Start or restart the profile with the registered Node.js entry to load Studio.')
+      if (!result.dryRun) stderr('Start or restart the profile with the registered Node.js entry to load Studio. The deployment did not stop any process.')
       for (const warning of result.warnings) stderr(warning)
     } else if (kind === 'pack') {
       const result = await packStudio({ repo: value('repo') ?? options.defaultRepo, outDir: value('out-dir'), dshVersion: value('dsh-version'),
@@ -85,13 +86,18 @@ export async function runStudioDeployCli(argv: readonly string[], options: CliOp
         const current = result.current?.verified ? `${result.current.releaseId} (${result.current.buildId}, ${result.current.artifactFingerprint})`
           : result.current ? 'verification failed' : 'not managed'
         stdout(`Profile: ${result.profile}\nStudio entry: ${result.entry ?? 'not configured'}${result.enabled ? '' : ' (disabled)'}\nState directory: ${result.stateDir}\nCurrent: ${current}`)
-        if (result.selfUpdate) stdout(`Managed update: ${result.selfUpdate.installRoot ?? '—'}; repository: ${result.selfUpdate.repoPath ?? '—'}; port: ${result.selfUpdate.port ?? '—'}`)
-        stdout(`SQLite version: ${result.sqlite.version ?? 'unknown'}; deployment backups: ${result.backups.length}`)
-        stdout(`Host: ${result.health ? JSON.stringify(result.health) : 'health socket unavailable'}`)
+        if (result.selfUpdate) stdout(`Managed update: ${result.selfUpdate.installRoot ?? '—'}; repository: ${result.selfUpdate.repoPath ?? '—'}`)
+        stdout(`Webserver: host ${result.webserver.host ?? 'unknown'}; port ${result.webserver.port ?? 'unknown'}; TLS ${result.webserver.tls ? 'enabled' : 'not detected'}`)
+        stdout(`Profile conflicts: npm bundle ${result.npmBundleDetected ? 'detected' : 'not detected'}; home patch ${result.homeStudioConflict ? 'contains Studio rows' : 'no Studio rows'}`)
+        stdout(`SQLite: ${result.sqlite.state}${result.sqlite.userVersion === null ? '' : ` (user_version ${result.sqlite.userVersion})`}; deployment backups: ${result.backups.length}`)
+        const match = result.runningBuildMatchesCurrent === null ? 'unknown' : result.runningBuildMatchesCurrent ? 'yes' : 'no'
+        stdout(`Host: ${result.hostState}; running build matches current: ${match}${result.health ? `\nHealth: ${JSON.stringify(result.health)}` : ''}`)
         stdout(`Latest update: ${result.latestUpdate ? JSON.stringify(result.latestUpdate) : 'none'}`)
       }
     } else {
-      const result = await rollbackStudio({ ...profile(), to: required('to'), restoreDb: flag('restore-db'), yes: flag('yes') })
+      const to = value('to'), release = value('release'), update = value('update')
+      if ([to, release, update].filter(id => id !== undefined).length !== 1) throw new Error('Select exactly one rollback target with --to, --release, or --update')
+      const result = await rollbackStudio({ ...profile(), to, release, update, restoreDb: flag('restore-db'), yes: flag('yes') })
       stdout(JSON.stringify(result, null, 2))
       stderr(result.dryRun ? 'Preview only. Pass --yes to apply the rollback.' : 'Rollback applied. Restart the profile to load the selected release; no process was stopped.')
     }
