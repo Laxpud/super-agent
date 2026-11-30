@@ -81,11 +81,18 @@ const dshHomePath = (override?: string) => absolutePath(override ?? (process.env
 function checkedProfile(options: DeployProfileOptions) {
   if (!profileNamePattern.test(options.profile)) throw new Error('A valid explicit --profile is required')
   const dshHome = dshHomePath(options.dshHome)
-  const profileDir = join(dshHome, 'profiles', options.profile)
+  const profilesDir = join(dshHome, 'profiles'), profileDir = join(profilesDir, options.profile)
   if (!lstatSync(profileDir, noEntry)) throw new Error('DSH profile directory does not exist')
   canonicalDirectory(profileDir)
-  const info = lstatSync(profileDir)
-  if (info.uid !== process.getuid?.() || (info.mode & 0o022)) throw new Error('DSH profile directory must be owner controlled')
+  const uid = process.getuid?.(), info = lstatSync(profileDir)
+  const ownerOnly = (path: string) => {
+    const parent = lstatSync(path)
+    return parent.isDirectory() && parent.uid === uid && !(parent.mode & 0o077)
+  }
+  // DSH 在 umask 0002 下可创建组可写的 profile；只有不可被其他用户穿越的上级目录才能隔离它。
+  if (info.uid !== uid || (info.mode & 0o002) || ((info.mode & 0o020) && ![dshHome, profilesDir].some(ownerOnly))) {
+    throw new Error('DSH profile directory must be owner controlled')
+  }
   return { profile: options.profile, dshHome, profileDir, patchPath: join(profileDir, patchName), packagePath: join(profileDir, 'package.json'),
     homePatchPath: join(dshHome, patchName) }
 }
@@ -615,7 +622,7 @@ export async function bootstrapStudio(options: DeployBootstrapOptions, dependenc
   privateDirectory(installRoot)
   const unlock = lockStudioInstallRoot(installRoot, stateDir)
   const assertUnchanged = () => {
-    canonicalDirectory(profile.profileDir)
+    checkedProfile(profile)
     for (const [path, before] of [[profile.patchPath, profileBytes], [profile.packagePath, packageBytes], [profile.homePatchPath, homeBytes]] as const) {
       const after = optionalFile(path)
       if (before ? !after?.equals(before) : after) throw new Error('Profile configuration changed during bootstrap; retry after reviewing the new configuration')

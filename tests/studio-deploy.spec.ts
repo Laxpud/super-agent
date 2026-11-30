@@ -169,6 +169,26 @@ it('plans a no-write bootstrap and rejects unsupported options or overlapping co
   expect(await cli(f, ['bootstrap', '--port', '1e3'])).toMatchObject({ code: 1, stderr: expect.stringContaining('Port') })
 })
 
+it('accepts Ubuntu-style group-writable profiles only behind an owner-only directory', async () => {
+  const f = fixture(), profilesDir = dirname(f.profileDir), parent = privateDir(join(f.dir, 'install-parent'))
+  const installRoot = join(parent, 'studio')
+  chmodSync(profilesDir, 0o775); chmodSync(f.profileDir, 0o775); chmodSync(parent, 0o775)
+  const args = ['--profile', f.profile, '--dsh-home', f.dshHome]
+  const status = () => cli(f, ['status', ...args, '--json'])
+  const dryRun = () => cli(f, ['bootstrap', ...args, '--install-root', installRoot, '--dsh-bin', f.options.dshBin, '--dry-run'])
+  expect(mode(f.dshHome)).toBe(0o700)
+  expect(await status()).toMatchObject({ code: 0 })
+  expect(await dryRun()).toMatchObject({ code: 0, stdout: expect.stringContaining('"dryRun": true') })
+  expect(existsSync(installRoot)).toBe(false)
+  chmodSync(f.dshHome, 0o755)
+  for (const run of [status, dryRun]) expect(await run()).toMatchObject({ code: 1, stderr: expect.stringContaining('DSH profile directory must be owner controlled') })
+  chmodSync(f.dshHome, 0o700); chmodSync(f.profileDir, 0o777)
+  for (const run of [status, dryRun]) expect(await run()).toMatchObject({ code: 1, stderr: expect.stringContaining('DSH profile directory must be owner controlled') })
+  chmodSync(f.profileDir, 0o775)
+  await expect(bootstrapStudio({ ...f.options, installRoot }, { build: f.build })).resolves.toMatchObject({ dryRun: false })
+  expect(mode(installRoot)).toBe(0o700)
+})
+
 it('takes over a profile, retains unrelated YAML expressions and creates a mode-restricted SQLite backup', async () => {
   const f = fixture()
   const legacy = f.patchText.replace('- id: agent-studio-managed-worker\n', `- id: include:agent-studio-managed-worker-preset
