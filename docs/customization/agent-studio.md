@@ -6,7 +6,12 @@ Agent Studio 是 DSH Web 左侧的独立入口。默认进入 **Assistant**，�
 
 使用仅监听回环地址、单所有者且未启用 LiveShare 的 DSH Web。已在 DSH `0.2.2-rc.5` 的隔离配置档验证。Studio 使用 DSH Web 自带的所有者浏览器登录，不需要另外配置 Web Token；不要将该监听地址暴露到公网。
 
-从源码试用时，先在仓库运行 `pnpm build`。将以下覆盖层保存到仓库外，替换 `stateDir` 为此 Studio 实例专用的绝对目录。示例禁用同一 bundle 的 GitHub Ticket 条目，仅用于隔离试用；已有 Ticket 实例不需要改动。
+先在可信的 Agent Studio 仓库按锁文件安装依赖，再运行 `pnpm build` 生成 [本地部署工具](../../scripts/studio-deploy)。仓库外使用时可用 `--repo /absolute/path/to/agent-studio` 显式选择源码。两种部署方式按需择一，不要在同一 profile 混用：
+
+- **受管安装（支持自举更新）**：用 `bootstrap` 接管一个已存在、明确命名的 DSH profile，建议先执行 `--dry-run`。命令不会安装、升级 DSH，也不会启动或停止宿主。完整用法见[自举更新与回滚](#自举更新与回滚)。
+- **本地 bundle（只安装 Studio）**：执行 `scripts/studio-deploy pack`，将输出的 `.tgz` 绝对路径交给 `dsh plugin` 或 `plugin_manager` 安装到指定 profile。默认重新构建，`--skip-build` 复用已验证的本地构建，`--dsh-version <version>` 可覆盖自动探测，`--out-dir` 指定输出目录。归档只启用四个 Studio 条目，不启用 GitHub Ticket；默认数据目录是目标 DSH Home 下的 `agent-studio`，如需为不同 profile 指定独立绝对目录，可在打包时传 `--state-dir`。打包不修改任何 profile；普通 bundle 不会自动获得受管自更新配置。
+
+也可只从源码临时试用：将以下覆盖层保存到仓库外，替换 `stateDir` 为此 Studio 实例专用的绝对目录。示例禁用同一 bundle 的 GitHub Ticket 条目，仅用于隔离试用；已有 Ticket 实例不需要改动。
 
 ```yaml
 - id: agent-studio
@@ -50,7 +55,33 @@ DSH_HOME=/absolute/path/to/studio-test-home dsh --profile web \
 
 ## 自举更新与回滚
 
-自举更新只作用于当前受管的 Linux DSH Web 配置档，不升级 DSH 本身。建议先在独立 `HOME`、`DSH_HOME`、命名 profile 和回环端口验收，不要用正在服务的配置档试验。部署者需事先准备：
+自举更新只作用于当前受管的 Linux DSH Web 配置档，不升级 DSH 本身。建议先在独立 `HOME`、`DSH_HOME`、命名 profile 和回环端口验收，不要用正在服务的配置档试验。
+
+### 接管已有 profile
+
+```sh
+scripts/studio-deploy bootstrap --profile studio --dsh-home /absolute/path/to/studio-dsh-home \
+  --install-root /absolute/path/to/studio-install --port 3080 --dry-run
+```
+
+`--dry-run` 校验目录和配置、预览计划与重载参数，不构建也不写盘。核对后移除 `--dry-run` 才应用。默认运行固定的类型检查、测试和构建门禁；已另行验证时可用 `--skip-check` 仅运行 `pnpm build`。`--node-bin` 和 `--dsh-bin` 可指定真实 Node 可执行文件和 DSH 的 JavaScript 入口，而不是 shell 包装脚本。`--state-dir` 可显式指定数据目录；省略时沿用 profile 的配置，未配置才使用 `<dshHome>/agent-studio`。安装根不得与源码、Studio 数据目录或 DSH Home 嵌套；现有受管目录须为仅所有者可访问的真实目录。
+
+接管保持现有非 Studio 插件条目与 Studio 配置（六个已退役的旧键除外）。它将原补丁、已有的 profile `package.json` 及经 SQLite 备份接口验证的数据库快照写入 `<stateDir>/deploy-backups/` 下的私有目录，再发布并核对完整指纹。当 profile 已安装旧 `agent-studio` bundle 时先检查重复条目警告：Studio-only 旧 bundle 应在重启前移除；若同一旧 bundle 仍供 Ticket 使用，应先保留或迁移其独立 Ticket 配置，不要直接移除正在使用的服务。接管不会强停或自动重启 DSH；核对备份和重载参数后，由部署者重新启动目标 profile。
+
+### 查看状态与应急恢复
+
+```sh
+scripts/studio-deploy status --profile studio --dsh-home /absolute/path/to/studio-dsh-home --json
+scripts/studio-deploy rollback --profile studio --dsh-home /absolute/path/to/studio-dsh-home --to <release-id-or-update-id>
+```
+
+`status` 只读核验发布指针和指纹，显示最近更新状态及脱敏日志引用；宿主在线时还会经私有 socket 报告 PID、就绪状态和 SQLite/飞书健康。省略 `--json` 查看人类可读摘要。它不读取凭据或请求 Web 登录。
+
+`rollback` 默认只核验目标并预览，不修改发布指针或数据库；加 `--yes` 才在安装锁下切换 `current`。它接受保留的发布目录名，或更新 ID（将已验证的基线复制为新的回滚发布）。回滚不启动、不停止 DSH，也不会修改已登记的源码。只有需要恢复更新前数据库快照时，才以更新 ID 传 `--restore-db --yes`；先彻底停止当前宿主。工具会核验封存凭据并确认宿主已退出，在互斥锁保护下恢复数据库；此操作会用备份替换当前库，更新后写入不保留。一般发布回滚不应使用此选项。
+
+### 受管安装契约
+
+手动部署或排查时，以下是受管目录和宿主配方需要满足的约束：
 
 - 在与源码、Studio 数据目录和 DSH 数据目录分开的 `<installRoot>/releases/<release>` 中放置已构建的发布（Host、Web Client 和运行资产）。`<installRoot>/current` 是指向该目录的唯一活动符号链接，配置档必须通过 `current` 加载 Studio；不要直接引用物理发布路径。安装根、`releases`、每套发布的根和 Studio 数据目录要求仅所有者可访问（`0700`）。提供发布所需的运行时依赖，并保持 profile 所用依赖和运行入口在切换后可解析；依赖不随发布指针切换。发布内的运行资产不得是符号链接。为 `<stateDir>/runtime/health.sock` 选择足够短的绝对路径。
 - 每个 Studio 数据目录独占一个发布根；初次交接时控制器记录归属，不能与另一个 Profile 的数据目录共用。更换数据目录时另行部署托管发布根。受管 Linux 宿主需要 `/proc` 和 `/usr/bin/flock`。

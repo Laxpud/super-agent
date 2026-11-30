@@ -16,7 +16,8 @@ const clientOutput = (name: string) => ({ entryFileNames: 'client.js',
   footer: 'return module.exports; } });', intro: 'var module = { exports: {} }; var exports = module.exports;' })
 export default defineConfig([
   { entry: { index: 'src/index.ts', 'github-watch': 'src/sources/github.ts', 'feishu-watch': 'src/sources/feishu.ts',
-    'managed-worker': 'src/managed-worker/index.ts', 'self-update-runner': 'src/studio/self-update-runner.ts' }, outDir: 'lib', format: 'esm', fixedExtension: false, platform: 'node', target: 'es2024', dts: true, clean: true, define, deps: { neverBundle: [/^@deepseek-ai\//, 'zod', 'proper-lockfile', '@larksuiteoapi/node-sdk'] } },
+    'managed-worker': 'src/managed-worker/index.ts', 'self-update-runner': 'src/studio/self-update-runner.ts',
+    'studio-deploy': 'src/studio/deploy-cli.ts' }, outDir: 'lib', format: 'esm', fixedExtension: false, platform: 'node', target: 'es2024', dts: true, clean: true, define, deps: { neverBundle: [/^@deepseek-ai\//, 'zod', 'proper-lockfile', '@larksuiteoapi/node-sdk'] } },
   { entry: { client: 'src/client/index.tsx' }, outDir: 'lib', format: 'cjs', platform: 'browser', dts: false, clean: false, plugins: [raw],
     deps: { neverBundle: clientModules }, outputOptions: clientOutput('agent-studio') },
   { entry: { client: 'src/studio-web/index.tsx' }, outDir: 'studio-web/lib', format: 'cjs', platform: 'browser', dts: false,
