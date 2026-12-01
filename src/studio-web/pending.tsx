@@ -5,8 +5,13 @@ import { StudioApiError } from './api.ts'
 import { createQuery, nextPage, useQuery } from './query.ts'
 import { Button, chatTitle, FailureNotice, PageHeading, Pager, QueryStatus, Time, useStudio } from './ui.tsx'
 
-function PendingItem({ item, resolved, refresh }: { item: StudioPending; resolved: (item: StudioPending) => void; refresh: () => void }) {
-  const { t, state, open, call } = useStudio()
+export function PendingCard({ item: snapshot, refresh, onAnswered, inMessage = false }: {
+  item: StudioPending; refresh: () => void; onAnswered?: () => void; inMessage?: boolean
+}) {
+  const { t, state, open, call, reloadState } = useStudio()
+  // 同一事项的写入回执优先于滞后的轮询结果，不能再次开放已经处理的选择。
+  const [receipt, setReceipt] = useState<StudioPending>()
+  const item = snapshot.state === 'pending' ? receipt ?? snapshot : snapshot
   const [text, setText] = useState('')
   const [failure, setFailure] = useState<unknown>()
   const [busy, setBusy] = useState(false)
@@ -22,13 +27,15 @@ function PendingItem({ item, resolved, refresh }: { item: StudioPending; resolve
     try {
       const result = await call('answer', { id: item.id, value })
       if (result.id !== item.id || result.state !== 'resolved') throw new StudioApiError('badResponse', 200)
-      resolved(result)
+      setReceipt(result)
+      onAnswered?.()
       setText('')
     } catch (error) {
-      // 本地文本仍可复制或重试。刷新列表和标记，包括不轮询的旧页，以免其他渠道已处理的事项仍显示按钮。
       setFailure(error)
-      refresh()
     } finally {
+      // 写入失败也可能是飞书已经处理。保留草稿，同时刷新当前页和全局徽标。
+      refresh()
+      reloadState()
       running.current = false
       setBusy(false)
     }
@@ -38,10 +45,11 @@ function PendingItem({ item, resolved, refresh }: { item: StudioPending; resolve
     else if (item.recordSessionId) open({ kind: 'record', sessionId: item.recordSessionId })
     else open({ kind: 'chat', conversationId: item.conversationId, topicId: item.topicId })
   }
-  return <article className="as-card as-pending-item">
+  const Container = inMessage ? 'section' : 'article'
+  return <Container className={inMessage ? 'as-fields as-pending-item' : 'as-card as-pending-item'} data-pending-id={item.id}>
     <div className="as-meta">
       <span className="as-pill">{t(`pendingKind.${item.kind}`)}</span><span className="as-pill">{t(`pendingState.${item.state}`)}</span>
-      <Time value={item.createdAt} />
+      {!inMessage && <Time value={item.createdAt} />}
     </div>
     <h3>{item.title}</h3>
     <div className="as-meta">
@@ -71,31 +79,24 @@ function PendingItem({ item, resolved, refresh }: { item: StudioPending; resolve
       {item.answer && <p className="as-message-text">{item.answer}</p>}
       {item.answeredBy && <p className="as-meta">{t(`answerFrom.${item.answeredBy}`)}</p>}
     </div>}
-  </article>
+  </Container>
 }
 
 export function Pending({ cursors = [] }: { cursors?: number[] }) {
-  const { t, call, open, reloadState } = useStudio()
+  const { t, call, open } = useStudio()
   const before = cursors.at(-1)
   const query = useMemo(() => createQuery(signal => call('pending', { before }, signal), before === undefined ? 4000 : undefined), [call, before])
   const result = useQuery(query)
   const next = nextPage(cursors, result.data?.next)
-  const [answered, setAnswered] = useState<ReadonlyMap<string, StudioPending>>(() => new Map())
-  const refresh = () => { query.reload(); reloadState() }
+  const [answered, setAnswered] = useState(false)
   return <section className="as-detail">
     <PageHeading title={t('pending')} detail={t('pendingIntro')} />
     <Pager previous={cursors.length ? () => open({ kind: 'pending', cursors: cursors.slice(0, -1) }, true) : undefined}
       next={next !== undefined ? () => open({ kind: 'pending', cursors: [...cursors, next] }, true) : undefined}
       previousLabel={t('newerItems')} nextLabel={t('olderItems')} />
     <QueryStatus query={result} reload={query.reload} />
-    {answered.size > 0 && <p className="as-success" role="status">{t('answerSaved')}</p>}
+    {answered && <p className="as-success" role="status">{t('answerSaved')}</p>}
     {result.data && !result.data.items.length && <p className="as-empty">{t('emptyPending')}</p>}
-    {result.data?.items.map(item => <PendingItem key={item.id}
-      item={item.state === 'pending' ? answered.get(item.id) ?? item : item} refresh={refresh}
-      resolved={value => {
-        // 同一页可先后收到多条回执；任何旧快照都不能重新开放已经处理的选择。
-        setAnswered(current => new Map(current).set(value.id, value))
-        refresh()
-      }} />)}
+    {result.data?.items.map(item => <PendingCard key={item.id} item={item} refresh={query.reload} onAnswered={() => setAnswered(true)} />)}
   </section>
 }

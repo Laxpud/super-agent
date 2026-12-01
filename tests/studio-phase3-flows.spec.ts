@@ -549,6 +549,9 @@ describe('Studio Phase 3 owner flows', () => {
       .toEqual([taskA.taskId, taskB.taskId].sort())
     expect(await f.call('stopTask', { taskId: taskA.taskId })).toMatchObject({ status: 'cancelled', authorizationVersion: 2 })
     expect((await f.call('pending', {})).items).toEqual(expect.arrayContaining([expect.objectContaining({ id: itemA.id, state: 'expired' }), itemB]))
+    expect((await f.call('timeline', { conversationId: assistant })).pending).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: itemA.id, messageId: a.id, state: 'expired' }), itemB,
+    ]))
     await expect(f.call('answer', { id: itemA.id, value: itemA.options[0]! })).rejects.toMatchObject(expectError('QUESTION_EXPIRED', 409))
     expect(await f.call('task', { taskId: taskB.taskId })).toEqual(taskB)
     await f.call('answer', { id: itemB.id, value: itemB.options[0]! })

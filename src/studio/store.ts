@@ -114,6 +114,7 @@ export const STUDIO_SCHEMA = `
     answered_by TEXT CHECK (answered_by IN ('gui', 'feishu'))
   ) STRICT;
   CREATE INDEX IF NOT EXISTS agent_studio_pending_page ON agent_studio_pending((state = 'pending'), sequence);
+  CREATE INDEX IF NOT EXISTS agent_studio_pending_room ON agent_studio_pending(conversation_id, sequence);
   CREATE TABLE IF NOT EXISTS agent_studio_feishu_binding (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     scope TEXT,
@@ -503,6 +504,19 @@ export class StudioStore {
     const rows = this.db.prepare(`${MESSAGES} WHERE m.conversation_id = ? AND m.topic_id IS ? ${before === undefined ? '' : 'AND m.sequence < ?'}
       ORDER BY m.sequence DESC LIMIT ?`).all(conversationId, topicId ?? null, ...(before === undefined ? [] : [before]), STUDIO_PAGE_SIZE + 1) as unknown as MessageRow[]
     return page(rows, decodeMessage, row => row.sequence, true)
+  }
+
+  /** 本页锚点保留所有决定；未锚定的项只在所属时间线等待处理时出现。
+   * 主消息发起的确认会以原消息 id 作为话题坐标，因此即使锚点翻到了旧页，也属于主时间线。 */
+  timelinePending(conversationId: string, topicId: string | undefined, messages: StudioMessage[]): StudioPending[] {
+    this.assertReadable()
+    const rows = this.db.prepare(`WITH anchors AS (SELECT value FROM json_each(?))
+      SELECT p.* FROM agent_studio_pending p
+      LEFT JOIN agent_studio_message m ON m.id = p.message_id AND m.conversation_id = p.conversation_id
+      WHERE p.conversation_id = ? AND (p.id IN anchors OR p.message_id IN anchors OR (p.state = 'pending' AND
+        (COALESCE(p.topic_id, m.topic_id) IS ? OR (? IS NULL AND p.topic_id = m.id AND m.topic_id IS NULL))))
+      ORDER BY p.sequence`).all(JSON.stringify(messages.map(message => message.id)), conversationId, topicId ?? null, topicId ?? null) as unknown as PendingRow[]
+    return rows.map(decodePending)
   }
 
   startMessage(id: string, sessionId: string, parallel = false): void {

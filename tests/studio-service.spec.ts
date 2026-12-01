@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import { ManagedWorkerStore } from '../src/managed-worker/store.ts'
 import { StudioPendingBroker } from '../src/studio/pending.ts'
-import { ASSISTANT_CONVERSATION } from '../src/studio/protocol.ts'
+import { ASSISTANT_CONVERSATION, STUDIO_PAGE_SIZE, type StudioPending } from '../src/studio/protocol.ts'
 import { StudioService } from '../src/studio/service.ts'
 import { newStudioSessionId } from '../src/studio/source.ts'
 
@@ -68,6 +68,29 @@ describe('Studio owner conversation and Feishu port', () => {
     expect((await f.timeline(base.id)).items.map(item => item.channel)).toEqual(['feishu', 'studio', 'gui'])
   })
 
+  it('includes page-linked decisions and every active item in scope without leaking other topics or projects', async () => {
+    const f = fixture()
+    const root = await f.send('old-root', 'Start here'), topic = await f.send('in-topic', 'Topic request', root.id)
+    const add = (id: string, fields: Partial<StudioPending> = {}) => f.store.addPending({ id, conversationId: assistant,
+      kind: 'question', requester: 'Assistant', title: id, detail: '', options: [], acceptsText: true,
+      mobile: 'topic', state: 'pending', createdAt: Date.now(), ...fields })
+    const anchor = { messageId: root.id, topicId: root.id }
+    add('older-active', anchor); add('older-expired', { ...anchor, state: 'expired' }); add('update-without-source')
+    add('topic-only', { topicId: root.id, messageId: topic.id }); add('foreign', { conversationId: 'other-project' })
+    for (let i = 0; i < STUDIO_PAGE_SIZE; i++) await f.send(`new-${i}`, `Message ${i}`)
+    const notice = add('confirmation', { ...anchor, kind: 'confirmation', options: ['Yes', 'No'], mobile: 'card' })
+    f.store.settlePending(notice.id, 'resolved', 'No', 'feishu')
+    const page = await f.timeline()
+    expect(page.items.some(message => message.id === root.id)).toBe(false)
+    expect(page.items.at(-1)?.id).toBe(notice.id)
+    expect(page.pending?.map(item => item.id)).toEqual(['older-active', 'update-without-source', notice.id])
+    expect(page.pending?.at(-1)).toMatchObject({ state: 'resolved', answeredBy: 'feishu', answer: 'No' })
+    const previous = await f.api.timeline({ conversationId: assistant, before: page.next }, f.signal)
+    expect(previous.pending?.map(item => item.id)).toEqual(['older-active', 'older-expired', 'update-without-source', notice.id])
+    expect((await f.timeline(root.id)).pending?.map(item => item.id)).toEqual(['older-active', 'topic-only'])
+    expect((await f.api.pending({}, f.signal)).items.map(item => item.id)).toContain('foreign')
+  })
+
   it('answers only an exact live item and updates its original card across channels', async () => {
     const f = fixture()
     f.service.feishu.activate(scope, Date.now())
@@ -88,6 +111,8 @@ describe('Studio owner conversation and Feishu port', () => {
     expect(f.service.feishu.answer({ scope: 'unbound', messageId: 'om_card', pendingId: id, value: 'Create project' })).toBe(false)
     await f.receive('om_approve', '批准', 'om_card')
     await expect(waiting).resolves.toBe('Create project')
+    expect((await f.timeline()).pending).toMatchObject([{ id, state: 'resolved', answeredBy: 'feishu' }])
+    expect((await f.api.state({}, f.signal)).pendingCount).toBe(0)
     expect(() => f.api.answer({ id, value: 'Create project' }, f.signal)).toThrow('already been handled')
     expect(f.service.feishu.answer({ scope, messageId: 'om_card', pendingId: id, value: 'Create project' })).toBe(false)
     const refusal = f.service.feishu.next(scope)!
@@ -145,6 +170,8 @@ describe('Studio owner conversation and Feishu port', () => {
     const [item] = (await f.api.pending({}, f.signal)).items
     expect(item).toMatchObject({ kind: 'blocked', state: 'pending', mobile: 'unsupported', conversationId: project.id,
       taskId, recordSessionId: 'exact-worker', detail: 'Owner provides the source' })
+    expect((await f.api.timeline({ conversationId: project.id }, f.signal)).pending).toEqual([item])
+    expect((await f.timeline()).pending).toEqual([])
     expect(f.service.feishu.next(scope)).toMatchObject({ kind: 'pending', pending: { id: item!.id, mobile: 'unsupported' } })
     const settled = await f.api.answer({ id: item!.id, value: 'The source is now verified.' }, f.signal)
     expect(settled).toMatchObject({ state: 'resolved', answeredBy: 'gui', answer: 'The source is now verified.' })

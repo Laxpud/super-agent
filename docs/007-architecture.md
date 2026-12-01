@@ -416,7 +416,9 @@ Approval drains existing work; the Linux controller holds a `flock` on the owner
 | `src/studio/self-update-controller.ts`, `self-update-runner.ts` | Hand a sealed run to a detached Linux controller that checks exact process identities, switches one managed pointer, verifies the new Host and attempts at most one restoration |
 | `src/studio/deploy.ts` | Provisions a verified managed release and backs up a profile, packs Studio-only bundle rows, reads redacted health and update state, and performs emergency rollback under the install and Host locks |
 | `src/studio/deploy-cli.ts` | Validates the subcommand flags and renders deployment plans, archive paths, redacted status and rollback receipts for the executable wrapper |
-| `src/studio/feishu.ts` | Maintains one verified private-chat connection and mirrors visible text, topic replies and pending-card states |
+| `src/studio/feishu.ts` | Maintains one verified private-chat connection, binds message cards to their first receipt and updates pending cards in place |
+| `src/studio/feishu-message.ts` | Builds compact owner cards or Markdown answer cards and splits oversized messages within the serialized UTF-8 budget |
+| `src/studio/markdown-links.ts` | Shares inline-link, local-path and fenced-code recognition between the Feishu adapter and the Web renderer |
 | `src/studio/feishu-binding.ts` | Validates the bot and owner private-chat binding and retains the stable scope used by existing SQLite records |
 | `src/studio/feishu-sdk.ts` | Uses the official Node SDK to verify the bot, listen for private-chat events and validate delivery receipts without logging credentials or payloads |
 | `src/studio/settings-protocol.ts`, `settings-schema.ts` | Defines and validates the versioned Host settings contract and one-time Feishu verification requests; secrets are never returned in configuration snapshots |
@@ -425,7 +427,8 @@ Approval drains existing work; the Linux controller holds a `flock` on the owner
 | `src/studio/settings-credentials.ts`, `settings-directory.ts` | Keeps Feishu secrets in DSH credentials and prepares a verified database copy or explicitly empty directory after a clean stop |
 | `src/studio-web/index.tsx` | Adds a standalone sidebar entry and main panel, with literal-text tool cards for current Worker tools and historical Draft results |
 | `src/studio-web/workspaces.ts` | Keeps implicit and explicitly bound Studio Sessions out of the browser catalog presentation without changing Host storage |
-| `src/studio-web/studio.tsx`, `conversation.tsx` | Standalone sidebar navigation, Assistant and project conversations (read only once archived), topics, quotes and result provenance |
+| `src/studio-web/studio.tsx`, `conversation.tsx` | Sidebar navigation, Assistant and project timelines, inline pending cards, topics, quotes and result provenance |
+| `src/studio-web/markdown.tsx` | Renders AI messages and artifacts as React elements with HTTP(S) links, literal HTML and copyable fenced code |
 | `src/studio-web/tasks.tsx` | Unified task ledger by status scope and conversation, cursor paging, literal Host check receipts, direct stop and links to the read-only source or pending queue |
 | `src/studio-web/projects.tsx` | Project creation, archive navigation, epoch-checked management and Leader changes, and the project archive editor that becomes read only when archived |
 | `src/studio-web/preferences.tsx` | Global and project preferences, explicit creation, version-checked editing and confirmed forgetting |
@@ -510,7 +513,8 @@ Approval drains existing work; the Linux controller holds a `flock` on the owner
 | `tests/studio-v1-store.spec.ts` | SQLite task and execution constraints, V0 migration without protected result disclosure, project epoch fencing, archives and preference tombstones |
 | `tests/studio-v1-host.spec.ts` | Settings round trips and legacy projection, Worker model routing and failure classification, and the live Worker tool guard with workspace-write recorded |
 | `tests/studio-phase3-flows.spec.ts` | Populated V0/V1 to V2 migrations, exact owner forwarding and deduplicated replies, Feishu intake recovery, project epoch revocation, per-task stop, and scoped dynamic context in a real SQLite ledger |
-| `tests/studio-service.spec.ts`, `studio-feishu.spec.ts` | Shared conversation intake, topic and confirmation addressing, task blocker clearance, SDK payloads and Feishu binding with offline network fixtures |
+| `tests/studio-service.spec.ts`, `studio-feishu.spec.ts` | Shared conversation intake, page-scoped pending decisions, task blocker clearance, Card 2.0 size and reply receipts with offline network fixtures |
+| `tests/studio-markdown.spec.tsx` | Studio Markdown structure, copy feedback, literal HTML and local or unsafe link handling |
 | `tests/studio-web.spec.tsx`, `studio-workspace.spec.ts` | Sidebar/main entry, literal tool output, read-only history, settings CAS, task filters and receipts, project lifecycle and archive, scoped preferences, reversible hiding of Studio Sessions, and update polling, decisions, diagnostic redaction and rollback requests |
 | `tests/studio-self-update.spec.ts` | Managed releases, fixed precheck/consent gates, sealed SQLite restoration, controller-crash convergence, dead-PID lock recovery, private health origin and deadlines, install ownership, and redacted HTTP failure receipts |
 | `tests/studio-deploy.spec.ts` | No-write bootstrap and rollback previews, path and argv validation, WAL-consistent backups, Cordis patch preservation, verified archives, redacted socket status, and offline SQLite restoration |

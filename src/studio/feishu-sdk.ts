@@ -201,9 +201,9 @@ export class StudioFeishuSdk {
     return this.reply(chatId, messageId, 'text', { text }, key, signal, inThread)
   }
 
-  /** 在指定的原生话题内发送卡片，并确认卡片回执也属于配置的私聊。 */
-  replyCard(chatId: string, messageId: string, card: object, key: string, signal: AbortSignal): Promise<string> {
-    return this.reply(chatId, messageId, 'interactive', card, key, signal)
+  /** 回复指定私聊消息；主时间线显式传 false，不把普通问答变成话题。 */
+  replyCard(chatId: string, messageId: string, card: object, key: string, signal: AbortSignal, inThread = true): Promise<string> {
+    return this.reply(chatId, messageId, 'interactive', card, key, signal, inThread)
   }
 
   /** 更新已绑定的原卡片。此 API 不返回新消息 ID，仅用业务状态码确认成功。 */

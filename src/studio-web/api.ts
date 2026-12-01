@@ -122,7 +122,7 @@ function readable(op: StudioOp, value: unknown): boolean {
         ? choice(value.reason, ['FEISHU_BOT_UNCONFIRMED', 'FEISHU_BOT_MISMATCH', 'FEISHU_CONNECTION_UNCONFIRMED'])
         : value.state === 'cancelled' || value.state === 'expired')
     case 'settings': return settings(value)
-    case 'timeline': return page(value, message)
+    case 'timeline': return page(value, message) && optional(value.pending, list => items(list, pending))
     case 'message': case 'send': return message(value)
     case 'messageStatus': return intake(value)
     case 'feishuMessageStatus': case 'resubmitFeishuMessage': return text(value.feishuMessageId) && intake(value)

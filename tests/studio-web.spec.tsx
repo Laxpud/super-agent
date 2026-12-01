@@ -180,11 +180,78 @@ it('opens an older quote directly, keeps topic replies off the main timeline, an
   expect(document.activeElement).toBe(node('h2'))
 })
 
-it('reports unreadable data without losing the current timeline and can retry', async () => {
+it('places pending cards once at their anchors or above the composer and refreshes GUI and Feishu decisions with the global badge', async () => {
+  vi.useFakeTimers()
+  const owner = message('root', 'Start here'), notice = message('approve', 'Duplicate notice', { role: 'assistant', channel: 'studio' })
+  let decision: StudioPending = { ...confirmation, id: notice.id, conversationId: 'assistant', messageId: owner.id }
+  let question: StudioPending = { ...decision, id: 'unit', title: 'Which unit?', kind: 'question', options: [], acceptsText: true }
+  let update: StudioPending = { ...decision, id: 'self-update', title: 'Switch release?', messageId: undefined }
+  const app = server(({ op, input }) => {
+    if (op === 'timeline') return { items: [owner, notice], pending: [decision, question, ...(update.state === 'pending' ? [update] : [])] }
+    if (op === 'pending') return { items: [confirmation, update, question, decision] }
+    if (op === 'answer') {
+      app.state.pendingCount--
+      if (input.id === update.id) {
+        expect(input.value).toBe('Decline')
+        update = { ...update, answer: 'Decline', answeredBy: 'gui', state: 'resolved' }
+        return update
+      }
+      expect(input).toEqual({ id: question.id, value: 'metres' })
+      question = { ...question, answer: 'metres', answeredBy: 'gui', state: 'resolved' }
+      return question
+    }
+  })
+  app.state.pendingCount = 4
+  await render(slots().main)
+  const timeline = node('.as-timeline')
+  expect(Array.from(timeline.querySelectorAll('article'), item => item.dataset.messageId ?? item.dataset.pendingId))
+    .toEqual([owner.id, question.id, decision.id, update.id])
+  expect(timeline.textContent).not.toContain('Duplicate notice')
+  expect(timeline.lastElementChild?.textContent).toContain(update.title)
+  expect(timeline.nextElementSibling).toBe(node('.as-composer'))
+  await change(node('textarea', timeline), 'metres')
+  await click(en.answer, timeline)
+  expect(node('[data-pending-id="unit"]').textContent).toContain(en['answerFrom.gui'])
+  const count = () => node('.as-nav .as-count')
+  expect(count().textContent).toBe('3')
+  decision = { ...decision, state: 'resolved', answer: 'Decline', answeredBy: 'feishu' }
+  app.state.pendingCount--
+  await act(async () => { await vi.advanceTimersByTimeAsync(4_000) })
+  expect(node('[data-pending-id="approve"]').textContent).toContain(en['answerFrom.feishu'])
+  expect(Array.from(node('[data-pending-id="approve"]').querySelectorAll('button'), el => el.textContent)).not.toContain('Approve')
+  expect(count().textContent).toBe('2')
+  await click('Decline', node('[data-pending-id="self-update"]'))
+  expect(timeline.querySelector('[data-pending-id="self-update"]')).toBeNull()
+  expect(count().textContent).toBe('1')
+  await click(count().closest('button')!)
+  expect(node(`[data-pending-id="${confirmation.id}"]`).textContent).toContain('Project A')
+  expect(node('[data-pending-id="self-update"]').textContent).toContain('Assistant')
+})
+
+it('keeps all three avatar roles left-aligned, renders only Feishu attribution and preserves literal owner input', async () => {
+  const source = { sessionId: record.id, eventSeq: 3 }
+  server(({ op }) => op === 'timeline' ? { items: [message('u', '**original**\nnext'),
+    message('a', '# Analysis', { role: 'assistant', channel: 'studio', artifacts: [{ title: 'Result', text: '~~old~~', source }] }),
+    message('l', '*plan*', { role: 'leader', channel: 'studio' }), message('f', 'Mobile', { channel: 'feishu' })] } : undefined)
+  await render(slots().main)
+  for (const role of ['user', 'assistant', 'leader']) {
+    const row = node(`[data-role="${role}"]`)
+    expect(node('.as-avatar', row).getAttribute('aria-hidden')).toBe('true')
+    expect(getComputedStyle(row).alignSelf).toBe('start')
+    expect(getComputedStyle(row).width).toBe('100%')
+  }
+  expect(node('[data-message-id="u"] .as-message-text').textContent).toBe('**original**\nnext')
+  expect(node('[data-message-id="a"] h1').textContent).toBe('Analysis')
+  expect(node('[data-message-id="l"] em').textContent).toBe('plan')
+  expect(node('.as-artifact del').textContent).toBe('old')
+  expect(Array.from(document.querySelectorAll('.as-message header .as-pill'), pill => pill.textContent)).toEqual([en['channel.feishu']])
+})
+
+it.each([{ items: [null] }, { items: [], pending: [{}] }])('retains the current timeline and retries when its messages or pending cards are unreadable', async invalid => {
   let stateReads = 0, timelineReads = 0
   server(({ op }) => {
     if (op === 'state' && ++stateReads === 1) return { projects: null }
-    if (op === 'timeline') return timelineReads++ === 1 ? { items: [null] } : { items: [message('saved', 'Saved earlier')] }
+    if (op === 'timeline') return timelineReads++ === 1 ? invalid : { items: [message('saved', 'Saved earlier')] }
   })
   await render(slots().main)
   expect(node('.as-banner [role="alert"]').textContent).toContain(en.badResponse)

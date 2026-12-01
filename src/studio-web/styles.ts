@@ -76,8 +76,37 @@ export const styles = `
   padding: 12px 14px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px;
   background: var(--dsw-alias-bg-layer-1); display: grid; gap: 8px; overflow-wrap: anywhere;
 }
-.as-studio .as-message { flex: none; width: min(100%, 50rem); }
-.as-studio .as-message[data-role='user'] { align-self: end; background: var(--dsw-alias-bg-module-platform); }
+.as-studio .as-message { flex: none; width: 100%; min-width: 0; grid-template-columns: minmax(0, 1fr); align-self: start; }
+.as-studio .as-message[data-role='user'] { background: var(--dsw-alias-bg-module-platform); }
+.as-studio .as-message[data-role='assistant'] { border-inline-start: 3px solid var(--dsw-alias-border-selected); }
+.as-studio .as-message[data-role='leader'] { border-inline-start: 3px solid var(--dsw-alias-state-success-primary); }
+.as-studio .as-avatar {
+  width: 28px; height: 28px; padding: 5px; border-radius: 8px; color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l2);
+}
+.as-studio [data-role='assistant'] .as-avatar { color: var(--dsw-alias-state-business-primary); }
+.as-studio [data-role='leader'] .as-avatar { color: var(--dsw-alias-state-success-primary); }
+.as-studio .as-markdown { display: grid; grid-template-columns: minmax(0, 1fr); gap: .65em; min-width: 0; line-height: 1.55; }
+.as-studio .as-markdown :is(p, blockquote) { white-space: pre-wrap; }
+.as-studio .as-markdown :is(ul, ol, blockquote, pre, h5, h6) { margin: 0; }
+.as-studio .as-markdown h1 { font-size: 1.5em; }
+.as-studio .as-markdown h2 { font-size: 1.3em; }
+.as-studio .as-markdown h3 { font-size: 1.15em; }
+.as-studio .as-markdown :is(ul, ol) { padding-inline-start: 1.6em; }
+.as-studio .as-markdown blockquote { padding-inline-start: .85em; border-inline-start: 3px solid var(--dsw-alias-border-selected); color: var(--dsw-alias-label-secondary); }
+.as-studio .as-markdown hr { width: 100%; margin: .3em 0; border: 0; border-top: 1px solid var(--dsw-alias-border-l2); }
+.as-studio .as-markdown a { color: var(--dsw-alias-state-business-primary); text-decoration: underline; }
+.as-studio .as-markdown code { font-family: ui-monospace, monospace; }
+.as-studio .as-markdown :not(pre) > code { padding: 1px 4px; background: var(--dsw-alias-bg-layer-2); border-radius: 4px; }
+.as-studio .as-code-block { min-width: 0; background: var(--dsw-alias-bg-layer-2); border-radius: 8px; }
+.as-studio .as-code-block pre { overflow: auto; padding: 8px 12px; white-space: pre; }
+.as-studio .as-code-tools { display: flex; align-items: center; gap: 8px; padding: 4px 6px 0 12px; color: var(--dsw-alias-label-secondary); font-size: 12px; }
+.as-studio .as-code-tools [role='status'] { margin-inline-start: auto; }
+.as-studio .as-table-scroll { overflow-x: auto; }
+.as-studio .as-markdown table { border-collapse: collapse; }
+.as-studio .as-markdown :is(th, td) { border: 1px solid var(--dsw-alias-border-l2); text-align: start; padding: 4px 9px; }
+.as-studio .as-markdown th { background: var(--dsw-alias-bg-layer-2); }
+.as-studio .as-nav .as-count { color: var(--dsw-alias-state-error-primary); }
 .as-studio [data-focused] { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
 .as-studio .as-message-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }
 .as-studio .as-meta, .as-studio .as-muted { color: var(--dsw-alias-label-secondary); font-size: 12px; }
@@ -115,7 +144,7 @@ export const styles = `
 .as-studio .as-composer textarea { max-height: 22vh; }
 .as-studio .as-artifact { padding: 7px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; }
 .as-studio .as-artifact summary { cursor: pointer; }
-.as-studio .as-artifact[open] .as-message-text { margin: 6px 0; max-height: 22rem; overflow: auto; }
+.as-studio .as-artifact[open] :is(.as-message-text, .as-artifact-body) { margin: 6px 0; max-height: 22rem; overflow: auto; }
 .as-studio .as-search { display: flex; gap: 8px; }
 .as-studio .as-search input { flex: 1; }
 .as-studio .as-record-list, .as-studio .as-event-list { padding: 0; margin: 0; list-style: none; display: grid; gap: 7px; }

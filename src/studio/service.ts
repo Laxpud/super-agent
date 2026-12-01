@@ -467,6 +467,12 @@ export class StudioService {
     return SELF_UPDATE_PENDING_ID.test(id) ? this.updates().answer(id, value, by) : this.sessions.answer(id, value, by, via)
   }
 
+  private pendingSource(item: StudioPending): StudioPending {
+    const recordSessionId = item.kind === 'blocked' ? this.domain.studioPendingRecord(item.id) : undefined
+    return recordSessionId && (this.store.session(recordSessionId) || this.domain.studioSession(recordSessionId))
+      ? { ...item, recordSessionId } : item
+  }
+
   readonly operations: Omit<StudioHttpOperations, StudioConfigurationOp> = {
     selfUpdateStatus: ({ updateId }) => this.runtime?.updates?.status(updateId) ?? disabledSelfUpdateStatus(),
     prepareSelfUpdate: (input, signal) => this.updates().prepareUpdate(input, signal),
@@ -481,7 +487,9 @@ export class StudioService {
     timeline: ({ conversationId, topicId, before }) => {
       this.conversation(conversationId)
       if (topicId && !this.store.message(conversationId, topicId)) throw new StudioError('TOPIC_NOT_FOUND', 'Studio topic not found.', 404)
-      return this.store.messages(conversationId, topicId, before)
+      this.refreshBlockers()
+      const page = this.store.messages(conversationId, topicId, before)
+      return { ...page, pending: this.store.timelinePending(conversationId, topicId, page.items).map(item => this.pendingSource(item)) }
     },
     message: ({ conversationId, id }) => {
       this.conversation(conversationId)
@@ -538,11 +546,7 @@ export class StudioService {
     pending: ({ before }) => {
       this.refreshBlockers()
       const page = this.store.pending(before)
-      return { ...page, items: page.items.map(item => {
-        const recordSessionId = item.kind === 'blocked' ? this.domain.studioPendingRecord(item.id) : undefined
-        return recordSessionId && (this.store.session(recordSessionId) || this.domain.studioSession(recordSessionId))
-          ? { ...item, recordSessionId } : item
-      }) }
+      return { ...page, items: page.items.map(item => this.pendingSource(item)) }
     },
     answer: ({ id, value }) => studioBlockTarget(id) ? this.answerBlock(id, value, 'gui') : this.answerConfirmation(id, value, 'gui', 'gui'),
     records: ({ query, before }) => this.store.records(query, before),

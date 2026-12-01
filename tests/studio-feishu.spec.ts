@@ -173,25 +173,68 @@ describe('Studio Feishu official SDK channel', () => {
     expect(warn).toHaveBeenCalledWith('Studio Feishu long connection is unavailable')
   })
 
-  it('mirrors only the visible text with explicit attribution, threading through the exact mapped parent', async () => {
+  it('mirrors GUI text as a compact grey card and replies to that receipt with safe mobile Markdown on the main timeline', async () => {
     let sequence = 0
     installHttp(() => receipt(`om_out${++sequence}`))
     const queue: StudioFeishuDelivery[] = []
     const { adapter, port } = harness(queue)
     ;(await socket()).open()
-    queue.push({ id: 'gui-message', kind: 'message', channel: 'gui', text: '来自工作室的指令' },
-      { id: 'assistant-message', kind: 'message', channel: 'studio', parentId: 'om_origin', text: '看到了。' },
+    queue.push({ id: 'gui-message', kind: 'message', channel: 'gui', text: '**来自工作室的指令**' })
+    adapter.wake()
+    await vi.waitFor(() => expect(port.finish).toHaveBeenCalledWith('gui-message', 'om_out1'))
+    const parentId = port.finish.mock.calls[0]![1]!
+    const example = '```md\n[file](file:///example)\n```', link = '[web](https://example.org/path)'
+    queue.push({ id: 'assistant-message', kind: 'message', channel: 'studio', parentId, inThread: false,
+      text: `**答复** [log](file:///tmp/log) [src](</project/a b>) ${link}\n${example}` },
       { id: 'card-reply', kind: 'pending', parentId: 'om_origin', pending: confirmation })
     adapter.wake()
     await vi.waitFor(() => expect(port.finish).toHaveBeenCalledTimes(3))
     const calls = writes()
-    expect(calls.map(path)).toEqual(['/open-apis/im/v1/messages', '/open-apis/im/v1/messages/om_origin/reply', '/open-apis/im/v1/messages/om_origin/reply'])
+    expect(calls.map(path)).toEqual(['/open-apis/im/v1/messages', '/open-apis/im/v1/messages/om_out1/reply', '/open-apis/im/v1/messages/om_origin/reply'])
     expect(calls[0]?.params).toEqual({ receive_id_type: 'open_id' })
-    expect(body(calls[0]!)).toMatchObject({ receive_id: binding.ownerOpenId, msg_type: 'text', content: JSON.stringify({ text: '你 · 来自 GUI\n来自工作室的指令' }),
-      uuid: expect.stringMatching(/^studio-[0-9a-f]{32}$/) })
-    expect(body(calls[1]!)).toMatchObject({ msg_type: 'text', reply_in_thread: true, content: JSON.stringify({ text: 'Assistant\n看到了。' }) })
+    expect(body(calls[0]!)).toMatchObject({ receive_id: binding.ownerOpenId, msg_type: 'interactive', uuid: expect.stringMatching(/^studio-[0-9a-f]{32}-0$/) })
+    expect(JSON.parse(body(calls[0]!).content)).toMatchObject({ schema: '2.0', body: { elements: [{ tag: 'column_set', background_style: 'grey-50',
+      columns: [{ elements: [{ text: { tag: 'plain_text', content: '你 · 来自 Web' } }, { text: { tag: 'plain_text', content: '**来自工作室的指令**' } }] }] }] } })
+    expect(body(calls[1]!)).toMatchObject({ msg_type: 'interactive', reply_in_thread: false })
+    expect(JSON.parse(body(calls[1]!).content)).toEqual({ schema: '2.0', config: { update_multi: true },
+      body: { elements: [{ tag: 'markdown', content: `**答复** \`log\` \`src\` ${link}\n${example}` }] } })
     expect(body(calls[2]!)).toMatchObject({ msg_type: 'interactive', reply_in_thread: true })
     expect(port.finish.mock.calls).toEqual([['gui-message', 'om_out1'], ['assistant-message', 'om_out2'], ['card-reply', 'om_out3']])
+  })
+
+  it.each(['studio', 'gui'] as const)('splits %s cards on paragraph, line and code point boundaries and binds only the first receipt', async channel => {
+    let sequence = 0
+    installHttp(() => receipt(`om_part${++sequence}`))
+    const paragraph = '字'.repeat(8_000) + '\n\n', long = '🧪"\\'.repeat(4_000), text = paragraph + 'second line\n' + long
+    const { port } = harness([{ id: 'long', kind: 'message', channel, parentId: 'om_thread', text }])
+    ;(await socket()).open()
+    await vi.waitFor(() => expect(port.finish).toHaveBeenCalledExactlyOnceWith('long', 'om_part1'))
+    const key = body(writes()[0]!).uuid!.slice(0, -2)
+    const parts = writes().map((request, index) => {
+      expect(path(request)).toBe('/open-apis/im/v1/messages/om_thread/reply')
+      const data = body(request)
+      expect(data).toMatchObject({ reply_in_thread: true, msg_type: 'interactive', uuid: `${key}-${index}` })
+      expect(Buffer.byteLength(data.content)).toBeLessThanOrEqual(28_000)
+      const [element] = JSON.parse(data.content).body.elements
+      const part: string = channel === 'gui' ? element.columns[0].elements[1].text.content : element.content
+      expect(part.isWellFormed()).toBe(true)
+      return part
+    })
+    expect(parts.length).toBeGreaterThan(2)
+    expect(parts[0]?.startsWith(paragraph)).toBe(true)
+    expect(parts[0]?.endsWith('\n')).toBe(true)
+    expect(parts.join('')).toBe(text)
+  })
+
+  it('keeps long fenced examples literal on every card and leaves partial sends unconfirmed', async () => {
+    const sample = '[example](file:///not-a-link)\n'.repeat(1_500)
+    installHttp(request => body(request).uuid?.endsWith('-0') ? receipt('om_first') : { code: 123 })
+    const { port } = harness([{ id: 'code', kind: 'message', channel: 'studio', text: `\`\`\`md\n${sample}\`\`\`` }])
+    ;(await socket()).open()
+    await vi.waitFor(() => expect(port.finish).toHaveBeenCalledExactlyOnceWith('code'))
+    const parts = writes().map(request => JSON.parse(body(request).content).body.elements[0].content as string)
+    expect(parts).toHaveLength(2)
+    for (const part of parts) expect(part).toMatch(/^```md\n(?:\[example\]\(file:\/\/\/not-a-link\)\n)+```$/)
   })
 
   it('answers a V2 button immediately but updates only the exact saved card via the delivery queue', async () => {
@@ -238,6 +281,19 @@ describe('Studio Feishu official SDK channel', () => {
       patch.resolve({ code: 0 })
       await vi.waitFor(() => expect(port.finish).toHaveBeenCalledWith('settled-card', 'om_card'))
     } finally { patch.resolve({ code: 0 }) }
+  })
+
+  it('preserves literal authorization text and falls back to the entire scope when a confirmation exceeds the card budget', async () => {
+    const literal = '<at id=all>**scope** [local](/private)', detail = `${literal}\n`.repeat(1_100)
+    const { port } = harness([{ id: 'literal', kind: 'pending', pending: { ...confirmation, detail: literal } },
+      { id: 'oversized', kind: 'pending', pending: { ...confirmation, detail } }])
+    ;(await socket()).open()
+    await vi.waitFor(() => expect(port.finish).toHaveBeenCalledTimes(2))
+    const [card, full] = writes().map(body)
+    expect(JSON.parse(card!.content).body.elements).toContainEqual({ tag: 'div', text: { tag: 'plain_text', content: literal } })
+    expect(card!.content).not.toContain('"tag":"markdown"')
+    expect(full!.msg_type).toBe('text')
+    expect(JSON.parse(full!.content).text).toContain(detail)
   })
 
   it('has no choice buttons for expired, unsupported, or exact-card text questions', async () => {

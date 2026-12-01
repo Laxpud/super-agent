@@ -1,6 +1,8 @@
 /** 主时间线、独立话题和跨分页的原消息入口。 */
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react'
-import { ASSISTANT_CONVERSATION, STUDIO_TEXT_LIMIT, type StudioMessage } from '../studio/protocol.ts'
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useSyncExternalStore, type ReactNode } from 'react'
+import { ASSISTANT_CONVERSATION, STUDIO_TEXT_LIMIT, type StudioMessage, type StudioPending } from '../studio/protocol.ts'
+import { Markdown } from './markdown.tsx'
+import { PendingCard } from './pending.tsx'
 import { addressKey, reference, snippet, type Address } from './drafts.ts'
 import { ProjectBar } from './projects.tsx'
 import { createQuery, nextPage, useQuery } from './query.ts'
@@ -44,8 +46,8 @@ function QuoteJump({ conversationId, id, text, drafting = false }: {
   </button>
 }
 
-function Message({ message, inTopic = false, focused = false, readOnly = false }: {
-  message: StudioMessage; inTopic?: boolean; focused?: boolean; readOnly?: boolean
+function Message({ message, inTopic = false, focused = false, readOnly = false, children }: {
+  message: StudioMessage; inTopic?: boolean; focused?: boolean; readOnly?: boolean; children?: ReactNode
 }) {
   const { t, open } = useStudio()
   const { reply, quote } = useMessageActions()
@@ -54,11 +56,16 @@ function Message({ message, inTopic = false, focused = false, readOnly = false }
   return <article ref={original} className="as-message" data-role={message.role} data-message-id={message.id}
     data-focused={focused || undefined} tabIndex={focused ? -1 : undefined}>
     <header className="as-meta">
-      <strong>{t(`role.${message.role}`)}</strong><span className="as-pill">{t(`channel.${message.channel}`)}</span>
+      <svg aria-hidden="true" className="as-avatar" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinejoin="round">
+        {message.role === 'user' ? <><circle cx="10" cy="6" r="3" /><path d="M3 17a7 7 0 0 1 14 0" /></>
+          : message.role === 'assistant' ? <><rect x="2" y="6" width="16" height="11" rx="3" /><path d="M10 2v4M6 10v3m8-3v3" /></>
+          : <><path d="m2 6 4 3 4-6 4 6 4-3-2 9H4Z" /><path d="M5 18h10" /></>}
+      </svg>
+      <strong>{t(`role.${message.role}`)}</strong>{message.channel === 'feishu' && <span className="as-pill">{t('channel.feishu')}</span>}
       <Time value={message.createdAt} />
     </header>
     {message.quote && <QuoteJump conversationId={message.conversationId} id={message.quote.messageId} text={message.quote.text} />}
-    {message.text && <div className="as-message-text">{message.text}</div>}
+    {children ?? (message.text && (message.role === 'user' ? <div className="as-message-text">{message.text}</div> : <Markdown text={message.text} t={t} />))}
     {(message.status || message.feishuDelivery) && <div className="as-meta">
       {message.status && <span className="as-pill" data-tone={message.status === 'failed' ? 'error'
         : message.status === 'interrupted' ? 'warn' : undefined}>{t(`status.${message.status}`)}</span>}
@@ -69,7 +76,7 @@ function Message({ message, inTopic = false, focused = false, readOnly = false }
     {!!message.artifacts?.length && <div className="as-artifacts">
       {message.artifacts.map((artifact, index) => <details key={index} className="as-artifact">
         <summary>{artifact.title}</summary>
-        <div className="as-message-text" tabIndex={0} role="region" aria-label={artifact.title}>{artifact.text}</div>
+        <div className="as-artifact-body" tabIndex={0} role="region" aria-label={artifact.title}><Markdown text={artifact.text} t={t} /></div>
         <SourceButton source={artifact.source} />
       </details>)}
     </div>}
@@ -133,13 +140,39 @@ function TopicRoot({ conversationId, topicId, readOnly }: Required<Address> & { 
   </section>
 }
 
-/** 最新页轮询，旧页固定在服务端游标上。点击原消息直接按 id 读取，不逐页遍历。 */
+/** 确认通知优先占据自己的消息位置；问题挂在来源下，未在本页的活跃待办留在输入框之前。 */
+function TimelineItems({ items, pending = [], refresh, readOnly, inTopic }: {
+  items: StudioMessage[]; pending?: StudioPending[]; refresh: () => void; readOnly: boolean; inTopic: boolean
+}) {
+  const ids = new Set(items.map(message => message.id))
+  const notices = new Map<string, StudioPending>(), attached = new Map<string, StudioPending[]>()
+  const remaining: StudioPending[] = []
+  for (const item of pending) {
+    if (ids.has(item.id)) notices.set(item.id, item)
+    else if (item.messageId && ids.has(item.messageId)) {
+      const group = attached.get(item.messageId) ?? []
+      group.push(item)
+      attached.set(item.messageId, group)
+    } else if (item.state === 'pending') remaining.push(item)
+  }
+  const card = (item: StudioPending) => <PendingCard key={item.id} item={item} refresh={refresh} />
+  return <>{items.map(message => {
+    const notice = notices.get(message.id)
+    return <Fragment key={message.id}>
+      <Message message={message} readOnly={readOnly} inTopic={inTopic}>
+        {notice && <PendingCard item={notice} refresh={refresh} inMessage />}
+      </Message>
+      {attached.get(message.id)?.map(card)}
+    </Fragment>
+  })}{remaining.map(card)}</>
+}
+
+/** 旧页固定在服务端游标上，但和最新页一样刷新卡片状态。原消息按 id 读取，不逐页遍历。 */
 export function Conversation({ view }: { view: ChatView }) {
   const { t, call, state, open } = useStudio()
   const { conversationId, topicId, cursors = [] } = view
   const before = cursors.at(-1)
-  const query = useMemo(() => createQuery(signal => call('timeline', { conversationId, topicId, before }, signal),
-    before === undefined ? 4000 : undefined), [call, conversationId, topicId, before])
+  const query = useMemo(() => createQuery(signal => call('timeline', { conversationId, topicId, before }, signal), 4000), [call, conversationId, topicId, before])
   const result = useQuery(query)
   const next = nextPage(cursors, result.data?.next)
   const scroll = useRef<HTMLDivElement>(null)
@@ -164,8 +197,8 @@ export function Conversation({ view }: { view: ChatView }) {
     }}>
       {topicId && <TopicRoot conversationId={conversationId} topicId={topicId} readOnly={!writable} />}
       <QueryStatus query={result} reload={query.reload} />
-      {result.data && !result.data.items.length && <p className="as-empty">{t(topicId ? 'emptyTopic' : archived ? 'emptyArchivedChat' : 'emptyChat')}</p>}
-      {result.data?.items.map(message => <Message key={message.id} message={message} readOnly={!writable} inTopic={topicId !== undefined} />)}
+      {result.data && !result.data.items.length && !result.data.pending?.length && <p className="as-empty">{t(topicId ? 'emptyTopic' : archived ? 'emptyArchivedChat' : 'emptyChat')}</p>}
+      {result.data && <TimelineItems {...result.data} refresh={query.reload} readOnly={!writable} inTopic={topicId !== undefined} />}
     </div>
     {archived ? <ArchivedComposer /> : before === undefined && writable && <Composer address={view} refresh={query.reload} />}
   </section>

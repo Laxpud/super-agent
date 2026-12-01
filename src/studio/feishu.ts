@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { setImmediate as yieldToHost, setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { feishuSourceScope, validateFeishuInbox, type FeishuBindingConfig } from './feishu-binding.ts'
+import { CARD_CONTENT_BYTES, messageCards } from './feishu-message.ts'
 import { isFeishuCheck } from './owner-text.ts'
 import { StudioError } from './pending.ts'
 import type { StudioFeishuCardResponse, StudioFeishuSdk } from './feishu-sdk.ts'
@@ -14,7 +15,6 @@ const MAX_ACTIVE_INPUTS = 16
 const MAX_CARD_CHOICES = 8
 const HEALTH_POLL_MS = 1_000
 const RETRY_MAX_MS = 60_000
-const CARD_CONTENT_BYTES = 28_000
 const messageId = /^om_[a-zA-Z0-9_-]+$/
 const threadId = /^omt?_[a-zA-Z0-9_-]+$/
 const messageCoordinate = z.string().regex(messageId).or(z.literal('')).optional()
@@ -325,12 +325,17 @@ export class StudioFeishuConversation {
     const key = `studio-${createHash('sha256').update(this.scope).update('\0').update(id).digest('hex').slice(0, 32)}`
     if (delivery.kind === 'message') {
       if (delivery.text === undefined) return
-      const label = delivery.channel === 'gui' ? '你 · 来自 GUI' : 'Assistant'
-      const text = `${label}\n${delivery.text}`
-      if (parentId === undefined) return this.sdk.sendText(ownerOpenId, chatId, text, key, signal)
-      // Match the Studio timeline: a plain turn replies in the conversation, an explicit topic replies in its thread.
-      return delivery.inThread === false ? this.sdk.replyTextReceipt(chatId, parentId, text, key, signal, false)
-        : this.sdk.replyTextReceipt(chatId, parentId, text, key, signal)
+      let first: string | undefined, index = 0
+      for (const card of messageCards(delivery.text, delivery.channel === 'gui')) {
+        if (signal.aborted || !this.ready()) return
+        const partKey = `${key}-${index++}`
+        const receipt = parentId === undefined ? await this.sdk.sendCard(ownerOpenId, chatId, card, partKey, signal)
+          : await this.sdk.replyCard(chatId, parentId, card, partKey, signal, delivery.inThread)
+        // 一项投递只有一个账本坐标。全部分片均确认后绑定首张；部分成功仍按未确认处理，不重发。
+        if (!receipt) return
+        first ??= receipt
+      }
+      return first
     }
     if (!pending) return
     const card = renderPending(pending, appId)

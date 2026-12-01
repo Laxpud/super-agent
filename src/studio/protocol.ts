@@ -257,7 +257,7 @@ export interface StudioOperations {
   saveConfiguration: { input: ConfigurationChange; result: ConfigurationReceipt }
   feishuCheck: { input: FeishuCheck; result: FeishuCheckResult }
   settings: { input: StudioSettings; result: StudioSettings }
-  timeline: { input: { conversationId: string; topicId?: string; before?: number }; result: StudioPage<StudioMessage> }
+  timeline: { input: { conversationId: string; topicId?: string; before?: number }; result: StudioPage<StudioMessage> & { pending?: StudioPending[] } }
   message: { input: { conversationId: string; id: string }; result: StudioMessage }
   send: { input: StudioSend; result: StudioMessage }
   messageStatus: { input: { conversationId: string; id: string }; result: StudioMessageStatus }
