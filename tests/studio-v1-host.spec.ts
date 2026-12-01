@@ -10,7 +10,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { ASSISTANT_PRESET, WORKER_PRESET } from '../src/managed-worker/assistant.ts'
+import { ASSISTANT_PRESET, ownerRequest, WORKER_PRESET } from '../src/managed-worker/assistant.ts'
 import { apply, Config } from '../src/managed-worker/index.ts'
 import { classifyProviderFailure, WorkerModelPolicy } from '../src/managed-worker/text-worker-model-policy.ts'
 import { StudioConfigurationControl, studioConfiguration } from '../src/studio/configuration.ts'
@@ -26,6 +26,35 @@ const binding = { appId: 'cli_0123456789abcdef', botOpenId: 'ou_bot', ownerOpenI
 const signal = new AbortController().signal
 const noop = () => {}
 const disposer = () => noop
+
+describe('Studio owner request provenance', () => {
+  const start = { type: 'turn/start', data: { turn: 1 } }, end = { type: 'turn/end', data: { turn: 1 } }
+  const user = { type: 'user/message', surfaceOp: 'append', data: { id: 'owner', source: { kind: 'user', rpcId: 'request' }, content: [{ type: 'text', text: 'Do the work' }] } }
+  const call = { type: 'tool/call', data: { turn: 1, name: WORKER_DELEGATE, callId: 'current' } }
+  const expected = { sourceMessageId: 'owner', sourceRequestId: 'request', requestText: 'Do the work' }
+  function request(events: object[], callId = 'current', origin?: string, nextStep: object[] = [], nextTurn: object[] = []) {
+    const session = { header: { origin }, seq: events.length, inheritedEventCount: 0, firstLiveSeq: 0, eventAt: (n: number) => events[n] }
+    return ownerRequest({ session, inbox: { nextStep, nextTurn } } as unknown as Agent, callId, WORKER_DELEGATE)
+  }
+  it('binds a native call or an unlogged bridge call to the sole current owner input', () => {
+    expect(request([start, user, call])).toEqual(expected)
+    expect(request([start, user])).toEqual(expected)
+  })
+  it('never falls back for mismatched, reordered, duplicate, completed or cross-turn native calls', () => {
+    for (const events of [[start, user, { ...call, data: { ...call.data, name: 'other' } }],
+      [start, user, { ...call, data: { ...call.data, callId: 'other' } }], [start, call, user], [start, user, call, call],
+      [start, user, call, { type: 'tool/result', data: { message: { toolCallId: 'current' } } }], [start, user, { ...call, data: { ...call.data, turn: 2 } }],
+      [start, user, call, end, { ...start, data: { turn: 2 } }, user]]) expect(request(events)).toBeUndefined()
+  })
+  it('refuses ambiguous bridge authority, empty IDs, subagents and pending inbox input', () => {
+    for (const events of [[start], [user], [start, user, end], [start, user, user], [start, { ...user, surfaceOp: 'replace' }],
+      [start, { ...user, data: { ...user.data, source: { kind: 'user', rpcId: ' ' } } }]]) expect(request(events)).toBeUndefined()
+    for (const id of ['', ' \t']) expect(request([start, user], id)).toBeUndefined()
+    expect(request([start, user], 'current', 'subagent')).toBeUndefined()
+    expect(request([start, user], 'current', undefined, [user])).toBeUndefined()
+    expect(request([start, user], 'current', undefined, [], [user])).toBeUndefined()
+  })
+})
 
 function modelCatalog() {
   return {

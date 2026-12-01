@@ -75,27 +75,49 @@ export function createStudioSession(ctx: Context, id: SessionId, preset: string,
 
 export interface OwnerRequest { sourceMessageId: string; sourceRequestId: string; requestText: string }
 
-/** 当前轮必须恰好包含一次真实的所有者输入；历史、转述和模型上下文不能充当任务授权。 */
+// 桥接调用没有原生事件；增量索引已结束轮次的调用 ID，避免把旧原生调用的重放误认作新桥接调用。
+const previousCalls = new WeakMap<Agent['session'], { end: number; ids: Set<string> }>()
+function historicalCall(session: Agent['session'], before: number, callId: string): boolean {
+  const index = previousCalls.get(session) ?? { end: 0, ids: new Set<string>() }
+  for (; index.end < before; index.end++) {
+    const event = session.eventAt(SessionSeq(index.end))
+    if (event?.type === 'tool/call') index.ids.add(event.data.callId)
+  }
+  previousCalls.set(session, index)
+  return index.ids.has(callId)
+}
+
+/**
+ * 从当前未结束的活跃轮次中提取唯一真实的所有者输入，防止历史消息、转述或模型上下文冒充任务授权。
+ * 若事件流中存在同 callId 的 `tool/call`（原生 DSH 执行路径），校验其工具名、出现顺序与所属轮次；
+ * 若外部 MCP 桥接（如 `dsh-agy-link`）直接调用 `tools.execute()` 而未写入 `tool/call`，则退化为校验当前未结束轮次内的唯一所有者消息，仍由宿主 `matchesOwnerRequest()` 绑定当前在途请求。
+ */
 export function ownerRequest(agent: Agent, callId: string, toolName: string): OwnerRequest | undefined {
   const session = agent.session
-  if (session.header.origin === 'subagent' || agent.inbox.nextStep.length || agent.inbox.nextTurn.length) return
-  let callTurn: number | undefined
+  if (!callId.trim() || session.header.origin === 'subagent' || agent.inbox.nextStep.length || agent.inbox.nextTurn.length) return
+  let nativeCalls = false, callTurn: number | undefined
   let input: OwnerRequest | undefined
   const first = Math.max(session.inheritedEventCount, session.firstLiveSeq, session.seq - 256)
   for (let offset = session.seq - 1; offset >= first; offset--) {
     const event = session.eventAt(SessionSeq(offset))
-    if (event?.type === 'turn/start') return event.data.turn === callTurn ? input : undefined
-    if (event?.type === 'turn/end') return
-    if (event?.type === 'tool/call' && event.data.callId === callId && event.data.name === toolName) {
-      if (callTurn !== undefined) return
+    if (!event || event.type === 'turn/end') return
+    if (event.type === 'turn/start') {
+      if (nativeCalls) return event.data.turn === callTurn ? input : undefined
+      return input && !historicalCall(session, offset, callId) ? input : undefined
+    }
+    if (event.type === 'tool/result' && event.data.message.toolCallId === callId) return
+    if (event.type === 'tool/call') {
+      nativeCalls = true
+      if (event.data.callId !== callId) continue
+      if (event.data.name !== toolName || callTurn !== undefined || input !== undefined) return
       callTurn = event.data.turn
     }
     if (event?.type !== 'user/message') continue
     const { source, content, id } = event.data
     const attribution: { kind: string; rpcId?: unknown; principal?: unknown } = source
     if (attribution.kind === 'runtime-context' || isStudioMessageContext(event.data)) continue
-    if (callTurn === undefined || input || event.surfaceOp !== 'append' || attribution.kind !== 'user' || attribution.principal !== undefined
-      || typeof attribution.rpcId !== 'string' || content.length !== 1 || content[0]?.type !== 'text') return
+    if (input || event.surfaceOp !== 'append' || attribution.kind !== 'user' || attribution.principal !== undefined
+      || typeof attribution.rpcId !== 'string' || !attribution.rpcId.trim() || content.length !== 1 || content[0]?.type !== 'text') return
     const requestText = content[0].text
     if (!requestText.trim() || !requestText.isWellFormed() || requestText.includes('\0') || requestText.length > STUDIO_TEXT_LIMIT) return
     input = { sourceMessageId: id, sourceRequestId: attribution.rpcId, requestText }
