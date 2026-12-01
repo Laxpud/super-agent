@@ -43,7 +43,7 @@ export class StudioService {
     defaults: Pick<StudioSettings, 'assistant' | 'leader'>, ready: (agent: Agent, role: 'assistant' | 'leader') => boolean,
     private readonly stopping: AbortSignal, private readonly feishuState: () => FeishuState, private readonly wake: () => void,
     private readonly settingsScope?: string, private readonly runtime?: StudioServiceRuntime) {
-    this.sessions = new StudioSessions(ctx, domain, cwd, defaults, ready, stopping, wake)
+    this.sessions = new StudioSessions(ctx, domain, cwd, defaults, ready, stopping, wake, (id, project) => this.prepareChatUpdate(id, project))
   }
 
   /** 健康读取不经过普通状态查询，不刷新待办或调用 Feishu / 模型适配器。 */
@@ -98,7 +98,7 @@ export class StudioService {
   }
 
   /** 两个可信入口共用这一分流。先处理读查询、确认与定向控制，不等任何模型轮次。 */
-  private ownerInput(message: StudioMessage, direct?: StudioPending, input = classifyOwnerInput(message.text, message.conversationId, direct)): void {
+  private ownerInput(message: StudioMessage, direct?: StudioPending, input = classifyOwnerInput(message.text, message.conversationId, direct), recovered = false): void {
     if (input.kind === 'feishu-check') { this.reply(message.id, '此指令仅用于飞书私聊绑定验证。'); return }
     if (input.kind === 'pending') { this.publishPendingSummary(message.id); return }
     if (input.kind === 'projects') {
@@ -141,6 +141,14 @@ export class StudioService {
       }
       return
     }
+    if (input.kind === 'self-update-prepare') {
+      try { this.reply(message.id, this.prepareChatUpdate(message.id)) }
+      catch (error) {
+        if (!(error instanceof StudioError)) throw error
+        this.reply(message.id, `未能发起自举更新：${error.message}`)
+      }
+      return
+    }
     if (input.kind === 'guard-decision') { this.reply(message.id, this.guardTextDecision(message, input, direct)); return }
     if (input.kind === 'confirmation-ack') { this.reply(message.id, '仍待确认：这条文字没有批准事项。请明确说「批准」或「拒绝」。'); return }
     if (input.kind === 'decision') {
@@ -180,7 +188,25 @@ export class StudioService {
       this.reply(message.id, '没有唯一对应的在途事项；没有停止任何工作。请直接回复相关消息，或指定任务 ID。')
       return
     }
-    this.sessions.enqueue(message)
+    this.sessions.enqueue(message, undefined, recovered)
+  }
+
+  /** 模型和应急命令共用宿主登记的运行指纹；这里只创建预检，不消费切换版本的确认。 */
+  private prepareChatUpdate(requestId: string, project?: StudioProjectCoordinate): string {
+    this.assertAccepting()
+    const status = this.runtime?.updates?.status()
+    if (!status?.enabled) throw new StudioError('STUDIO_SELF_UPDATE_DISABLED', '当前 Host 未配置受管自更新。', 409)
+    if (!status.managedReload) throw new StudioError('STUDIO_UPDATE_RELOAD_UNAVAILABLE', '当前 Host 未启用受管自动重启。', 409)
+    try {
+      const record = this.updates().prepareUpdate({ requestId, ...project, expectedCurrentFingerprint: status.current.artifactFingerprint }, this.stopping)
+      if (record.phase !== 'prechecking') return `本请求已登记（更新 ID：${record.updateId}，当前状态：${record.phase}），未重复发起更新。`
+      return `已开始 Agent Studio 自举更新预检（更新 ID：${record.updateId}）。预检通过后会发送确认卡片，批准后才会切换版本并重启。`
+    } catch (error) {
+      if (error instanceof StudioError && error.code === 'STUDIO_UPDATE_BUSY') {
+        throw new StudioError(error.code, '已有正在进行的 Agent Studio 更新，请先处理当前待办或等待完成。', error.status)
+      }
+      throw error
+    }
   }
 
   private reply(id: string, text: string): void {
@@ -578,7 +604,7 @@ export class StudioService {
       }
       if (!accepted) this.store.addReply(message.id, '这项问题已处理或失效。')
       this.store.finishMessage(message.id, 'completed')
-    } else this.ownerInput(message, item, classified)
+    } else this.ownerInput(message, item, classified, recovered)
     this.wake()
     return Promise.resolve()
   }

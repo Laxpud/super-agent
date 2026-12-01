@@ -21,7 +21,7 @@ import { StudioFeishuConversation } from '../studio/feishu.ts'
 import { StudioFeishuSetup } from '../studio/feishu-setup.ts'
 import { registerStudioHttp } from '../studio/http.ts'
 import { StudioError } from '../studio/pending.ts'
-import { FORWARD_PROJECT, isStudioInternalSession, LIST_PROJECTS, PROPOSE_PROJECT, WORKER_DELEGATE, WORKER_READ, type FeishuState,
+import { FORWARD_PROJECT, isStudioInternalSession, LIST_PROJECTS, PREPARE_SELF_UPDATE, PROPOSE_PROJECT, WORKER_DELEGATE, WORKER_READ, type FeishuState,
   type StudioModel, type StudioRole, type StudioWorkerPermission } from '../studio/protocol.ts'
 import { StudioService } from '../studio/service.ts'
 import { StudioCredentials } from '../studio/settings-credentials.ts'
@@ -109,7 +109,7 @@ interface CommandResult { kind: 'success' | 'error'; text: string }
 interface StudioScope { role: StudioRole; dispose(): void }
 const presets: Record<StudioRole, string> = { assistant: ASSISTANT_PRESET, leader: LEADER_PRESET, worker: WORKER_PRESET }
 const roleForPreset = (preset: string | null) => (Object.keys(presets) as StudioRole[]).find(role => presets[role] === preset)
-const studioTools = new Set([WORKER_DELEGATE, WORKER_READ, LIST_PROJECTS, PROPOSE_PROJECT, FORWARD_PROJECT, STUDIO_LIST_DIRECTORY])
+const studioTools = new Set([WORKER_DELEGATE, WORKER_READ, LIST_PROJECTS, PREPARE_SELF_UPDATE, PROPOSE_PROJECT, FORWARD_PROJECT, STUDIO_LIST_DIRECTORY])
 const denied = 'Studio tool denied: INVALID_EXECUTION'
 const revokedWorker = { code: 'STUDIO_EXECUTION_INACTIVE', reason: 'Studio tool denied (STUDIO_EXECUTION_INACTIVE): Worker authorization was revoked.',
   needsOwnerDecision: false } as const
@@ -364,7 +364,7 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
       }
       if (!role || exec.parent !== undefined || !ready(agent, role) || !sessions.canAsk(agent)) return denied
       if (exec.name === WORKER_READ || (role === 'assistant' && exec.name === LIST_PROJECTS)) return undefined
-      if (!sessions.isExistingTaskReply(agent) && (exec.name === WORKER_DELEGATE || (role === 'assistant' && (exec.name === PROPOSE_PROJECT || exec.name === FORWARD_PROJECT)))) return undefined
+      if (!sessions.isExistingTaskReply(agent) && (exec.name === WORKER_DELEGATE || exec.name === PREPARE_SELF_UPDATE || (role === 'assistant' && (exec.name === PROPOSE_PROJECT || exec.name === FORWARD_PROJECT)))) return undefined
       return denied
     } catch { return 'Studio tool denied: could not verify role or authorization' }
   }))
@@ -389,7 +389,7 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
   })
   toolEvents.on('tools/result', (exec, result) => { if (available) assistant.observeToolResult(exec, result); return undefined })
   ctx.on('agent/created', ({ agent }) => { if (available && !applyingSettings) configure(agent); return undefined })
-  ctx.on('agent/disposed', ({ agent }) => { scopes.get(agent)?.dispose(); scopes.delete(agent) })
+  ctx.on('agent/disposed', ({ agent }) => { sessions.disposed(agent); scopes.get(agent)?.dispose(); scopes.delete(agent) })
   ctx.on('agent-preset/selected', (id, selected) => {
     if (!roleForPreset(currentPresetId(selected))) return
     const agent = ctx.agents.get(id as SessionId)

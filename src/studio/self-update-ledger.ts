@@ -59,10 +59,11 @@ export class StudioSelfUpdateLedger {
       .run(record.phase, JSON.stringify(record), record.updateId, from.runId, from.record.phase).changes === 1
   }
 
-  transition(from: UpdateEntry, record: StudioSelfUpdateRecord, item?: StudioPending): boolean {
+  transition(from: UpdateEntry, record: StudioSelfUpdateRecord, item?: StudioPending, notice?: string): boolean {
     return this.write(() => {
       if (from.runId !== this.runId || !this.update(from, record)) return false
       if (item) this.studio.addPendingInTx(item)
+      if (notice) this.studio.addAssistantNoticeInTx(notice)
       return true
     })
   }
@@ -81,11 +82,12 @@ export class StudioSelfUpdateLedger {
     })
   }
 
-  /** 新宿主只可收敛旧运行记录，不能把旧批准转移到当前运行。 */
-  settle(entry: UpdateEntry, record: StudioSelfUpdateRecord): boolean {
+  /** 新宿主只可收敛旧运行记录，不能把旧批准转移到当前运行；可选在同一事务内写入主动结果通知。 */
+  settle(entry: UpdateEntry, record: StudioSelfUpdateRecord, notice?: string): boolean {
     return this.write(() => {
       if (!this.update(entry, record)) return false
       if (record.pendingId) this.studio.settleTaskPendingInTx(record.pendingId, 'expired')
+      if (notice) this.studio.addAssistantNoticeInTx(notice)
       return true
     })
   }

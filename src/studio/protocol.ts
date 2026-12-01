@@ -39,6 +39,7 @@ export const WORKER_DELEGATE = 'studio_delegate_task'
 export const WORKER_READ = 'studio_read_task'
 export const FORWARD_PROJECT = 'studio_forward_to_project'
 export const LIST_PROJECTS = 'studio_list_projects'
+export const PREPARE_SELF_UPDATE = 'studio_prepare_self_update'
 export const PROPOSE_PROJECT = 'studio_propose_project'
 /** 仅供只读记录渲染旧 Worker 工具调用；宿主不再注册这些工具。 */
 export const DRAFT_DELEGATE = 'studio_delegate_draft'

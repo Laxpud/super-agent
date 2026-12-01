@@ -139,7 +139,7 @@ function fixture() {
   const wait = (predicate: () => unknown) => vi.waitFor(async () => expect(await predicate()).toBeTruthy(), { timeout: 1_500, interval: 5 })
   const currentTask = async (id: string, conversationId = assistant) => (await status(id, conversationId)).tasks[0]
   const readSql = (sql: string) => { using db = new DatabaseSync(path, { readOnly: true }); return db.prepare(sql).all() }
-  return { domain, service, signal, call, project, send, status, replies, workspace, nextWorkspace, drive, turn, wait, currentTask, readSql, native }
+  return { domain, service, signal, stop, notify, call, project, send, status, replies, workspace, nextWorkspace, drive, turn, wait, currentTask, readSql, native }
 }
 
 const projectCoord = (projectId: string, expectedEpoch: number) => ({ projectId, expectedEpoch })
@@ -267,6 +267,44 @@ describe('Studio Phase 3 directory copy', () => {
 })
 
 describe('Studio Phase 3 owner flows', () => {
+  it.each(['aborted', 'disposed', 'shutdown', 'already answered'] as const)('publishes one interruption only for a silent uncontrolled turn: %s', async cause => {
+    const f = fixture(), port = f.service.feishu, text = `Work for ${cause}`, resume = Promise.withResolvers<void>()
+    port.activate('offline', cutover)
+    f.drive('assistant', text, async turn => {
+      await resume.promise
+      if (cause === 'already answered') turn.say('Reply already available')
+      if (cause === 'shutdown') f.stop.abort()
+      else if (cause === 'disposed') f.service.sessions.disposed(turn.agent)
+      else turn.agent.cancel({ kind: 'hook', reason: 'Fixture interrupted' })
+    })
+    const message = await f.send(text)
+    await f.wait(() => f.turn('assistant', text))
+    port.finish(port.next('offline')!.id, 'om_input')
+    f.notify.mockClear(); resume.resolve()
+    await f.wait(() => !f.service.sessions.busy)
+    const expected = cause === 'already answered' ? 'Reply already available' : '本轮处理已中断，请核查状态或重试。'
+    expect(f.domain.studio.message(assistant, message.id)?.status).toBe('interrupted')
+    expect(f.domain.studio.messages(assistant).items.filter(item => item.replyTo === message.id).map(item => item.text)).toEqual([expected])
+    const delivery = f.domain.studio.nextFeishu('offline')!
+    expect(delivery).toMatchObject({ text: expected, parentId: 'om_input' })
+    f.domain.studio.finishFeishu(delivery.id, 'om_notice')
+    expect(f.domain.studio.nextFeishu('offline')).toBeUndefined()
+    expect(f.notify).toHaveBeenCalled()
+  })
+
+  it.each(['停止', '改成核查状态'])('does not add an interruption reply after explicit owner control: %s', async command => {
+    const f = fixture(), text = 'Hold this exact request'
+    f.drive('assistant', text, async turn => { await new Promise<void>(resolve => turn.signal.addEventListener('abort', () => resolve(), { once: true })) })
+    const original = await f.send(text)
+    await f.wait(() => f.turn('assistant', text))
+    await f.call('send', { conversationId: assistant, requestId: 'control', text: command, replyTo: original.id })
+    await f.wait(() => !f.service.sessions.busy)
+    expect(f.domain.studio.routeControlled(original.id)).toBe(true)
+    expect((await f.status(original.id)).messageStatus).toBe('interrupted')
+    expect(await f.replies(original.id)).not.toContainEqual(expect.objectContaining({ text: '本轮处理已中断，请核查状态或重试。' }))
+    expect(f.domain.studio.messages(assistant, original.id).items.some(item => item.text.includes('本轮处理已中断'))).toBe(false)
+  })
+
   it('rejects an unnamed or ambiguous authenticated project target and accepts a unique complete name or ID', async () => {
     const f = fixture(), short = await f.project('A'), long = await f.project('A Pro'), chinese = await f.project('审计项目')
     const rejected = [

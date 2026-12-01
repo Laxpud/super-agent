@@ -97,9 +97,13 @@ export function isFeishuCheck(raw: string): boolean {
   return text === FEISHU_CHECK_COMMAND || (text.startsWith(FEISHU_CHECK_COMMAND) && /\s/u.test(text.charAt(FEISHU_CHECK_COMMAND.length)))
 }
 
+export const SELF_UPDATE_COMMAND = '/studio-update'
+/** 只有精确的应急命令直通宿主；自然语言交给当前对话的模型。 */
+export function isSelfUpdateRequest(raw: string): boolean { return raw.trim() === SELF_UPDATE_COMMAND }
+
 type GuardTextAction = typeof GUARD_PENDING_CHOICES[number]
 export type OwnerInput =
-  | { kind: 'feishu-check' | 'pending' | 'projects' | 'active-work' | 'confirmation-ack' | 'conversation' }
+  | { kind: 'feishu-check' | 'pending' | 'projects' | 'active-work' | 'self-update-prepare' | 'confirmation-ack' | 'conversation' }
   | { kind: 'work-query'; query: NonNullable<ReturnType<typeof readWorkQuery>> }
   | { kind: 'confirmation-status'; target: string }
   | { kind: 'task-stop'; taskId: string }
@@ -135,6 +139,7 @@ export function classifyOwnerInput(raw: string, conversationId = ASSISTANT_CONVE
     const exact = /^(批准|拒绝|取消)(?:更新|回滚)?$/u.exec(key(text))
     return { kind: 'self-update-decision', id: direct.id, ...(exact && { approve: exact[1] === '批准' }) }
   }
+  if (conversationId === ASSISTANT_CONVERSATION && isSelfUpdateRequest(text)) return { kind: 'self-update-prepare' }
   const decision = readTextDecision(text)
   if (decision) return { kind: 'decision', decision }
   if (direct?.kind === 'confirmation' && /^(?:好|好的|可以|ok)[。！!\s]*$/iu.test(text)) return { kind: 'confirmation-ack' }

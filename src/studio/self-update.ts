@@ -99,10 +99,33 @@ export class StudioSelfUpdate {
 
   get probation(): boolean { return this.#probation }
 
+  /** 按收敛后的终态生成面向所有者的主动通知正文，避免升级/回滚重启后静默完成。 */
+  #settlementNotice(final: StudioSelfUpdateRecord): string | undefined {
+    const label = final.kind === 'rollback' ? '回滚' : '自举更新'
+    if (final.phase === 'succeeded') {
+      return `Agent Studio 已完成${label}、切换版本并重启就绪。\n- 更新 ID：${final.updateId}\n- 当前构建：${final.candidateBuildId}\n- 发布指纹：${final.candidateFingerprint ?? this.#build.artifactFingerprint}`
+    }
+    if (final.phase === 'rolled_back') {
+      return `Agent Studio ${label}未通过启动校验，已自动回滚到原版本并恢复运行。\n- 更新 ID：${final.updateId}\n- 当前构建：${this.#build.buildId}\n- 失败原因：${final.failureCode ?? '未知'}`
+    }
+    if (final.phase === 'failed_precheck') {
+      const exit = final.exitCode == null ? '' : `，退出码：${final.exitCode}`
+      return `Agent Studio ${label}预检未通过，未切换版本。\n- 更新 ID：${final.updateId}\n- 失败原因：${final.failureCode ?? '未知'}${exit}`
+    }
+    if (final.phase === 'failed_drain') {
+      return `Agent Studio ${label}在排空阶段中止，已保持原版本运行。\n- 更新 ID：${final.updateId}\n- 失败原因：${final.failureCode ?? '未知'}`
+    }
+    if (final.phase === 'recovery_required') {
+      return `Agent Studio ${label}状态未确认，需要人工核查或回滚。\n- 更新 ID：${final.updateId}\n- 失败原因：${final.failureCode ?? '未知'}`
+    }
+    return undefined
+  }
+
   /** 确认旧轮次的最终状态，不接续旧批准。控制器仍在运行时暂缓收敛并保持候选业务只读。 */
   #reconcilePreviousRuns(): void {
     const wasOnProbation = this.#probation
     this.#probation = false
+    let settledAny = false
     for (const entry of this.#ledger.recent(true)) {
       if (entry.runId === this.store.runId) continue
       if (entry.record.phase === 'awaiting_confirmation' || entry.record.phase === 'approved') {
@@ -128,13 +151,15 @@ export class StudioSelfUpdate {
         }
       } catch { /* 无法证明当前指针和已加载代码一致，不宣告应用或回退成功。 */ }
       const final = updateRecordView({ ...record, phase, failedPhase, failureCode, updatedAt: Date.now() })
-      if (this.#ledger.settle(entry, final)) {
+      const notice = this.#settlementNotice(final)
+      if (this.#ledger.settle(entry, final, notice)) {
+        settledAny = true
         try { writeUpdateState(dir, final, phase) } catch { this.runtime.warn('Studio could not mirror its recovered update state') }
         if (final.logRef === 'controller.log' && activePhases.has(record.phase)) logUpdateController(dir, phase, failedPhase, failureCode)
       }
     }
     if (this.#probation) this.#retryReconciliation(50)
-    else if (wasOnProbation) this.runtime.wake()
+    else if (wasOnProbation || settledAny) this.runtime.wake()
   }
 
   #retryReconciliation(afterMs: number): void {
@@ -252,7 +277,9 @@ export class StudioSelfUpdate {
 
   #transition(entry: UpdateEntry, phase: StudioSelfUpdateRecord['phase'], fields: Partial<StudioSelfUpdateRecord> = {}, item?: StudioPending) {
     const record = updateRecordView({ ...entry.record, ...fields, phase, updatedAt: Date.now() })
-    if (!this.#ledger.transition(entry, record, item)) throw new Error('Studio update transition lost its run fence')
+    const notice = this.#settlementNotice(record)
+    if (!this.#ledger.transition(entry, record, item, notice)) throw new Error('Studio update transition lost its run fence')
+    if (notice) this.runtime.wake()
     try { writeUpdateState(this.#directory(record.updateId), record, phase) }
     catch { this.runtime.warn('Studio could not mirror update state to its private file') }
     return record
@@ -313,7 +340,9 @@ export class StudioSelfUpdate {
         this.#confirm(entry, { ...result, candidateFingerprint })
       } catch {
         try { appendFileSync(join(dir, 'precheck.log'), 'Studio precheck or staging did not complete. No release was selected.\n') }
-        finally { this.#transition(entry, 'failed_precheck', { ...diagnostics, failedPhase: 'prechecking', failureCode: 'PRECHECK_FAILED' }) }
+        finally {
+          this.#transition(entry, 'failed_precheck', { ...diagnostics, failedPhase: 'prechecking', failureCode: 'PRECHECK_FAILED' })
+        }
       } finally {
         this.#cleanup(dir, this.#ledger.find(record.updateId)?.record.phase !== 'awaiting_confirmation')
       }
@@ -388,7 +417,9 @@ export class StudioSelfUpdate {
         durableSeal = value
         this.runtime.sealed(value)
       }, terminal => {
-        if (!this.#ledger.transition(current, terminal)) this.runtime.warn('Studio could not persist the controller exit in its ledger')
+        const notice = this.#settlementNotice(terminal)
+        if (this.#ledger.transition(current, terminal, undefined, notice)) this.runtime.wake()
+        else this.runtime.warn('Studio could not persist the controller exit in its ledger')
       })
     } catch (error) {
       const failureCode = updateFailureCode(error, error instanceof StudioError && error.code === 'STUDIO_UPDATE_LOCK_CONFLICT' ? 'LOCK_CONFLICT' : 'DRAIN_FAILED')

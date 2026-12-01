@@ -6,7 +6,7 @@ import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session'
 import type { ToolExecution, ToolExecutionResult, ToolOutputDefinition } from '@deepseek-ai/dsh-tools'
 import { studioTaskText } from '../studio/domain.ts'
 import { z } from 'zod'
-import { FORWARD_PROJECT, LIST_PROJECTS, STUDIO_TEXT_LIMIT, WORKER_DELEGATE, WORKER_READ, type StudioModel, type StudioRole, type StudioWorkerPermission } from '../studio/protocol.ts'
+import { FORWARD_PROJECT, LIST_PROJECTS, PREPARE_SELF_UPDATE, STUDIO_TEXT_LIMIT, WORKER_DELEGATE, WORKER_READ, type StudioModel, type StudioRole, type StudioWorkerPermission } from '../studio/protocol.ts'
 import { StudioError } from '../studio/pending.ts'
 import type { StudioSessions } from '../studio/sessions.ts'
 import { isStudioMessageContext, newStudioSessionId } from '../studio/source.ts'
@@ -49,7 +49,7 @@ function namesWorkspace(request: string, path: string): boolean {
 }
 
 const prompts: Record<StudioRole, string> = {
-  assistant: `You are the Agent Studio Assistant. Route each owner request using exactly one of these paths:
+  assistant: `You are the Agent Studio Assistant. For ordinary requests other than a Studio self-update, choose exactly one of these paths:
 1. Answer simple questions, concept explanations and routine status explanations directly in text. Do not delegate just to produce a short answer.
 2. For unassigned work that needs local directory inspection, source review, file changes, local checks, research or long-form writing, call ${WORKER_DELEGATE} for the exact current request. Never perform file or shell work yourself.
 3. If the owner explicitly assigns work to an existing project, use ${LIST_PROJECTS} to find its ID and ${FORWARD_PROJECT} to hand off the original request to its current Leader. Do not handle that work yourself, delegate it outside the project or propose a new project. Ask which project only if the name is ambiguous. If the project is archived, explain it needs to be reopened first.
@@ -151,7 +151,9 @@ export class StudioAssistant {
   private systemPrompt(agent: Agent, role: StudioRole): string {
     if (role === 'worker') return prompts.worker
     const project = role === 'leader' ? this.sessions.activeLeader(agent) : undefined
-    return `${prompts[role]}\n\n${studioPromptContext(this.store, project)}`
+    return `${prompts[role]}
+Only when the owner explicitly instructs you to update Agent Studio itself, use ${PREPARE_SELF_UPDATE} instead of delegating or running commands. A Leader must be bound to the registered Studio source. Questions such as “现在可以自举更新了吗” or “怎么实现的” are not update instructions; answer them without starting a precheck.
+Even on ACP routes with local tools, change Studio source through the explicit project workflow. Never silently edit code and deploy to the running profile; switch versions only through the owner's update confirmation.\n\n${studioPromptContext(this.store, project)}`
   }
 
   install(agent: Agent, role: StudioRole): () => void {
@@ -175,6 +177,23 @@ export class StudioAssistant {
         }))
         return () => { for (const dispose of disposers.reverse()) dispose() }
       }
+      disposers.push(agent.ctx.tools.register({ name: PREPARE_SELF_UPDATE,
+        description: 'Prepare an explicitly requested Agent Studio self-update. Returns a precheck receipt; switching versions requires separate owner approval.',
+        parameters: z.toJSONSchema(noArgs), output: receipt,
+        execute: async (args, exec) => {
+          exec.signal.throwIfAborted()
+          const raw = ownerRequest(agent, exec.callId, PREPARE_SELF_UPDATE)
+          if (!noArgs.safeParse(args).success || exec.agent !== agent || exec.parent !== undefined || !this.ready(agent, role)
+            || !raw || !this.sessions.matchesOwnerRequest(agent, raw) || this.sessions.isExistingTaskReply(agent)) {
+            throw new StudioError('EXPECTED_EXACT_OWNER_REQUEST', 'Studio self-update requires the exact current owner request.')
+          }
+          // 明显的询问只能否决本次模型调用，不能靠关键词发起预检；其他自然语言意图由模型判断。
+          if (/[?？]|吗|怎么|如何|是否|能否|^(?:how|what|why|can|could|is)\b/iu.test(raw.requestText.trim())) {
+            throw new StudioError('STUDIO_UPDATE_NOT_REQUESTED', 'Answer the question without starting a Studio update.')
+          }
+          return { text: this.sessions.prepareSelfUpdate(agent, role, raw) }
+        },
+      }))
       if (role === 'assistant') disposers.push(agent.ctx.tools.register({ name: LIST_PROJECTS, description: 'List active and archived Studio projects with their IDs.',
         parameters: z.toJSONSchema(noArgs), output: receipt,
         execute: async (args, exec) => {

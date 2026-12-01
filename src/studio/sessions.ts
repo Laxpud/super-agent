@@ -14,7 +14,7 @@ import { studioDeliverySummary, studioTaskText, type StudioProjectRoute } from '
 import { confirmStudioModel, defaultStudioModel } from './models.ts'
 import { StudioError, StudioPendingBroker, type StudioAnswerVia } from './pending.ts'
 import { namesConfirmation, ownerTextKey, type TextRouteControl } from './owner-text.ts'
-import { ASSISTANT_CONVERSATION, GUARD_PENDING_CHOICES, GUARD_PENDING_PREFIX, STUDIO_TEXT_LIMIT, type StudioForwardSummary, type StudioMessage, type StudioModel, type StudioRecordEvent,
+import { ASSISTANT_CONVERSATION, GUARD_PENDING_CHOICES, GUARD_PENDING_PREFIX, STUDIO_TEXT_LIMIT, type StudioForwardSummary, type StudioMessage, type StudioProjectCoordinate, type StudioModel, type StudioRecordEvent,
   type StudioSettings, type StudioSource, type StudioTaskSummary } from './protocol.ts'
 import { STUDIO_CONTEXT_PREFIX, STUDIO_OWNER_PREFIX, isStudioOwnerMessage, newStudioSessionId, studioOwnerMessageId } from './source.ts'
 import { TASK_WRITE_PENDING_PREFIX } from './store.ts'
@@ -109,6 +109,8 @@ function namedProjects(text: string, projects: readonly Pick<StudioProjectRoute,
 /** Keep independent native delivery queues by conversation and capture the result of each exact turn. */
 export class StudioSessions {
   private readonly native: NativeSessions
+  // 手动补交只恢复普通工作，即使模型将旧原文转交 Leader，也不能凭它开启新的自更新预检。
+  private readonly recoveredInputs = new WeakSet<StudioMessage>()
   private readonly turns = new Map<string, NativeTurn>()
   private readonly queues = new Map<string, Promise<void>>()
   private readonly queueLengths = new Map<string, number>()
@@ -127,7 +129,8 @@ export class StudioSessions {
   constructor(private readonly ctx: Context, private readonly domain: ManagedWorkerStore, private readonly cwd: string,
     private readonly defaults: Pick<StudioSettings, 'assistant' | 'leader'>,
     private readonly ready: (agent: Agent, role: 'assistant' | 'leader') => boolean,
-    private readonly stopping: AbortSignal, private readonly wake: () => void) {
+    private readonly stopping: AbortSignal, private readonly wake: () => void,
+    private readonly prepareChatUpdate: (requestId: string, project?: StudioProjectCoordinate) => string) {
     this.native = ctx as unknown as NativeSessions
     this.broker = new StudioPendingBroker(domain.studio, wake)
     this.onEvent = ctx.on('session/event', (session, event) => { this.event(session, event) })
@@ -141,7 +144,8 @@ export class StudioSessions {
   modelFor(role: 'assistant' | 'leader'): StudioModel { return this.settings[role] ?? defaultStudioModel(this.ctx) }
 
   /** Durable registration is before scheduling. Neither a repeated HTTP call nor a Feishu redelivery schedules again. */
-  enqueue(message: StudioMessage, redirectedFrom?: StudioMessage): void {
+  enqueue(message: StudioMessage, redirectedFrom?: StudioMessage, recovered = false): void {
+    if (recovered) this.recoveredInputs.add(message)
     const room = message.conversationId
     if (room === ASSISTANT_CONVERSATION) {
       if (this.routerInputs.size >= ROUTER_INPUT_LIMIT) {
@@ -332,7 +336,7 @@ export class StudioSessions {
     requireNamed()
     const registered = this.store.registerForward(turn.message.id, projectId, project.managementEpoch, project.leaderSessionId)
     turn.scheduled = true
-    if (registered.created) this.enqueue(registered.message)
+    if (registered.created) this.enqueue(registered.message, undefined, this.recoveredInputs.has(turn.message))
     this.wake()
     if (turn.router) { this.releaseForeground(turn.router); this.pumpRouter() }
     return registered.forward
@@ -389,6 +393,19 @@ export class StudioSessions {
       this.releaseForeground(turn.router)
       this.pumpRouter()
     }).then(answer => answer === fields.approve)
+  }
+
+  /** 只消费一次当前原文；项目和 epoch 来自活动 Leader，模型不能选择仓库或发布指纹。 */
+  prepareSelfUpdate(agent: Agent, role: 'assistant' | 'leader', source: OwnerRequest): string {
+    const turn = this.turns.get(agent.id)
+    if (!turn || this.recoveredInputs.has(turn.message) || turn.confirmationAsked || turn.scheduled || !this.matchesOwnerRequest(agent, source)) {
+      throw new StudioError('TASK_SOURCE_STALE', 'This owner request no longer permits preparing an update.', 409)
+    }
+    const project = this.activeLeader(agent)
+    if ((role === 'leader') !== !!project) throw new StudioError('STALE_LEADER', 'The current Leader binding changed.', 409)
+    const receipt = this.prepareChatUpdate(source.sourceRequestId, project && { projectId: project.id, expectedEpoch: project.managementEpoch })
+    turn.confirmationAsked = true
+    return receipt
   }
 
   matchesOwnerRequest(agent: Agent, input: OwnerRequest): boolean {
@@ -495,6 +512,12 @@ export class StudioSessions {
     return !!leader && leader.project.leaderSessionId === agent.id && this.leaderCurrent(leader) && this.ready(agent, 'leader')
   }
 
+  /** 原生 Agent 若在 turn/end 前销毁，只结束持有该确切实例的轮次。 */
+  disposed(agent: Agent): void {
+    const turn = this.turns.get(agent.id)
+    if (turn?.agent === agent) turn.done.resolve({ kind: 'disposed' })
+  }
+
   private async run(message: StudioMessage, router?: RouterInput, leader?: LeaderInput): Promise<void> {
     const input = router ?? leader
     const signal = AbortSignal.any([this.stopping, ...(input ? [input.control.signal] : []), AbortSignal.timeout(RUN_TIMEOUT_MS)])
@@ -541,17 +564,22 @@ export class StudioSessions {
       // A driver failure before turn/start/turn/end still needs to release this conversation queue.
       agent.whenIdle().then(() => turn.done.resolve({ kind: 'error' }), () => turn.done.resolve({ kind: 'error' }))
       const end = await turn.done.promise
-      await this.ctx.sessionPersistence.flush()
+      const interrupted = end.kind === 'aborted' || end.kind === 'disposed'
+      // 销毁/停机时原生日志可能已关闭；中断提示不引用未落盘的模型输出。
+      try { await this.ctx.sessionPersistence.flush() }
+      catch (error) {
+        if (!interrupted && !signal.aborted) throw error
+        turn.text.length = 0; turn.receipts.length = 0; delete turn.source
+      }
+      const outputs = [...turn.text, ...turn.receipts].sort((a, b) => a.source.eventSeq - b.source.eventSeq)
       // 读写检查之间没有 await，确保旧 Leader、超时轮次和已撤权发布都不会进入对话与飞书出箱。
       if (signal.aborted || !this.authority(agent, room, router, leader) || (router && this.store.routeControlled(message.id))) {
-        const current = this.store.message(room, message.id)?.status
-        if (current === 'queued' || current === 'running') this.store.finishMessage(message.id, 'interrupted')
+        this.store.interruptTurn(message.id, (interrupted || signal.aborted) && !outputs.length && !turn.scheduled)
         this.store.finishForward(message.id, 'Leader 轮次已中断；未自动重跑。', 'interrupted')
         this.wake()
         return
       }
       if (turn.source) this.store.recordMessageSource(message.id, turn.source)
-      const outputs = [...turn.text, ...turn.receipts].sort((a, b) => a.source.eventSeq - b.source.eventSeq)
       if (!turn.scheduled) for (const { text, source } of outputs) this.store.addReply(message.id, text, source)
       if (turn.scheduled || end.kind === 'completed' || (end.kind === 'blocked' && turn.receipts.length > 0)) {
         // A pre-step operation can handle the owner input without starting a model step.
@@ -562,8 +590,8 @@ export class StudioSessions {
           if (result) this.store.finishForward(message.id, compact(result, 1_500), 'delivered')
           else this.store.finishForward(message.id, 'Leader 未提交可交付的回复。', 'failed')
         }
-      } else if (end.kind === 'aborted') {
-        this.store.finishMessage(message.id, 'interrupted', 'The Studio turn was interrupted.')
+      } else if (interrupted) {
+        this.store.interruptTurn(message.id, !outputs.length)
         this.store.finishForward(message.id, 'Leader 轮次已中断；未自动重跑。', 'interrupted')
       } else {
         const code = end.error?.code

@@ -553,6 +553,17 @@ export class StudioStore {
     })
   }
 
+  /** 只结算仍在运行的轮次；中断状态、一次性回复和出箱同事务写入。已回复或由所有者改向/停止的不再提醒。 */
+  interruptTurn(id: string, notify: boolean): void {
+    this.write(() => {
+      if (!this.db.prepare(`UPDATE agent_studio_message SET status = 'interrupted', error = 'The Studio turn was interrupted.'
+        WHERE id = ? AND status = 'running'`).run(id).changes) return
+      if (notify && !this.routeControlled(id) && !this.db.prepare("SELECT 1 FROM agent_studio_message WHERE reply_to = ? AND role != 'user'").get(id)) {
+        this.addReplyInTx(id, '本轮处理已中断，请核查状态或重试。')
+      }
+    })
+  }
+
   /** 原生前台结束后，只有仍归属这条请求的受管工作可保留并行 Session，直到实际清理。 */
   endParallelTurn(id: string): void {
     this.write(() => this.db.prepare('DELETE FROM agent_studio_parallel_turn WHERE request_id = ?').run(id))
@@ -593,6 +604,18 @@ export class StudioStore {
         if (anchor) this.enqueue(binding.generation, 'message', id, null, request.id)
       } else if (request.feishu_generation === binding.generation) this.enqueue(binding.generation, 'message', id, null, request.id)
     }
+    return decodeMessage(this.messageRow(id)!)
+  }
+
+  /** 在调用方事务内写入一条独立的 Assistant 主动通知，并按当前飞书绑定入队投递。 */
+  addAssistantNoticeInTx(text: string): StudioMessage {
+    this.requirePendingTransaction()
+    const id = randomUUID()
+    const createdAt = Date.now()
+    this.db.prepare(`INSERT INTO agent_studio_message (id, conversation_id, role, channel, text, created_at)
+      VALUES (?, ?, 'assistant', 'studio', ?, ?)`).run(id, ASSISTANT_CONVERSATION, text, createdAt)
+    const binding = text.trim() ? this.binding() : undefined
+    if (binding && createdAt >= binding.cutover) this.enqueue(binding.generation, 'message', id, null)
     return decodeMessage(this.messageRow(id)!)
   }
 

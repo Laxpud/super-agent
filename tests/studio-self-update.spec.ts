@@ -1,4 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import { EventEmitter } from 'node:events'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -9,13 +12,16 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { afterEach, expect, it, vi } from 'vitest'
+import { StudioAssistant } from '../src/managed-worker/assistant.ts'
+import { WorkerModelPolicy } from '../src/managed-worker/text-worker-model-policy.ts'
+import { classifyOwnerInput } from '../src/studio/owner-text.ts'
 import { validateStudioDatabase } from '../src/managed-worker/sqlite-state.ts'
 import { ManagedWorkerStore } from '../src/managed-worker/store.ts'
 import { lockStudioHostDirectory } from '../src/managed-worker/state-lock.ts'
 import { computeReleaseManifest, RELEASE_ASSETS } from '../src/studio/build-info.ts'
 import { openStudioHealthSocket, probeStudioHealth, studioHealthSocket } from '../src/studio/health.ts'
 import { registerStudioHttp, type StudioHttpOperations } from '../src/studio/http.ts'
-import { SELF_UPDATE_CHOICES, STUDIO_HEADER, STUDIO_HEALTH, type StudioSelfUpdateRecord } from '../src/studio/protocol.ts'
+import { PREPARE_SELF_UPDATE, SELF_UPDATE_CHOICES, STUDIO_HEADER, STUDIO_HEALTH, type StudioSelfUpdateRecord } from '../src/studio/protocol.ts'
 import { StudioSelfUpdate } from '../src/studio/self-update.ts'
 import { handoffStudioUpdate, runStudioUpdateController, type StudioControllerPlan } from '../src/studio/self-update-controller.ts'
 import { atomicJson, copyRelease, lockStudioInstallRoot, releaseTarget, switchRelease } from '../src/studio/self-update-files.ts'
@@ -98,7 +104,7 @@ function fixture(overrides: Partial<StudioSelfUpdateConfig> = {}, failedCheck = 
   const runtime = { stopping: stop.signal, canReload: () => true, origin: () => loopback, enterMaintenance: () => {
     draining = true
     return () => { draining = false }
-  }, busy: () => false, sealed: (value: boolean) => { sealed = value; if (!value) draining = false }, wake: noop,
+  }, busy: () => false, sealed: (value: boolean) => { sealed = value; if (!value) draining = false }, wake: vi.fn(),
   warn: (message: string) => { throw new Error(message) } }
   updates = new StudioSelfUpdate(domain, runtime, { stateDir, build, config, runPrecheck: mode === 'real-precheck' ? undefined : precheck,
     handoff: mode === 'real-handoff' ? handoffStudioUpdate : handoff })
@@ -114,6 +120,126 @@ function fixture(overrides: Partial<StudioSelfUpdateConfig> = {}, failedCheck = 
   const awaiting = async () => { const { updateId } = prepare(); await updates.drain(); return updates.status(updateId).record! }
   return { root, repoPath, installRoot, packageRoot, stateDir, path, domain, updates, service, ctx, handoff, precheck, input, prepare, awaiting,
     runtime, config, build, draining: () => draining }
+}
+
+/** 模拟模型发出的工具调用；使用真实的活动轮、项目绑定、预检和确认账本。 */
+function chatTool(f: ReturnType<typeof fixture>, room: 'assistant' | 'source' | 'other' = 'assistant') {
+  const role = room === 'assistant' ? 'assistant' : 'leader'
+  const id = randomUUID(), events = new EventEmitter(), log: object[] = []
+  const project = role === 'leader' ? f.domain.projects.create({ name: room, objective: 'Update', leaderSessionId: id,
+    workspacePath: room === 'source' ? f.repoPath : f.root }) : undefined
+  if (!project) f.domain.studio.setAssistantSession(id)
+  type Invoke = (args?: object, overrides?: object) => Promise<{ text: string }>
+  let drive: (invoke: Invoke) => Promise<void>, idle: Promise<void>, failure: unknown, forge: boolean
+  let execute: (args: object, exec: object) => ReturnType<Invoke>
+  const session = { id, header: {}, firstLiveSeq: 0, inheritedEventCount: 0, get seq() { return log.length }, eventAt: (seq: number) => log[seq] }
+  const emit = (type: string, data: object, surfaceOp?: string) => {
+    const event = { type, data, surfaceOp, seq: session.seq }; log.push(event); events.emit('session/event', session, event)
+  }
+  const agent = { id, session, status: 'idle', inbox: { nextStep: [], nextTurn: [] }, model: { select: noop }, whenIdle: () => idle,
+    ctx: { tools: { register(tool: { name: string; execute: typeof execute }) { if (tool.name === PREPARE_SELF_UPDATE) execute = tool.execute; return noop } },
+      systemPrompt: { suppressRuntimeContext: () => noop, section: () => noop } }, followup(input: UserMessage) {
+      const turn = log.length + 1
+      emit('turn/start', { turn }); emit('user/message', forge ? { ...input, id: 'old-owner-message' } : input, 'append')
+      const invoke: Invoke = (args = {}, overrides = {}) => {
+        const callId = `call-${log.length}`
+        emit('tool/call', { turn, callId, name: PREPARE_SELF_UPDATE })
+        return execute(args, { agent, callId, signal, ...overrides })
+      }
+      idle = drive(invoke).catch(error => { failure = error }).finally(() => emit('turn/end', { turn, reason: { kind: 'completed' } }))
+    } } as unknown as Agent
+  const host = { on: (name: string, fn: () => void) => { events.on(name, fn); return () => events.off(name, fn) },
+    get: () => ({ currentSelection: () => ({ provider: 'fixture', model: 'test' }) }), agents: { withoutInitiator: (fn: () => unknown) => fn(), get: () => agent },
+    logger: { warn: noop }, sessionPersistence: { flush: async () => {} } } as unknown as Context
+  const ready = vi.fn(() => true)
+  const service = new StudioService(host, f.domain, f.repoPath, { assistant: null, leader: null }, () => true, signal, () => 'disabled', noop,
+    undefined, { updates: f.updates, draining: () => false, sealed: () => false, available: () => true, configOk: () => true })
+  new StudioAssistant(host, f.domain, service.sessions, new WorkerModelPolicy(host, [], {}), ready, f.repoPath).install(agent, role)
+  return { project, ready, service, run: async (text: string, fn: typeof drive, mode?: 'forged' | 'resubmitted') => {
+    forge = mode === 'forged'; drive = vi.fn(fn); failure = undefined
+    let messageId: string
+    if (mode === 'resubmitted') {
+      service.feishu.activate('offline', Date.now())
+      service.bindFeishuLookup({ scope: 'offline', verifiedMessage: async id => ({ scope: 'offline', id, text, sourceTimeMs: Date.now() + 1 }) })
+      const submitted = await service.operations.resubmitFeishuMessage({ messageId: 'om_missing' }, signal)
+      messageId = submitted.messageId!
+    } else messageId = (await service.operations.send({ conversationId: project?.id ?? 'assistant', text, requestId: randomUUID() }, signal)).id
+    await until(() => !service.sessions.busy)
+    expect(drive).toHaveBeenCalledOnce()
+    if (failure) throw failure
+    return messageId
+  } }
+}
+
+it('routes only the exact emergency command directly; natural language stays in the conversation', async () => {
+  for (const text of ['现在可以自举更新了吗', '怎么实现的？', '帮我自举更新一下', '/studio-update now', '/STUDIO-UPDATE', '/studio-update!']) {
+    expect(classifyOwnerInput(text).kind).toBe('conversation')
+  }
+  const f = fixture(), text = '  /studio-update\n'
+  expect(classifyOwnerInput(text).kind).toBe('self-update-prepare')
+  expect(classifyOwnerInput(text, 'unrelated-project').kind).toBe('conversation')
+  const message = await f.service.operations.send({ conversationId: 'assistant', requestId: 'emergency', text }, signal)
+  expect(message.status).toBe('completed')
+  await f.updates.drain()
+  expect(f.updates.status().record?.phase).toBe('awaiting_confirmation')
+  expect(f.handoff).not.toHaveBeenCalled()
+})
+
+it.each(['assistant', 'source'] as const)('starts one isolated precheck and waits for a separate approval: %s', async room => {
+  const f = fixture(), tool = chatTool(f, room), prepare = vi.spyOn(f.updates, 'prepareUpdate')
+  const messageId = await tool.run('帮我自举更新一下', async invoke => {
+    const { text } = await invoke()
+    expect(text).toContain(f.updates.status().record!.updateId)
+    expect(text).toContain('确认卡片，批准后才会切换版本并重启')
+    await expect(invoke()).rejects.toMatchObject({ code: 'TASK_SOURCE_STALE' })
+  })
+  expect(prepare).toHaveBeenCalledExactlyOnceWith({ requestId: messageId, expectedCurrentFingerprint: f.build.artifactFingerprint,
+    ...(tool.project && { projectId: tool.project.id, expectedEpoch: tool.project.managementEpoch }) }, signal)
+  await f.updates.drain()
+  const record = f.updates.status().record!
+  expect(record.phase).toBe('awaiting_confirmation')
+  expect(f.domain.studio.pendingItem(record.pendingId!)).toMatchObject({ state: 'pending', kind: 'confirmation', mobile: 'card' })
+  expect(releaseTarget(f.installRoot)).toBe(f.packageRoot)
+  expect(f.handoff).not.toHaveBeenCalled()
+})
+
+it('denies questions, forged arguments, foreign executions, nested calls, stale requests and task replies', async () => {
+  const f = fixture(), tool = chatTool(f)
+  for (const text of ['现在可以自举更新了吗', '怎么实现的？']) await tool.run(text, async invoke => {
+    await expect(invoke()).rejects.toMatchObject({ code: 'STUDIO_UPDATE_NOT_REQUESTED' })
+  })
+  await tool.run('请更新 Agent Studio', async invoke => {
+    const denied = { code: 'EXPECTED_EXACT_OWNER_REQUEST' }
+    await expect(invoke({ requestId: 'historical' })).rejects.toMatchObject(denied)
+    await expect(invoke({}, { agent: {} })).rejects.toMatchObject(denied)
+    await expect(invoke({}, { parent: Symbol() })).rejects.toMatchObject(denied)
+    tool.ready.mockReturnValueOnce(false)
+    await expect(invoke()).rejects.toMatchObject(denied)
+    vi.spyOn(tool.service.sessions, 'isExistingTaskReply').mockReturnValueOnce(true)
+    await expect(invoke()).rejects.toMatchObject(denied)
+  })
+  await tool.run('请自举更新', async invoke => { await expect(invoke()).rejects.toMatchObject({ code: 'EXPECTED_EXACT_OWNER_REQUEST' }) }, 'forged')
+  await tool.run('请自举更新', async invoke => { await expect(invoke()).rejects.toMatchObject({ code: 'TASK_SOURCE_STALE' }) }, 'resubmitted')
+  expect(f.updates.status().record).toBeNull()
+})
+
+it('reports unbound Leaders, unconfigured updates, unavailable reload and competing requests', async () => {
+  for (const [f, room, code, detail] of [[fixture(), 'other', 'STUDIO_UPDATE_WORKSPACE_MISMATCH', 'not bound'],
+    [fixture({ repoPath: '' }), 'assistant', 'STUDIO_SELF_UPDATE_DISABLED', '未配置受管自更新'],
+    [fixture({ reloadCommand: undefined }), 'assistant', 'STUDIO_UPDATE_RELOAD_UNAVAILABLE', '未启用受管自动重启'],
+    [fixture(), 'assistant', 'STUDIO_UPDATE_BUSY', '已有正在进行的']] as const) {
+    if (code === 'STUDIO_UPDATE_BUSY') await f.awaiting()
+    await chatTool(f, room).run('请更新 Agent Studio', async invoke => {
+      await expect(invoke()).rejects.toMatchObject({ code, message: expect.stringContaining(detail) })
+    })
+    expect(f.precheck).toHaveBeenCalledTimes(code === 'STUDIO_UPDATE_BUSY' ? 1 : 0)
+  }
+})
+
+function expectNotice(domain: ManagedWorkerStore, updateId: string, text: string) {
+  const notices = domain.studio.messages('assistant').items.filter(item => item.role === 'assistant' && item.text.includes(updateId))
+  expect(notices).toHaveLength(1)
+  expect(notices[0]!.text).toContain(text)
 }
 
 it('hashes sorted relative paths and every runtime asset byte, without including the release manifest itself', () => {
@@ -163,12 +289,19 @@ it('requires registered canonical roots and fences project IDs, epochs, workspac
 
 it('retains the idempotent receipt and never creates a confirmation or moves current after a real failing pnpm check', async () => {
   const f = fixture({}, true)
+  f.service.feishu.activate('offline', Date.now())
   const record = f.prepare()
   expect(f.updates.prepareUpdate(f.input, signal)).toEqual(record)
   expect(() => f.updates.prepareUpdate({ ...f.input, expectedCurrentFingerprint: 'c'.repeat(64) }, signal)).toThrow(err('STUDIO_UPDATE_REQUEST_CONFLICT'))
   await f.updates.drain()
   expect(f.updates.prepareUpdate(f.input, signal)).toMatchObject({ updateId: record.updateId, phase: 'failed_precheck', failedPhase: 'prechecking', exitCode: 17 })
   expect(readFileSync(snapshotPath(f.stateDir, record.updateId, record.logRef), 'utf8')).toContain('process.exit(17)')
+  expectNotice(f.domain, record.updateId, '退出码：17')
+  expect(f.runtime.wake).toHaveBeenCalledOnce()
+  const delivery = f.service.feishu.next('offline')!
+  expect(delivery.text).toContain('预检未通过')
+  f.service.feishu.finish(delivery.id, 'om_precheck')
+  expect(f.service.feishu.next('offline')).toBeUndefined()
   expect(f.precheck).toHaveBeenCalledTimes(1)
   expect(f.handoff).not.toHaveBeenCalled()
   expect(f.domain.studio.pendingCount()).toBe(0)
@@ -243,6 +376,32 @@ it('requires a fresh, cancellable rollback confirmation for a verified baseline'
   expect(f.updates.status(rollback.updateId).record?.phase).toBe('cancelled')
   expect(releaseTarget(f.installRoot)).toBe(f.packageRoot)
   expect(f.handoff).not.toHaveBeenCalled()
+})
+
+it('settles a damaged rollback baseline once without offering approval', () => {
+  const f = fixture(), updateId = randomUUID(), dir = mkdir(join(f.stateDir, 'updates', updateId))
+  const baselineFingerprint = release(mkdir(join(dir, 'baseline')), 'older')
+  f.domain.enableSelfUpdateLedger().start({ updateId, kind: 'update', phase: 'succeeded', candidateBuildId: 'baseline', baselineBuildId: 'older',
+    baselineFingerprint, candidateFingerprint: f.build.artifactFingerprint, createdAt: Date.now(), updatedAt: Date.now(), logRef: 'controller.log' }, 'historic', 'historic')
+  writeFileSync(join(dir, 'baseline/lib/managed-worker.js'), 'tampered')
+  const request = { ...f.input, updateId }, first = f.updates.rollbackSelfUpdate(request, signal)
+  expect(f.updates.rollbackSelfUpdate(request, signal)).toEqual(first)
+  expect(first.phase).toBe('failed_precheck')
+  expectNotice(f.domain, first.updateId, '回滚预检未通过')
+  expect(f.runtime.wake).toHaveBeenCalledOnce()
+  expect(f.domain.studio.pendingCount()).toBe(0)
+})
+
+it('notifies once when an approved update fails before sealing', async () => {
+  const f = fixture(), ready = await f.awaiting()
+  f.handoff.mockRejectedValueOnce(new Error('Could not finish draining'))
+  f.updates.answer(ready.pendingId!, approve, 'gui')
+  f.runtime.wake.mockClear()
+  await f.updates.drain()
+  expect(f.updates.status(ready.updateId).record?.phase).toBe('failed_drain')
+  expectNotice(f.domain, ready.updateId, '排空阶段中止')
+  expect(f.runtime.wake).toHaveBeenCalledOnce()
+  expect(f.draining()).toBe(false)
 })
 
 it('refuses a WAL-busy seal, then writes a clean fence to the main database after the reader releases', () => {
@@ -367,6 +526,8 @@ process.kill(process.pid, 'SIGKILL')
   f.updates.answer(ready.pendingId!, approve, 'gui')
   await f.updates.drain()
   await until(() => f.updates.status(ready.updateId).record?.phase === 'failed_drain')
+  expectNotice(f.domain, ready.updateId, 'CONTROLLER_EXITED')
+  expect(f.runtime.wake).toHaveBeenCalledTimes(3)
   expect(f.updates.status(ready.updateId).record).toMatchObject({ failedPhase: 'stopping', failureCode: 'CONTROLLER_EXITED' })
   expect(f.draining()).toBe(false)
   expect(releaseTarget(f.installRoot)).toBe(f.packageRoot)
@@ -397,10 +558,15 @@ it.each(['baseline', 'candidate', 'unknown'] as const)('converges old-run interm
   using _cleanup = { [Symbol.dispose]: () => domain.close() }
   const domain = new ManagedWorkerStore(f.path, f.stateDir)
   const startup = new StudioSelfUpdate(domain, f.runtime, { stateDir: f.stateDir, build, config: f.config, runPrecheck: f.precheck, handoff: f.handoff })
+  // 再次执行启动收敛，已终结的账本行不再产生通知或唤醒。
+  new StudioSelfUpdate(domain, f.runtime, { stateDir: f.stateDir, build, config: f.config })
+  expect(f.runtime.wake).toHaveBeenCalledOnce()
   for (const [index, updateId] of previous.entries()) {
     const record = startup.status(updateId).record!
     expect(record.phase).toBe(actual === 'unknown' || (actual === 'candidate' && index === 0) ? 'recovery_required'
       : actual === 'candidate' ? 'succeeded' : index === 0 ? 'failed_precheck' : 'rolled_back')
+    expectNotice(domain, updateId, record.phase === 'succeeded' ? '重启就绪' : record.phase === 'rolled_back' ? '已自动回滚'
+      : record.phase === 'failed_precheck' ? '预检未通过' : '需要人工核查')
     expect(JSON.parse(readFileSync(snapshotPath(f.stateDir, updateId, 'state.json'), 'utf8')).phase).toBe(record.phase)
   }
   expect(startup.prepareUpdate({ requestId: 'new-after-restart', expectedCurrentFingerprint: build.artifactFingerprint }, signal).phase).toBe('prechecking')
