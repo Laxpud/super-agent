@@ -1,5 +1,20 @@
 # 定制进展与下一步
 
+## 2026-12-01 · V1.1 底座收口与双端体验对齐完成记录
+
+对照 [底座收口与双端体验对齐设计计划](requirements/cross-channel-ux-and-hardening.md)，三个阶段已全部实现并分批提交，未操作任何真实 DSH profile，未推送远端：
+
+- **阶段 A（底座收口与可靠性加固）：**
+  - `664c514`：拆分并固化 [assistant.ts](../../src/managed-worker/assistant.ts) 中 `ownerRequest()` 对外部 MCP 桥接（无 `tool/call` 事件）的兼容逻辑，并加固为仅当前轮无原生 `tool/call` 记录时允许回退；在 [studio-v1-host.spec.ts](../../tests/studio-v1-host.spec.ts) 补齐边界单测。
+  - `73e515a`：移除 [owner-text.ts](../../src/studio/owner-text.ts) 的自然语言自举更新正则拦截（保留精确命令 `/studio-update` 应急直通），新增模型受控工具 `studio_prepare_self_update`（覆盖 Assistant 与绑定 Studio 源码仓库的 Leader，仍强制经双端确认卡片批准）；补全同进程 `failed_drain`、控制器异常退出、回滚预检失败及重启收敛的主动结果通知；在 [sessions.ts](../../src/studio/sessions.ts) 补充非用户主动取消的 `aborted / disposed` 轮次中断提示。
+- **阶段 B（双端消息形态、内嵌卡片与富文本对齐）：**
+  - `914aa9f`：Web 时间线新增可选 `pending` 字段，在 [conversation.tsx](../../src/studio-web/conversation.tsx) 内嵌可复用 `PendingCard`（含无锚点自更新确认卡），与左侧「待我处理」全局收件箱联动；GUI 升级全宽左对齐头像布局、仅对飞书入站消息显示渠道徽标，并新增零依赖安全 Markdown 渲染器 [markdown.tsx](../../src/studio-web/markdown.tsx)（禁用 raw HTML 与危险协议）；飞书出站升级为 Card 2.0 Markdown（清洗本机绝对路径链接、28,000 字节预算分片），GUI 提问按方案 A 同步为「你 · 来自 Web」灰底紧凑小卡片并以 `replyCard` 挂载 AI 回复。
+- **阶段 C（实时受理反馈、中途消息即时发布与推送）：**
+  - `4c4cbe1`：[sessions.ts](../../src/studio/sessions.ts) 解除整轮缓冲并订阅 `agent/assistant-stream`，支持原生多步消息与 ACP 单步多块（`text` 切入 `reasoning` / 非派工 `tool-call`）中途即时落库并唤醒出箱，同时保留派工抑制与防重契约；新增同源鉴权 SSE 端点 `GET /agent-studio/events`（[http.ts](../../src/studio/http.ts)、[events.ts](../../src/studio-web/events.ts)）与 GUI 动态工作态占位行；[feishu-sdk.ts](../../src/studio/feishu-sdk.ts) 与 [feishu.ts](../../src/studio/feishu.ts) 新增跨端 `OnIt` 处理中 Reaction（覆盖飞书入站与 GUI 灰底小卡片）及权限缺失优雅降级提示。
+- **验证与边界：**
+  - `pnpm check` 退出 `0`：`tsc --noEmit` 通过、Vitest **71/71 个测试文件、1,466/1,466 项测试**全部通过、`tsdown` 构建成功；离线隔离 Host smoke（[studio-runtime.smoke.mjs](../../tests/fixtures/studio-runtime.smoke.mjs)）**12/12 项全部通过**（含 SSE 鉴权与 ACP 单步多块提前发布验证）。
+  - **现场边界**：飞书 Card 2.0 视觉渲染、Reaction 实机权限与真实手机端收发仍需在完成受控自举更新后于真实飞书私聊做一次现场核验。
+
 ## 2026-11-28 · 阶段 4（自举无缝更新与 V1 验收）完成记录
 
 - **自举更新：**部署者登记专用仓库、托管发布根与同一 profile 的重载配方；准备与批准分开。Web 与飞书共用有时限的一次性确认；拒绝旧指纹、过期确认和补交审批。操作见 [自举更新与回滚](agent-studio.md#自举更新与回滚)。
