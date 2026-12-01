@@ -1,9 +1,10 @@
 /** Studio 主面板在同一处提供对话、任务、待办、偏好、记录与设置。 */
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { ASSISTANT_CONVERSATION, type StudioProjectSummary, type StudioState } from '../studio/protocol.ts'
+import { ASSISTANT_CONVERSATION, type StudioEvent, type StudioProjectSummary, type StudioState } from '../studio/protocol.ts'
 import { callStudio, type StudioCall } from './api.ts'
 import { Conversation, Original } from './conversation.tsx'
 import { addressKey, type Drafts } from './drafts.ts'
+import { subscribeStudioEvents } from './events.ts'
 import type { T } from './locales.ts'
 import { Pending } from './pending.tsx'
 import { Preferences } from './preferences.tsx'
@@ -41,6 +42,15 @@ function View({ view, settingsDirty, settingsBusy }: { view: StudioView; setting
 export function Studio({ t, locale, stateQuery, drafts, call = callStudio }: {
   t: T; locale: string; stateQuery: StudioQuery<StudioState>; drafts: Drafts; call?: StudioCall
 }) {
+  const listeners = useMemo(() => new Set<(event: StudioEvent) => void>(), [])
+  const observe = useCallback((listener: (event: StudioEvent) => void) => { listeners.add(listener); return () => { listeners.delete(listener) } }, [listeners])
+  useEffect(() => {
+    if (call !== callStudio) return
+    return subscribeStudioEvents(event => {
+      if (event.kind === 'update') stateQuery.reload()
+      for (const listener of listeners) listener(event)
+    })
+  }, [call, stateQuery, listeners])
   const host = useQuery(stateQuery)
   const state = host.data
   const [location, setLocation] = useState<Location>(home)
@@ -87,7 +97,7 @@ export function Studio({ t, locale, stateQuery, drafts, call = callStudio }: {
   const feishuPage = view.kind === 'settings' && view.section === 'feishu'
   const settingsRoot = view.kind === 'settings' && (!view.section || view.section === 'models')
   const navDisabled = view.kind === 'settings' && settingsBusy
-  return <StudioContext.Provider value={{ t, dates, call, state, reloadState: stateQuery.reload, applyProject, drafts, location, open, back }}>
+  return <StudioContext.Provider value={{ t, dates, call, state, observe, reloadState: stateQuery.reload, applyProject, drafts, location, open, back }}>
     <section className="as-studio" aria-label={t('studio')}>
       <style>{styles}</style>
       <header className="as-header">

@@ -109,7 +109,7 @@ function readable(op: StudioOp, value: unknown): boolean {
     case 'selfUpdateStatus': return boolean(value.enabled) && boolean(value.managedReload) && buildIdentity(value.current)
       && (value.record === null || updateRecord(value.record))
     case 'prepareSelfUpdate': case 'rollbackSelfUpdate': return updateRecord(value)
-    case 'state': return whole(value.pendingCount) && settings(value.settings) && feishuState(value.feishu)
+    case 'state': return whole(value.pendingCount) && settings(value.settings) && feishuState(value.feishu) && optional(value.feishuReactionDegraded, boolean)
       && items(value.projects, project) && optional(value.archivedProjects, list => items(list, project))
       && optional(value.hiddenSessionIds, list => items(list, text))
     case 'configuration': return revision(value.revision) && optional(value.profile, text) && typeof value.writable === 'boolean'
@@ -122,7 +122,8 @@ function readable(op: StudioOp, value: unknown): boolean {
         ? choice(value.reason, ['FEISHU_BOT_UNCONFIRMED', 'FEISHU_BOT_MISMATCH', 'FEISHU_CONNECTION_UNCONFIRMED'])
         : value.state === 'cancelled' || value.state === 'expired')
     case 'settings': return settings(value)
-    case 'timeline': return page(value, message) && optional(value.pending, list => items(list, pending))
+    case 'timeline': return page(value, message) && optional(value.activeMessage, item => item === null || (object(item) && text(item.id) && choice(item.status, ['queued', 'running'])))
+      && optional(value.pending, list => items(list, pending))
     case 'message': case 'send': return message(value)
     case 'messageStatus': return intake(value)
     case 'feishuMessageStatus': case 'resubmitFeishuMessage': return text(value.feishuMessageId) && intake(value)

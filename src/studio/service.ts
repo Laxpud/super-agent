@@ -10,7 +10,7 @@ import { confirmStudioModel, studioModelOptions } from './models.ts'
 import { StudioError } from './pending.ts'
 import { classifyOwnerInput, namesConfirmation, refersToThisConfirmation, type OwnerInput, type TextDecision } from './owner-text.ts'
 import { ASSISTANT_CONVERSATION, GUARD_PENDING_CHOICES, GUARD_PENDING_PREFIX, GUARD_PENDING_TEXT_HINT, SELF_UPDATE_PENDING_ID, SELF_UPDATE_CHOICES, STUDIO_TEXT_LIMIT,
-  type FeishuState, type StudioHealthStatus, type StudioFeishuMessageStatus, type StudioForwardSummary, type StudioMessage, type StudioMessageStatus, type StudioPending,
+  type FeishuState, type StudioEvent, type StudioHealthStatus, type StudioFeishuMessageStatus, type StudioForwardSummary, type StudioMessage, type StudioMessageStatus, type StudioPending,
   type StudioPreference, type StudioProjectArchive, type StudioProjectCoordinate, type StudioProjectCreate, type StudioProjectSummary, type StudioSend, type StudioSettings } from './protocol.ts'
 import { StudioSessions } from './sessions.ts'
 import type { StudioFeishuInput, StudioFeishuPort } from './feishu.ts'
@@ -37,13 +37,28 @@ const projectView = ({ id, name, objective, workspacePath, state, managementEpoc
 export class StudioService {
   readonly sessions: StudioSessions
   private feishuLookup?: FeishuLookup
+  private readonly listeners = new Set<(event: StudioEvent) => void>()
+  private updateQueued = false
+  readonly subscribe = (listener: (event: StudioEvent) => void) => { this.listeners.add(listener); return () => this.listeners.delete(listener) }
+  private publish(event: StudioEvent): void {
+    for (const listener of this.listeners) {
+      try { listener(event) } catch { this.ctx.logger.warn('Studio update observer failed') }
+    }
+  }
+  private changed = () => {
+    if (!this.listeners.size || this.updateQueued || this.stopping.aborted) return
+    this.updateQueued = true
+    queueMicrotask(() => { this.updateQueued = false; if (!this.stopping.aborted) this.publish({ kind: 'update', scope: 'studio' }) })
+  }
+  private reactionDegraded = false
   private ownerLookups = 0
 
   constructor(private readonly ctx: Context, private readonly domain: ManagedWorkerStore, cwd: string,
     defaults: Pick<StudioSettings, 'assistant' | 'leader'>, ready: (agent: Agent, role: 'assistant' | 'leader') => boolean,
     private readonly stopping: AbortSignal, private readonly feishuState: () => FeishuState, private readonly wake: () => void,
     private readonly settingsScope?: string, private readonly runtime?: StudioServiceRuntime) {
-    this.sessions = new StudioSessions(ctx, domain, cwd, defaults, ready, stopping, wake, (id, project) => this.prepareChatUpdate(id, project))
+    domain.onStudioChange = this.changed
+    this.sessions = new StudioSessions(ctx, domain, cwd, defaults, ready, stopping, wake, (id, project) => this.prepareChatUpdate(id, project), event => this.publish(event))
   }
 
   /** 健康读取不经过普通状态查询，不刷新待办或调用 Feishu / 模型适配器。 */
@@ -480,7 +495,7 @@ export class StudioService {
     state: () => {
       this.refreshBlockers()
       return { projects: this.domain.studioProjects(), archivedProjects: this.domain.studioProjects('archived'), pendingCount: this.store.pendingCount(), settings: this.scoped(this.sessions.settings),
-        feishu: this.feishuState(), hiddenSessionIds: this.domain.studioHiddenIds() }
+        feishu: this.feishuState(), ...(this.reactionDegraded && { feishuReactionDegraded: true }), hiddenSessionIds: this.domain.studioHiddenIds() }
     },
     models: (_input, signal) => studioModelOptions(this.ctx, AbortSignal.any([signal, this.stopping])),
     settings: (input, signal) => this.saveSettings(input, signal),
@@ -489,7 +504,8 @@ export class StudioService {
       if (topicId && !this.store.message(conversationId, topicId)) throw new StudioError('TOPIC_NOT_FOUND', 'Studio topic not found.', 404)
       this.refreshBlockers()
       const page = this.store.messages(conversationId, topicId, before)
-      return { ...page, pending: this.store.timelinePending(conversationId, topicId, page.items).map(item => this.pendingSource(item)) }
+      return { ...page, ...(before === undefined && { activeMessage: this.store.activeMessage(conversationId, topicId) ?? null }),
+        pending: this.store.timelinePending(conversationId, topicId, page.items).map(item => this.pendingSource(item)) }
     },
     message: ({ conversationId, id }) => {
       this.conversation(conversationId)
@@ -623,6 +639,9 @@ export class StudioService {
     receive: (input, signal) => this.receiveFeishu(input, signal),
     answer: input => this.answerCard(input),
     next: scope => { if (!this.runtime?.sealed() && !this.runtime?.probation?.()) { this.refreshBlockers(); return this.store.nextFeishu(scope) } },
+    onChange: listener => this.subscribe(event => { if (event.kind === 'update') listener() }),
+    processing: (scope, remoteId) => this.store.processingFeishu(scope, remoteId),
+    reactionPermission: missing => { if (missing !== this.reactionDegraded) { this.reactionDegraded = missing; this.changed() } },
     finish: (id, remoteId) => this.store.finishFeishu(id, remoteId),
   }
 

@@ -112,8 +112,11 @@ function fixture() {
   function makeTurn(agent: Agent, turn: number, local: AbortSignal, prompt: () => string,
     tools: Map<string, (args: object, exec: ToolExecution) => Promise<unknown>>, emit: (type: string, data: object) => void) {
     let calls = 0
-    return { agent, signal: local, prompt, say(text: string, withTool = false) {
-      emit('assistant/message', { turn, message: { content: [{ type: 'text', text }, ...(withTool ? [{ type: 'tool-call' }] : [])] } })
+    return { agent, signal: local, prompt,
+      stream(frame: object) { events.emit('agent/assistant-stream', { agent, frame: { attemptId: 'attempt', revision: 1, turn, step: 1, ...frame } }) },
+      message(content: object[]) { emit('assistant/message', { turn, step: 1, message: { content } }) },
+      say(text: string, withTool: boolean | string = false) {
+      emit('assistant/message', { turn, message: { content: [{ type: 'text', text }, ...(withTool ? [{ type: 'tool-call', name: withTool === true ? 'studio_read_task' : withTool }] : [])] } })
     }, async tool(name: string, args: object) {
       const callId = `${agent.id}-${turn}-${++calls}`
       emit('tool/call', { name, callId, turn })
@@ -267,6 +270,68 @@ describe('Studio Phase 3 directory copy', () => {
 })
 
 describe('Studio Phase 3 owner flows', () => {
+  it.each(['native', 'reasoning', 'tool-call'] as const)('commits a %s progress reply and wakes the outbox before turn/end', async mode => {
+    const f = fixture(), next = Promise.withResolvers<void>(), started = Promise.withResolvers<void>()
+    const progress = 'Running the offline checks', final = 'All checks passed', updates = vi.fn()
+    const unsub = f.service.subscribe(updates)
+    f.service.feishu.activate('offline', cutover)
+    f.drive('assistant', mode, async turn => {
+      const chunk = (value: object) => turn.stream({ type: 'chunk', chunk: value })
+      f.notify.mockClear()
+      if (mode === 'native') turn.say(progress, true)
+      else {
+        turn.stream({ type: 'start' })
+        chunk({ type: 'block-start', index: 0, blockType: 'text' })
+        chunk({ type: 'text-delta', index: 0, text: progress })
+        chunk({ type: 'block-end', index: 0, block: { type: 'text', text: progress } })
+        chunk({ type: 'block-start', index: 1, blockType: mode })
+        if (mode === 'tool-call') chunk({ type: 'tool-call-delta', index: 1, name: 'studio_read_task' })
+        else chunk({ type: 'reasoning-delta', index: 1, text: 'private reasoning' })
+      }
+      started.resolve(); await next.promise
+      if (mode === 'native') turn.say(final)
+      else turn.message([{ type: 'text', text: progress }, { type: 'reasoning', text: 'private reasoning' }, { type: 'text', text: final }])
+    })
+    try {
+      const input = await f.send(mode)
+      await started.promise
+      expect((await f.status(input.id)).messageStatus).toBe('running')
+      expect((await f.replies(input.id)).map(item => item.text)).toEqual([progress])
+      expect(f.notify).toHaveBeenCalled()
+      const root = f.service.feishu.next('offline')!
+      f.service.feishu.finish(root.id, 'om_root')
+      expect(f.service.feishu.next('offline')).toMatchObject({ parentId: 'om_root', text: progress })
+      if (mode !== 'native') expect(updates.mock.calls.flatMap(([event]) => event.kind === 'activity' ? [event.phase] : [])).toEqual(['responding', 'thinking'])
+      next.resolve()
+      await f.wait(async () => (await f.status(input.id)).messageStatus === 'completed')
+      const replies = await f.replies(input.id)
+      expect(replies.map(item => item.text)).toEqual([progress, final])
+      expect(replies.at(-1)?.source).toEqual({ sessionId: f.turn('assistant', mode)!.agent.id, eventSeq: expect.any(Number) })
+    } finally { next.resolve(); unsub() }
+  })
+
+  it('ignores stale attempts, repeated stream boundaries and emissions after owner cancellation', async () => {
+    const f = fixture(), ready = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    const text = 'Inspect this fixture', progress = 'Visible progress'
+    f.drive('assistant', text, async turn => {
+      const pending = { type: 'chunk', chunk: { type: 'block-end', block: { type: 'text', text: progress }, index: 0 } }
+      const thinking = { type: 'chunk', chunk: { type: 'block-start', blockType: 'reasoning', index: 1 } }
+      turn.stream({ type: 'start' }); turn.stream(pending)
+      turn.stream({ ...thinking, attemptId: 'unrelated' }); turn.stream(thinking); turn.stream(pending); turn.stream(thinking)
+      turn.stream({ type: 'end', outcome: { kind: 'abandoned' } }); turn.stream({ type: 'start', attemptId: 'retry' })
+      turn.stream({ ...pending, attemptId: 'retry' }); turn.stream({ ...thinking, attemptId: 'retry' })
+      ready.resolve(); await release.promise
+      turn.stream({ type: 'chunk', attemptId: 'retry', chunk: { type: 'block-end', block: { type: 'text', text: 'Late' }, index: 2 } })
+      turn.stream({ ...thinking, attemptId: 'retry' }); turn.say('Late')
+    })
+    try {
+      const input = await f.send(text); await ready.promise
+      await f.call('send', { conversationId: assistant, replyTo: input.id, requestId: 'stop-it', text: '停止' })
+      release.resolve(); await f.wait(async () => (await f.status(input.id)).messageStatus === 'interrupted')
+      expect((await f.replies(input.id)).map(item => item.text)).toEqual([progress])
+    } finally { release.resolve() }
+  })
+
   it.each(['aborted', 'disposed', 'shutdown', 'already answered'] as const)('publishes one interruption only for a silent uncontrolled turn: %s', async cause => {
     const f = fixture(), port = f.service.feishu, text = `Work for ${cause}`, resume = Promise.withResolvers<void>()
     port.activate('offline', cutover)
@@ -424,9 +489,13 @@ describe('Studio Phase 3 owner flows', () => {
     if (channel === 'feishu') f.service.feishu.activate(scope, cutover)
     const text = '把 Phase 3 project 的摘要登记为任务并允许发起写入确认。'
     const result = '可交付的任务结果', internal = '不得向原入口回传的项目工具步骤'
-    f.drive('assistant', text, async turn => { await turn.tool(FORWARD_PROJECT, { projectId: project.id, request: text }) })
+    f.drive('assistant', text, async turn => { turn.say(internal, FORWARD_PROJECT); await turn.tool(FORWARD_PROJECT, { projectId: project.id, request: text }) })
     f.drive('leader', text, async turn => {
-      turn.say(internal, true)
+      turn.stream({ type: 'start' })
+      turn.stream({ type: 'chunk', chunk: { type: 'block-end', index: 0, block: { type: 'text', text: internal } } })
+      turn.stream({ type: 'chunk', chunk: { type: 'block-start', index: 1, blockType: 'tool-call' } })
+      turn.stream({ type: 'chunk', chunk: { type: 'tool-call-delta', index: 1, name: WORKER_DELEGATE } })
+      turn.say(internal, WORKER_DELEGATE)
       await turn.tool(WORKER_DELEGATE, { permission: 'workspace-write' })
     })
     f.drive('worker', text, turn => turn.say(result))
@@ -439,6 +508,7 @@ describe('Studio Phase 3 owner flows', () => {
     const pending = (await f.call('pending', {})).items.find(item => item.taskId === waiting.taskId)!
     expect(await f.status(id)).toMatchObject({ accepted: true, forward: { status: 'delegated', projectId: project.id }, tasks: [{ taskId: waiting.taskId, status: 'waiting_approval' }] })
     expect((await f.replies(id)).map(item => item.text)).toEqual([expect.stringContaining('已受理登记'), expect.stringContaining(waiting.taskId)])
+    expect((await f.call('timeline', { conversationId: project.id })).items.map(item => item.text)).not.toContain(internal)
     expect(f.domain.notifyForwardTask(waiting.taskId)).toBe(false)
     if (channel === 'feishu') {
       const registration = f.service.feishu.next(scope)!

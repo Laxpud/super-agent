@@ -35,6 +35,8 @@ const plans = [
 const greeting = 'Offline smoke: confirm the Studio timeline can preserve this text.'
 const replies = { greeting: 'Offline Studio fixture reply.', confirm: 'Offline Studio project decision recorded.' }
 const conversationId = 'assistant'
+const livePrompt = 'Offline Phase C: hold this reply between visible blocks.'
+const progress = 'Running offline checks.', liveFinal = 'Offline checks finished.', release = Promise.withResolvers()
 const taskRequest = 'Write one sentence using the name Alpine and two details: blue door, late bus.'
 const taskResult = 'Alpine saw the blue door and took the late bus.'
 const readRequest = 'Read the exact saved result from the offline Worker task.'
@@ -156,6 +158,17 @@ try {
       options.signal?.throwIfAborted()
       assert.equal(options.provider, provider)
       const texts = options.messages.filter(message => message.role === 'user').flatMap(contentText)
+      if (texts.includes(livePrompt)) {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'block-end', index: 0, block: textBlock(progress) }
+        yield { type: 'block-start', index: 1, blockType: 'reasoning' }
+        await release.promise
+        yield { type: 'block-end', index: 1, block: { type: 'reasoning', text: 'Private fixture reasoning' } }
+        yield { type: 'block-start', index: 2, blockType: 'text' }
+        yield { type: 'block-end', index: 2, block: textBlock(liveFinal) }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
       const contextText = options.messages.flatMap(contentText).join('\n')
       const tools = options.tools?.map(tool => tool.name) ?? []
       const system = options.system ?? options.messages.filter(message => message.role === 'system').flatMap(contentText).join('\n')
@@ -791,6 +804,32 @@ else console.log('fixture assertion passed')
   assert.equal(bounded.projectPreferences[0]?.key, 'phase3-latest')
   assert.ok(bounded.projectPreferences[0].text.isWellFormed())
   process.stdout.write('OK HTTP lifecycle, reopen, new Leader scoped archive/preferences, and bounded reference context without authorization\n')
+
+  // 用真实的 Host 事件分发和浏览器鉴权贯穿一轮；保持 reasoning 打开，证明不是轮末才得到进度。
+  const eventsUrl = `${origin}/agent-studio/events`, eventsStop = new AbortController()
+  const eventsHeaders = { cookie, origin, 'x-agent-studio-request': '1', accept: 'text/event-stream' }
+  await checkStatus(await fetch(eventsUrl, { headers: { cookie, origin } }), 403, 'Event stream marker required')
+  await checkStatus(await fetch(eventsUrl, { headers: { ...eventsHeaders, cookie: apiCookie } }), 403, 'Event stream rejects the API peer')
+  try {
+    const stream = await checkStatus(await fetch(eventsUrl, { headers: eventsHeaders,
+      signal: AbortSignal.any([eventsStop.signal, AbortSignal.timeout(8_000)]) }), 200, 'Owner event stream')
+    assert.match(stream.headers.get('content-type'), /^text\/event-stream/u)
+    const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader()
+    const { id } = await invoke('smoke-phase-c', livePrompt)
+    let received = ''
+    while (!received.includes('"phase":"thinking"')) {
+      const part = await reader.read(); assert.equal(part.done, false); received += part.value
+    }
+    assert.ok(received.includes('"kind":"update"') && received.includes(JSON.stringify(id)))
+    const early = await post('timeline', { conversationId })
+    assert.deepEqual(early.activeMessage, { id, status: 'running' })
+    assert.deepEqual(early.items.filter(item => item.replyTo === id).map(item => item.text), [progress])
+    release.resolve(); await completed(id)
+    const final = await post('timeline', { conversationId })
+    assert.deepEqual(final.items.filter(item => item.replyTo === id).map(item => item.text), [progress, liveFinal])
+    assert.equal(final.activeMessage, null)
+    process.stdout.write('OK authenticated Studio SSE and live multi-block progress before turn/end, with no duplicate final reply\n')
+  } finally { release.resolve(); eventsStop.abort() }
 } catch (error) {
   // 诊断只打印断言和测试阶段，不由运行时转储请求、认证数据或环境。
   console.error(error instanceof Error ? error.stack?.split('\n').slice(0, 9).join('\n') : 'Studio smoke failed')

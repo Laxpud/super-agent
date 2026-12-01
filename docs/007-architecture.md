@@ -428,6 +428,7 @@ Approval drains existing work; the Linux controller holds a `flock` on the owner
 | `src/studio-web/index.tsx` | Adds a standalone sidebar entry and main panel, with literal-text tool cards for current Worker tools and historical Draft results |
 | `src/studio-web/workspaces.ts` | Keeps implicit and explicitly bound Studio Sessions out of the browser catalog presentation without changing Host storage |
 | `src/studio-web/studio.tsx`, `conversation.tsx` | Sidebar navigation, Assistant and project timelines, inline pending cards, topics, quotes and result provenance |
+| `src/studio-web/events.ts` | Reads authenticated Studio SSE updates and activity hints, reconnecting independently of snapshot polling |
 | `src/studio-web/markdown.tsx` | Renders AI messages and artifacts as React elements with HTTP(S) links, literal HTML and copyable fenced code |
 | `src/studio-web/tasks.tsx` | Unified task ledger by status scope and conversation, cursor paging, literal Host check receipts, direct stop and links to the read-only source or pending queue |
 | `src/studio-web/projects.tsx` | Project creation, archive navigation, epoch-checked management and Leader changes, and the project archive editor that becomes read only when archived |

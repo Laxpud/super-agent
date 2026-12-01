@@ -325,6 +325,7 @@ export class ManagedWorkerStore {
   readonly #db: DatabaseSync
   readonly #runId = randomUUID()
   #closed = false
+  onStudioChange?: () => void
   readonly studio: StudioStore
   readonly projects: ProjectStore
   readonly protectedRoots: readonly string[]
@@ -373,7 +374,7 @@ export class ManagedWorkerStore {
       const access = { db, write: <T>(fn: () => T) => this.write(fn), assertActive: () => this.assertActive(),
         expireTaskConfirmationsInTx: (taskId: string) => this.studio.expireTaskConfirmationsInTx(taskId),
         interruptProjectInTx: (projectId: string, epoch: number) => this.studio.interruptProjectInTx(projectId, epoch) }
-      this.studio = new StudioStore(db, access.assertActive, true, () => this.assertReadable())
+      this.studio = new StudioStore(db, access.assertActive, true, () => this.assertReadable(), () => this.onStudioChange?.())
       this.projects = new ProjectStore(access, this.protectedRoots)
       this.memory = new MemoryStore(access)
       this.projectArchive = new ProjectArchiveStore(access)
@@ -398,7 +399,9 @@ export class ManagedWorkerStore {
   }
 
   write<T>(operation: () => T): T {
-    return this.#transaction(() => { this.assertActive(); return operation() })
+    const value = this.#transaction(() => { this.assertActive(); return operation() })
+    this.onStudioChange?.()
+    return value
   }
 
   #interruptAll(at: string, reason: string): number {

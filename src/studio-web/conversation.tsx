@@ -1,6 +1,6 @@
 /** 主时间线、独立话题和跨分页的原消息入口。 */
-import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useSyncExternalStore, type ReactNode } from 'react'
-import { ASSISTANT_CONVERSATION, STUDIO_TEXT_LIMIT, type StudioMessage, type StudioPending } from '../studio/protocol.ts'
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { ASSISTANT_CONVERSATION, STUDIO_TEXT_LIMIT, type StudioActivity, type StudioMessage, type StudioPending } from '../studio/protocol.ts'
 import { Markdown } from './markdown.tsx'
 import { PendingCard } from './pending.tsx'
 import { addressKey, reference, snippet, type Address } from './drafts.ts'
@@ -46,6 +46,14 @@ function QuoteJump({ conversationId, id, text, drafting = false }: {
   </button>
 }
 
+function Avatar({ role }: { role: StudioMessage['role'] }) {
+  return <svg aria-hidden="true" className="as-avatar" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinejoin="round">
+    {role === 'user' ? <><circle cx="10" cy="6" r="3" /><path d="M3 17a7 7 0 0 1 14 0" /></>
+      : role === 'assistant' ? <><rect x="2" y="6" width="16" height="11" rx="3" /><path d="M10 2v4M6 10v3m8-3v3" /></>
+      : <><path d="m2 6 4 3 4-6 4 6 4-3-2 9H4Z" /><path d="M5 18h10" /></>}
+  </svg>
+}
+
 function Message({ message, inTopic = false, focused = false, readOnly = false, children }: {
   message: StudioMessage; inTopic?: boolean; focused?: boolean; readOnly?: boolean; children?: ReactNode
 }) {
@@ -56,11 +64,7 @@ function Message({ message, inTopic = false, focused = false, readOnly = false, 
   return <article ref={original} className="as-message" data-role={message.role} data-message-id={message.id}
     data-focused={focused || undefined} tabIndex={focused ? -1 : undefined}>
     <header className="as-meta">
-      <svg aria-hidden="true" className="as-avatar" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinejoin="round">
-        {message.role === 'user' ? <><circle cx="10" cy="6" r="3" /><path d="M3 17a7 7 0 0 1 14 0" /></>
-          : message.role === 'assistant' ? <><rect x="2" y="6" width="16" height="11" rx="3" /><path d="M10 2v4M6 10v3m8-3v3" /></>
-          : <><path d="m2 6 4 3 4-6 4 6 4-3-2 9H4Z" /><path d="M5 18h10" /></>}
-      </svg>
+      <Avatar role={message.role} />
       <strong>{t(`role.${message.role}`)}</strong>{message.channel === 'feishu' && <span className="as-pill">{t('channel.feishu')}</span>}
       <Time value={message.createdAt} />
     </header>
@@ -167,19 +171,50 @@ function TimelineItems({ items, pending = [], refresh, readOnly, inTopic }: {
   })}{remaining.map(card)}</>
 }
 
+/** 终态一到就从无障碍树移除占位，保留最后一帧淡出；从未活跃的时间线不预留空行。 */
+function Working({ phase, role }: { phase?: StudioActivity['phase'] | 'queued'; role: 'leader' | 'assistant' }) {
+  const { t } = useStudio()
+  const [last, setLast] = useState(phase)
+  useEffect(() => {
+    if (phase) { setLast(phase); return }
+    if (!last) return
+    const timer = setTimeout(() => setLast(undefined), 160)
+    return () => clearTimeout(timer)
+  }, [phase, last])
+  const label = phase ?? last
+  if (!label) return null
+  return <div className="as-working" role="status" aria-hidden={phase ? undefined : true}>
+    <div className="as-message" data-role={role}><div className="as-meta"><Avatar role={role} /><strong>{t(`role.${role}`)}</strong>
+      <span className="as-dot" aria-hidden="true" />{t(`work.${label}`)}</div></div>
+  </div>
+}
+
 /** 旧页固定在服务端游标上，但和最新页一样刷新卡片状态。原消息按 id 读取，不逐页遍历。 */
 export function Conversation({ view }: { view: ChatView }) {
-  const { t, call, state, open } = useStudio()
+  const { t, call, state, open, observe } = useStudio()
   const { conversationId, topicId, cursors = [] } = view
   const before = cursors.at(-1)
   const query = useMemo(() => createQuery(signal => call('timeline', { conversationId, topicId, before }, signal), 4000), [call, conversationId, topicId, before])
   const result = useQuery(query)
+  const [activity, setActivity] = useState<{ signal: StudioActivity; snapshot: typeof result.data }>()
+  useEffect(() => observe(event => {
+    if (event.conversationId !== undefined && event.conversationId !== conversationId) return
+    if (event.kind === 'update') query.reload()
+    else if (before === undefined && topicId === event.topicId) setActivity({ signal: event, snapshot: query.getSnapshot().data })
+  }), [observe, conversationId, topicId, before, query])
+  const { items = [], activeMessage } = result.data ?? {}
+  const known = activity && items.find(item => item.id === activity.signal.messageId)
+  const live = (status: StudioMessage['status']) => status === 'running' || status === 'queued'
+  const current = activeMessage ?? items.findLast(item => item.role === 'user' && live(item.status))
+  const phase = activity && (known ? live(known.status) : current?.id === activity.signal.messageId || activity.snapshot === result.data)
+    ? activity.signal.phase : current?.status === 'running' ? 'thinking' : current?.status === 'queued' ? 'queued' : undefined
+  const role = conversationId === ASSISTANT_CONVERSATION ? 'assistant' : 'leader'
   const next = nextPage(cursors, result.data?.next)
   const scroll = useRef<HTMLDivElement>(null)
   const atBottom = useRef(true)
   useLayoutEffect(() => {
     if (before === undefined && result.data && atBottom.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight
-  }, [before, result.data])
+  }, [before, result.data, phase])
   const title = chatTitle(t, state, conversationId)
   const project = projectById(state, conversationId)
   const archived = project?.state === 'archived'
@@ -199,6 +234,7 @@ export function Conversation({ view }: { view: ChatView }) {
       <QueryStatus query={result} reload={query.reload} />
       {result.data && !result.data.items.length && !result.data.pending?.length && <p className="as-empty">{t(topicId ? 'emptyTopic' : archived ? 'emptyArchivedChat' : 'emptyChat')}</p>}
       {result.data && <TimelineItems {...result.data} refresh={query.reload} readOnly={!writable} inTopic={topicId !== undefined} />}
+      {before === undefined && <Working role={role} phase={phase} />}
     </div>
     {archived ? <ArchivedComposer /> : before === undefined && writable && <Composer address={view} refresh={query.reload} />}
   </section>

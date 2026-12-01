@@ -2,7 +2,7 @@ import type { EventDispatcher } from '@larksuiteoapi/node-sdk'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { feishuSourceScope, type FeishuBindingConfig } from '../src/studio/feishu-binding.ts'
 import { StudioFeishuSdk } from '../src/studio/feishu-sdk.ts'
-import { StudioFeishuConversation, type StudioFeishuDelivery, type StudioFeishuPort } from '../src/studio/feishu.ts'
+import { FEISHU_PROCESSING_EMOJI, StudioFeishuConversation, type StudioFeishuDelivery, type StudioFeishuPort } from '../src/studio/feishu.ts'
 import { ASSISTANT_CONVERSATION, type StudioPending } from '../src/studio/protocol.ts'
 
 interface HttpRequest { url?: string; method?: string; params?: unknown; data?: unknown; proxy?: unknown; maxRedirects?: number }
@@ -66,7 +66,8 @@ function harness(queue: StudioFeishuDelivery[] = [], ready = () => true) {
     activate: vi.fn<StudioFeishuPort['activate']>().mockReturnValue(cutover),
     receive: vi.fn<StudioFeishuPort['receive']>().mockResolvedValue(undefined),
     answer: vi.fn<StudioFeishuPort['answer']>().mockReturnValue(false),
-    next: vi.fn<StudioFeishuPort['next']>(() => queue.shift()), finish: vi.fn<StudioFeishuPort['finish']>(),
+    onChange: vi.fn<StudioFeishuPort['onChange']>(() => () => {}), processing: vi.fn<StudioFeishuPort['processing']>().mockReturnValue(false), reactionPermission: vi.fn(),
+    next: vi.fn<StudioFeishuPort['next']>(() => queue.shift()), finish: vi.fn<StudioFeishuPort['finish']>().mockReturnValue(true),
   }
   const warn = vi.fn<(message: string) => void>()
   const adapter = new StudioFeishuConversation(newSdk(), binding, port, ready, warn)
@@ -102,6 +103,66 @@ afterEach(async () => {
 const invoke = ({ dispatcher }: MockSocket, wire: unknown) => dispatcher.invoke(wire, { needCheck: false }) as Promise<unknown>
 
 describe('Studio Feishu official SDK channel', () => {
+  it.each(['inbound', 'gui'] as const)('adds a processing reaction on the %s coordinate and removes it only after settlement', async channel => {
+    const remote = channel === 'gui' ? 'om_gui' : 'om_input', endpoint = `/open-apis/im/v1/messages/${remote}/reactions`
+    const pending = Promise.withResolvers<object>()
+    installHttp(request => path(request) === endpoint ? pending.promise : receipt('om_gui'))
+    const { port } = harness(channel === 'gui' ? [{ id: 'gui', channel, kind: 'message', text: 'From GUI' }] : [])
+    port.processing.mockImplementation((_scope, id) => id === remote)
+    const ws = await socket(); ws.open()
+    if (channel === 'inbound') await invoke(ws, message())
+    await vi.waitFor(() => expect(writes().map(path)).toContain(endpoint))
+    expect(body(writes().find(request => path(request) === endpoint)!)).toEqual({ reaction_type: { emoji_type: FEISHU_PROCESSING_EMOJI } })
+    if (channel === 'gui') expect(port.finish).toHaveBeenCalledWith('gui', remote)
+    if (channel === 'inbound') { port.processing.mockReturnValue(false); port.onChange.mock.lastCall![0]() }
+    pending.resolve({ code: 0, data: { reaction_id: 'exact' } })
+    if (channel === 'gui') { await Promise.resolve(); port.processing.mockReturnValue(false); port.onChange.mock.lastCall![0]() }
+    await vi.waitFor(() => expect(writes().filter(req => req.method === 'delete').map(path)).toEqual([`${endpoint}/exact`]))
+    await invoke(ws, message({ message_id: 'om_quick' }))
+    expect(writes().filter(req => path(req).includes('/om_quick/reactions'))).toEqual([])
+  })
+
+  it('drains an in-flight add on disconnect and deletes its late receipt before reconnecting', async () => {
+    const pending = Promise.withResolvers<object>(), { port, stop, done } = harness()
+    port.processing.mockReturnValue(true)
+    installHttp(req => req.method === 'delete' ? { code: 0 } : pending.promise)
+    const ws = await socket(); ws.open(); await invoke(ws, message())
+    try {
+      await vi.waitFor(() => expect(writes()).toHaveLength(1))
+      ws.disconnect(); stop.abort()
+    } finally { pending.resolve({ code: 0, data: { reaction_id: 'late' } }) }
+    await done
+    expect(writes().map(path)).toEqual(['/open-apis/im/v1/messages/om_input/reactions', '/open-apis/im/v1/messages/om_input/reactions/late'])
+    expect(network.socket).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['add', 'delete'] as const)('disables only reactions when %s lacks permission, without retries or reconnects', async denied => {
+    const queue: StudioFeishuDelivery[] = [], { adapter, port, warn } = harness(queue)
+    installHttp(req => !path(req).includes('/reactions') ? receipt('om_delivered') : req.method === 'delete' || denied === 'add'
+      ? { code: 99991672, msg: 'Permission denied' } : { code: 0, data: { reaction_id: 'exact' } })
+    port.processing.mockReturnValue(true)
+    const ws = await socket(); ws.open(); await invoke(ws, message())
+    await vi.waitFor(() => expect(writes()).toHaveLength(1))
+    if (denied === 'delete') { port.processing.mockReturnValue(false); port.onChange.mock.lastCall![0]() }
+    await vi.waitFor(() => expect(port.reactionPermission).toHaveBeenCalledWith(true))
+    port.processing.mockReturnValue(true); await invoke(ws, message({ message_id: 'om_second' }))
+    queue.push({ id: 'gui', kind: 'message', channel: 'gui', text: 'Still delivered' }); adapter.wake()
+    await vi.waitFor(() => expect(port.finish).toHaveBeenCalledWith('gui', 'om_delivered'))
+    expect(port.receive).toHaveBeenCalledTimes(2)
+    expect(writes().filter(req => path(req).includes('/reactions'))).toHaveLength(denied === 'add' ? 1 : 2)
+    expect(warn).toHaveBeenCalledTimes(1); expect(network.socket).toHaveBeenCalledTimes(1); expect(adapter.state).toBe('online')
+  })
+
+  it.each([99991679, 230027, '403', 'scope', 'network'])('classifies reaction REST failure %s without throwing', async reason => {
+    installHttp(() => {
+      if (reason === '403') throw { response: { status: 403 } }
+      if (reason === 'network') throw new Error('Network unavailable')
+      return { code: typeof reason === 'number' ? reason : 1, msg: reason === 'scope' ? 'missing im:message.reaction:write_only' : '' }
+    })
+    expect(await newSdk().addReaction('om_fixture', FEISHU_PROCESSING_EMOJI, new AbortController().signal))
+      .toEqual({ ok: false, permissionDenied: reason !== 'network' })
+  })
+
   it('preserves the legacy listener and void reply while verifying new reply receipts', async () => {
     const sdk = newSdk()
     const old = { ready: vi.fn(), problem: vi.fn(), receive: vi.fn() }

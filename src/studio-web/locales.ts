@@ -5,6 +5,8 @@ import { configurationEn, configurationZh } from './settings-locales.ts'
 export const NS = 'agentStudio'
 export const en = {
   ...configurationEn,
+  'work.queued': 'Accepted, waiting to start…', 'work.thinking': 'Thinking and working…', 'work.responding': 'Responding…',
+  reactionDegraded: 'Messages still sync normally. Enable im:message.reaction:write_only to show processing reactions in Feishu.',
   'updateHealth.ready': 'Ready', 'updateHealth.draining': 'Finishing in-flight work', 'updateHealth.starting': 'Starting', 'updateHealth.unhealthy': 'Not ready',
   'updateRecord.update': 'Latest update', 'updateRecord.rollback': 'Latest rollback',
   'updatePhase.prechecking': 'Running prechecks', 'updatePhase.awaiting_confirmation': 'Awaiting confirmation',
@@ -152,6 +154,8 @@ export const en = {
 
 export const zh: Record<keyof typeof en, string> = {
   ...configurationZh,
+  'work.queued': '已受理，等待处理…', 'work.thinking': '正在思考与处理…', 'work.responding': '正在回复…',
+  reactionDegraded: '消息收发不受影响。可开通 im:message.reaction:write_only 权限以启用飞书处理中表情反馈。',
   'updateHealth.ready': '已就绪', 'updateHealth.draining': '正在等待在途工作结束', 'updateHealth.starting': '正在启动', 'updateHealth.unhealthy': '未就绪',
   'updateRecord.update': '最近的更新', 'updateRecord.rollback': '最近的回滚',
   'updatePhase.prechecking': '正在运行前置检查', 'updatePhase.awaiting_confirmation': '等待确认',

@@ -80,6 +80,11 @@ export const styles = `
 .as-studio .as-message[data-role='user'] { background: var(--dsw-alias-bg-module-platform); }
 .as-studio .as-message[data-role='assistant'] { border-inline-start: 3px solid var(--dsw-alias-border-selected); }
 .as-studio .as-message[data-role='leader'] { border-inline-start: 3px solid var(--dsw-alias-state-success-primary); }
+.as-studio .as-working { transition: opacity .16s; }
+.as-studio .as-working[aria-hidden='true'] { opacity: 0; }
+.as-studio .as-working .as-dot { animation: as-breathe 1.3s ease-in-out infinite alternate; }
+@keyframes as-breathe { from { opacity: .35; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .as-studio .as-working { transition: none; } .as-studio .as-working .as-dot { animation: none; } }
 .as-studio .as-avatar {
   width: 28px; height: 28px; padding: 5px; border-radius: 8px; color: var(--dsw-alias-label-primary);
   background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l2);

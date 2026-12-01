@@ -307,11 +307,11 @@ function confirmationNotice(item: StudioPending): string {
 /** Conversations and their outbox share the caller's connection, but own their synchronous write transactions. */
 export class StudioStore {
   constructor(private readonly db: DatabaseSync, private readonly assertActive: () => void, private readonly unifiedSessions = false,
-    private readonly assertReadable = assertActive) {
+    private readonly assertReadable = assertActive, private readonly changed?: () => void) {
     if (!unifiedSessions) this.write(() => db.exec(STUDIO_SCHEMA))
   }
 
-  private write<T>(operation: () => T): T {
+  private write<T>(operation: () => T, notify = true): T {
     this.assertActive()
     if (this.db.isTransaction) throw new Error('Studio mutations require a new transaction')
     this.db.exec('BEGIN IMMEDIATE')
@@ -320,6 +320,7 @@ export class StudioStore {
       this.assertActive()
       const result = operation()
       this.db.exec('COMMIT')
+      if (notify) this.changed?.()
       return result
     } catch (error) {
       if (this.db.isTransaction) this.db.exec('ROLLBACK')
@@ -504,6 +505,14 @@ export class StudioStore {
     const rows = this.db.prepare(`${MESSAGES} WHERE m.conversation_id = ? AND m.topic_id IS ? ${before === undefined ? '' : 'AND m.sequence < ?'}
       ORDER BY m.sequence DESC LIMIT ?`).all(conversationId, topicId ?? null, ...(before === undefined ? [] : [before]), STUDIO_PAGE_SIZE + 1) as unknown as MessageRow[]
     return page(rows, decodeMessage, row => row.sequence, true)
+  }
+
+  /** 即使长轮次的原请求已经翻出最新页，也保留该时间线的工作态；不跨话题选择。 */
+  activeMessage(conversationId: string, topicId?: string) {
+    this.assertReadable()
+    return this.db.prepare(`SELECT id, status FROM agent_studio_message WHERE conversation_id = ? AND topic_id IS ?
+      AND role = 'user' AND status IN ('queued', 'running') ORDER BY (status = 'running') DESC, sequence DESC LIMIT 1`)
+      .get(conversationId, topicId ?? null) as { id: string; status: 'queued' | 'running' } | undefined
   }
 
   /** 本页锚点保留所有决定；未锚定的项只在所属时间线等待处理时出现。
@@ -917,16 +926,16 @@ export class StudioStore {
         this.db.prepare("UPDATE agent_studio_feishu_outbox SET state = 'claimed' WHERE id = ?").run(row.id)
         return delivery
       }
-    })
+    }, false)
   }
 
   /** Missing or conflicting receipts remain unconfirmed. A late receipt cannot revive an invalidated claim. */
-  finishFeishu(id: string, remoteId?: string): void {
-    this.write(() => {
+  finishFeishu(id: string, remoteId?: string): boolean {
+    return this.write(() => {
       const delivery = this.db.prepare('SELECT * FROM agent_studio_feishu_outbox WHERE id = ?').get(id) as unknown as DeliveryRow | undefined
       if (!delivery) throw new Error('Studio Feishu delivery not found')
       if (delivery.state === 'queued') throw new Error('Studio Feishu delivery has not been claimed')
-      if (delivery.state !== 'claimed') return
+      if (delivery.state !== 'claimed') return false
       const binding = this.binding()
       let verified = false
       if (remoteId && remoteId.isWellFormed() && !remoteId.includes('\0') && binding?.generation === delivery.generation) {
@@ -937,6 +946,7 @@ export class StudioStore {
       }
       this.db.prepare('UPDATE agent_studio_feishu_outbox SET state = ?, remote_id = ? WHERE id = ?')
         .run(verified ? 'sent' : 'unconfirmed', verified ? remoteId! : null, id)
+      return verified
     })
   }
 
@@ -989,6 +999,13 @@ export class StudioStore {
   private feishuMessageRow(generation: number, remoteId: string): MessageRow | undefined {
     const id = this.inboundId(generation, remoteId) ?? this.sentRemote(generation, remoteId)?.message_id
     return id ? this.messageRow(id) : undefined
+  }
+
+  processingFeishu(scope: string, remoteId: string): boolean {
+    this.assertReadable()
+    const generation = this.binding(scope)?.generation
+    const row = generation === undefined ? undefined : this.feishuMessageRow(generation, remoteId)
+    return row?.role === 'user' && (row.status === 'queued' || row.status === 'running')
   }
 
   private threadRoot(generation: number, threadId: string): MessageRow | undefined {

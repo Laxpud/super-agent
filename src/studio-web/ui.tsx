@@ -1,6 +1,6 @@
 /** Studio 子页共用的路由、作用域和主题化控件。 */
 import { createContext, useContext, useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react'
-import { ASSISTANT_CONVERSATION, type StudioProjectSummary, type StudioSource, type StudioState, type StudioTaskScope } from '../studio/protocol.ts'
+import { ASSISTANT_CONVERSATION, type StudioEvent, type StudioProjectSummary, type StudioSource, type StudioState, type StudioTaskScope } from '../studio/protocol.ts'
 import { failureText, type StudioCall } from './api.ts'
 import type { Address, Drafts } from './drafts.ts'
 import type { T } from './locales.ts'
@@ -23,6 +23,7 @@ interface StudioFace {
   dates: Intl.DateTimeFormat
   call: StudioCall
   state?: StudioState
+  observe: (listener: (event: StudioEvent) => void) => () => void
   reloadState: () => void
   applyProject: (project: StudioProjectSummary) => void
   drafts: Drafts

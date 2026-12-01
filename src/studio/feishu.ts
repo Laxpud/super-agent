@@ -11,6 +11,7 @@ import { ASSISTANT_CONVERSATION, GUARD_PENDING_PREFIX, GUARD_PENDING_TEXT_HINT, 
 import type { StudioFeishuDelivery, StudioFeishuInput } from './store.ts'
 export type { StudioFeishuDelivery, StudioFeishuInput } from './store.ts'
 
+export const FEISHU_PROCESSING_EMOJI = 'OnIt'
 const MAX_ACTIVE_INPUTS = 16
 const MAX_CARD_CHOICES = 8
 const HEALTH_POLL_MS = 1_000
@@ -53,8 +54,12 @@ export interface StudioFeishuPort {
   answer(input: { scope: string; messageId: string; pendingId: string; value: string }): boolean
   /** 返回并持久认领下一条可见投递。未确认的认领不能再次被取出。 */
   next(scope: string): StudioFeishuDelivery | undefined
-  /** 保存已验证的消息 ID；缺少 ID 表示未确认，不安排重发。 */
-  finish(id: string, remoteId?: string): void
+  /** 仅当前绑定中已受理、未终结的用户消息可以贴表情（包括已确认投递的 GUI 卡片）。 */
+  processing(scope: string, remoteId: string): boolean
+  onChange(listener: () => void): () => void
+  reactionPermission(missing: boolean): void
+  /** 只有回执成功绑定到这一项投递才返回 true；缺少、重复或跨代 ID 均不得作为贴表情的坐标。 */
+  finish(id: string, remoteId?: string): boolean
 }
 
 /** 保留原始纯文本，独立保存坐标；不尝试把无效回复重新解释为主时间线消息。 */
@@ -185,6 +190,53 @@ export class StudioFeishuConversation {
     return input
   }
 
+  private reactionPermissionMissing = false
+  private readonly reactions = new Map<string, { reactionId?: string; ending: boolean }>()
+  private readonly reactionRequests = new Set<Promise<void>>()
+
+  private permissionMissing(): void {
+    if (this.reactionPermissionMissing) return
+    this.reactionPermissionMissing = true
+    this.port.reactionPermission(true)
+    this.warn('Studio Feishu processing reactions are disabled: missing reaction permission')
+  }
+
+  private track(operation: Promise<void>): void {
+    this.reactionRequests.add(operation)
+    void operation.catch(() => {}).finally(() => this.reactionRequests.delete(operation))
+  }
+
+  private removeReaction(id: string, reactionId: string): void {
+    this.reactions.delete(id)
+    if (this.reactionPermissionMissing) return
+    this.track(this.sdk.deleteReaction(id, reactionId, AbortSignal.timeout(15_000)).then(result => {
+      if (result.permissionDenied) this.permissionMissing()
+    }))
+  }
+
+  /** REST 写入独立于长连接；断开时仍等待在途回执，再用它的精确 reaction_id 清除。 */
+  private markProcessing(id: string, signal: AbortSignal): void {
+    if (signal.aborted || this.reactionPermissionMissing || this.reactions.has(id) || !this.port.processing(this.scope, id)) return
+    const entry = { ending: false, reactionId: undefined as string | undefined }
+    this.reactions.set(id, entry)
+    this.track((async () => {
+      try {
+        const result = await this.sdk.addReaction(id, FEISHU_PROCESSING_EMOJI, AbortSignal.timeout(15_000))
+        if (!result.ok) { if (result.permissionDenied) this.permissionMissing(); return }
+        entry.reactionId = result.reactionId
+        if (entry.ending || signal.aborted || !this.port.processing(this.scope, id)) this.removeReaction(id, result.reactionId)
+      } finally { if (!entry.reactionId) this.reactions.delete(id) }
+    })())
+  }
+
+  private refreshReactions(disconnected = false): void {
+    for (const [id, entry] of this.reactions) {
+      if (!disconnected && this.port.processing(this.scope, id)) continue
+      entry.ending = true
+      if (entry.reactionId) this.removeReaction(id, entry.reactionId)
+    }
+  }
+
   /** 每次重连先验证机器人身份。断开或停止后，不接收新输入，等本次工作全部退出。 */
   async run(signal: AbortSignal): Promise<void> {
     if (this.running) throw new Error('Studio Feishu conversation is already running')
@@ -201,6 +253,7 @@ export class StudioFeishuConversation {
         const connection = new AbortController()
         const active = AbortSignal.any([signal, connection.signal])
         const inputs = new Set<Promise<void>>()
+        let unsubscribe: (() => void) | undefined
         let cutover: number | undefined
         let delivery: Promise<void> | undefined
         try {
@@ -220,7 +273,9 @@ export class StudioFeishuConversation {
                 const bindingTime = this.port.activate(this.scope, Date.now())
                 if (!Number.isSafeInteger(bindingTime) || bindingTime < 0) throw new Error('Invalid Feishu binding time')
                 cutover = bindingTime
+                this.reactionPermissionMissing = false; this.port.reactionPermission(false)
                 this.status = 'online'
+                unsubscribe = this.port.onChange(() => this.refreshReactions())
                 delivery = this.deliver(active, connection).catch(() => {
                   if (!active.aborted) this.warn('Studio Feishu could not confirm the delivery queue')
                   connection.abort()
@@ -246,7 +301,10 @@ export class StudioFeishuConversation {
         } finally {
           connection.abort()
           if (this.status !== 'identity-mismatch') this.status = 'offline'
+          unsubscribe?.()
+          this.refreshReactions(true)
           await Promise.all([delivery, ...inputs])
+          while (this.reactionRequests.size) await Promise.allSettled(this.reactionRequests)
         }
         if (signal.aborted) break
         // 只重连，不重发未确认写入；短时间故障使用有上限的退避。
@@ -270,7 +328,7 @@ export class StudioFeishuConversation {
       throw new Error('Studio Feishu input capacity was reached')
     }
     const handle = (async () => {
-      try { await this.port.receive(source, signal) }
+      try { await this.port.receive(source, signal); this.markProcessing(source.id, signal) }
       catch { if (!signal.aborted) this.warn('Studio Feishu input registration was not confirmed') }
       finally { this.wake() }
     })().finally(() => { inputs.delete(handle) })
@@ -309,7 +367,10 @@ export class StudioFeishuConversation {
       try {
         if (!signal.aborted && this.ready()) receipt = await this.send(delivery, signal)
       } catch { /* 远端写入可能已生效；保留未确认状态，不换地址、降级或重发。 */ }
-      if (receipt) this.port.finish(delivery.id, receipt)
+      if (receipt) {
+        const bound = this.port.finish(delivery.id, receipt)
+        if (bound && delivery.channel === 'gui') this.markProcessing(receipt, signal)
+      }
       else {
         this.port.finish(delivery.id)
         if (!signal.aborted) this.warn('Studio Feishu delivery was not confirmed; check Studio')

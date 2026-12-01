@@ -293,7 +293,7 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
     },
   })
   ctx.effect(() => registerStudioHttp(ctx, ctx.connection, channelReady, { ...service.operations, ...configuration.operations }, {
-    health: () => service.health(),
+    health: () => service.health(), subscribe: service.subscribe, stopping: stopping.signal,
     beginWrite() {
       if (writesPaused()) throw new StudioError('STUDIO_DRAINING', 'Studio is not accepting writes during managed reload.', 503)
       writes++

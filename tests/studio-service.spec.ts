@@ -214,6 +214,23 @@ describe('Studio owner conversation and Feishu port', () => {
     expect((await f.api.records({}, f.signal)).items.map(record => record.id)).toContain(implicit)
   })
 
+  it('targets only active, verified user coordinates for reactions and reports optional permission degradation', async () => {
+    const f = fixture(), port = f.service.feishu
+    port.activate(scope, Date.now() - 10)
+    const input = await f.send('gui', 'Run this check')
+    expect(port.processing(scope, 'om_gui')).toBe(false)
+    port.finish(port.next(scope)!.id, 'om_gui')
+    expect(port.processing(scope, 'om_gui')).toBe(true)
+    expect(port.processing('other', 'om_gui')).toBe(false)
+    f.store.finishMessage(input.id, 'completed'); expect(port.processing(scope, 'om_gui')).toBe(false)
+    await f.receive('om_in', 'Run the next one'); expect(port.processing(scope, 'om_in')).toBe(true)
+    f.store.finishMessage(f.store.feishuInput(scope, 'om_in')!.id, 'interrupted'); expect(port.processing(scope, 'om_in')).toBe(false)
+    await f.receive('om_quick', '还有什么待我处理？'); expect(port.processing(scope, 'om_quick')).toBe(false)
+    port.reactionPermission(true); expect((await f.api.state({}, f.signal)).feishuReactionDegraded).toBe(true)
+    expect(port.next(scope)).toMatchObject({ parentId: 'om_quick' })
+    port.reactionPermission(false); expect((await f.api.state({}, f.signal)).feishuReactionDegraded).toBeUndefined()
+  })
+
   it('lists pending work from the private chat without waking a native Session', async () => {
     const f = fixture()
     f.service.feishu.activate(scope, Date.now())

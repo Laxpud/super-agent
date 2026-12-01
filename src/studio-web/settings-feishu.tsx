@@ -16,7 +16,7 @@ export function FeishuSettings({ snapshot, value, change, verify, transient, rel
   snapshot: ConfigurationSnapshot; value: FeishuConfiguration; change: (next: FeishuConfiguration) => void;
   verify: (value: VerifiedFeishu | undefined) => void; transient: (dirty: boolean) => void; reload: () => void; disabled: boolean
 }) {
-  const { call, t, dates } = useStudio()
+  const { call, t, dates, state } = useStudio()
   const [secret, setSecret] = useState('')
   const [check, setCheck] = useState<FeishuCheckResult>()
   const [working, setWorking] = useState(false)
@@ -116,6 +116,7 @@ export function FeishuSettings({ snapshot, value, change, verify, transient, rel
     <div className="as-actions"><Button onClick={reload}>{t('feishuCheckStatus')}</Button>
       <a href="https://open.feishu.cn/app" target="_blank" rel="noopener noreferrer">{t('feishuPlatform')}</a>
     </div>
+    {state?.feishuReactionDegraded && <p className="as-warning" role="status">{t('reactionDegraded')}</p>}
     <p className="as-muted">{t('feishuPreparation')}</p>
     <fieldset className="as-setting-panel as-fields" disabled={disabled || working}>
       <SettingSelect label={t('feishuMode')} value={value.mode} change={mode => { if (mode === 'disabled' || mode === 'conversation') useMode(mode) }}>

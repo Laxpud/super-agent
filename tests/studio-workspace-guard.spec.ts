@@ -588,8 +588,8 @@ function dispatchFixture() {
   const verdicts: Array<{ output?: unknown; error?: unknown }> = []
   let workerStep: ((agent: Agent) => Promise<void>) | undefined
   const permissions = new Map<string, StudioWorkerPermission>()
-  const ctx = { on: (_name: string, listener: (session: object, event: object) => void) => {
-    handlers.add(listener)
+  const ctx = { on: (name: string, listener: (session: object, event: object) => void) => {
+    if (name === 'session/event') handlers.add(listener)
     return () => handlers.delete(listener)
   }, get: (name: string) => name === 'agentDefaultModel' ? { currentSelection: () => model } : undefined,
   agents: { get: (id: string) => agents.get(id), withoutInitiator: (run: () => unknown) => run(),

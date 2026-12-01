@@ -2,7 +2,7 @@
 import { act, type ComponentType } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
-import { DRAFT_DELEGATE, DRAFT_READ, STUDIO_API, STUDIO_HEADER, WORKER_DELEGATE, WORKER_READ, type StudioMessage, type StudioOp, type StudioPending, type StudioSessionRecord,
+import { DRAFT_DELEGATE, DRAFT_READ, STUDIO_API, STUDIO_EVENTS, STUDIO_HEADER, WORKER_DELEGATE, WORKER_READ, type StudioMessage, type StudioOp, type StudioPending, type StudioSessionRecord,
   type StudioState } from '../src/studio/protocol.ts'
 import { STUDIO_TASK_STATUSES, type StudioPreference, type StudioProjectArchive, type StudioProjectSummary, type StudioTaskSummary } from '../src/studio/protocol.ts'
 import type { ConfigurationSnapshot } from '../src/studio/settings-protocol.ts'
@@ -88,11 +88,12 @@ function deferred<T>() {
   return { resolve, promise }
 }
 interface Request { op: StudioOp; input: Record<string, unknown>; signal?: AbortSignal }
-function server(handle: (request: Request) => unknown = () => undefined) {
+function server(handle: (request: Request) => unknown = () => undefined, events?: (init: RequestInit) => Response) {
   const state: StudioState = { projects: [{ id: 'project-a', name: 'Project A', objective: 'Release', workspacePath: null, state: 'active', managementEpoch: 1 }], pendingCount: 0,
     settings: { revision: 3, assistant: null, leader: { provider: 'p1', model: 'm1' } }, feishu: 'offline' }
   const requests: Request[] = []
   vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+    if (url === STUDIO_EVENTS) return events?.(init) ?? new Response(null, { status: 503 })
     expect(url).toBe(STUDIO_API)
     expect(init.method).toBe('POST')
     expect(init.credentials).toBe('same-origin')
@@ -134,6 +135,38 @@ it('adds a localized Agent Studio entry, shares state with its pending-only badg
     expect(node('pre', view).textContent).toBe('<b>Literal tool text</b>')
     expect(view.querySelector('b')).toBeNull()
   }
+})
+
+it('refreshes state and timeline on fragmented SSE frames and limits live work to this topic and the latest page', async () => {
+  const owner = message('wip', 'Check this', { status: 'queued' })
+  let stream!: ReadableStreamDefaultController<Uint8Array>, signal!: AbortSignal, include = true
+  const app = server(({ op }) => op === 'timeline' ? { items: include ? [owner] : [], next: 42 } : undefined, init => {
+    expect(init.credentials).toBe('same-origin')
+    expect(new Headers(init.headers).get(STUDIO_HEADER)).toBe('1')
+    expect(new Headers(init.headers).get('accept')).toBe('text/event-stream')
+    signal = init.signal!
+    return new Response(new ReadableStream({ start(controller) { stream = controller } }), { headers: { 'content-type': 'text/event-stream' } })
+  })
+  const frame = async (event: object) => act(async () => {
+    for (const part of [': keepalive\r\n\r\nda', `ta: ${JSON.stringify(event)}\r\n`, '\r\n']) stream.enqueue(new TextEncoder().encode(part))
+  })
+  const panel = await render(slots().main)
+  const working = () => node('.as-working', panel).textContent
+  expect(working()).toContain(en['work.queued'])
+  owner.status = 'running'
+  const update = { kind: 'update', scope: 'studio' }
+  await frame(update)
+  expect(working()).toContain(en['work.thinking'])
+  for (const op of ['state', 'timeline']) expect(app.requests.filter(req => req.op === op)).toHaveLength(2)
+  const activity = { kind: 'activity', conversationId: 'assistant', messageId: owner.id, phase: 'responding' }
+  await frame({ ...activity, topicId: 'other' }); expect(working()).not.toContain(en['work.responding'])
+  await frame(activity); expect(working()).toContain(en['work.responding'])
+  owner.status = 'completed'; await frame(update); expect(panel.querySelector('.as-working:not([aria-hidden])')).toBeNull()
+  include = false; await frame(update); await frame({ ...activity, messageId: 'just-accepted' }); expect(working()).toContain(en['work.responding'])
+  await click(en.olderMessages); await frame(activity); expect(panel.querySelector('.as-working')).toBeNull()
+  const mounted = roots.pop()!
+  act(() => mounted.root.unmount()); mounted.host.remove()
+  expect(signal.aborted).toBe(true)
 })
 
 it('opens an older quote directly, keeps topic replies off the main timeline, and routes replies separately from quotes', async () => {

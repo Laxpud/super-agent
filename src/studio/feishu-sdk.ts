@@ -46,6 +46,17 @@ function messageReceipt(result: { code?: number; data?: { chat_id?: string; mess
   if (result?.code === 0 && result.data?.chat_id === chatId && typeof id === 'string' && messageIdPattern.test(id)) return id
 }
 
+type ReactionFailure = { ok: false; permissionDenied: boolean }
+const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' ? value as Record<string, unknown> : {}
+
+/** SDK 的业务错误可能直接返回，也可能藏在 Axios 的 response.data 中。只暴露权限分类，不转发远端诊断。 */
+function reactionFailure(error: unknown): ReactionFailure {
+  const value = object(error), response = object(value.response), body = object(response.data)
+  const permissionDenied = [value.status, response.status].includes(403) || [value, body].some(row =>
+    [99991672, 99991679, 230027].includes(Number(row.code)) || [row.msg, row.message].some(text => typeof text === 'string' && /im:message\.reactions?\b/u.test(text)))
+  return { ok: false, permissionDenied }
+}
+
 export interface StudioFeishuCardResponse {
   toast: { type: 'success' | 'warning'; content: string }
 }
@@ -204,6 +215,28 @@ export class StudioFeishuSdk {
   /** 回复指定私聊消息；主时间线显式传 false，不把普通问答变成话题。 */
   replyCard(chatId: string, messageId: string, card: object, key: string, signal: AbortSignal, inThread = true): Promise<string> {
     return this.reply(chatId, messageId, 'interactive', card, key, signal, inThread)
+  }
+
+  async addReaction(messageId: string, emojiType: string, signal: AbortSignal): Promise<{ ok: true; reactionId: string } | ReactionFailure> {
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
+    if (!messageIdPattern.test(messageId) || deadline.aborted) return { ok: false, permissionDenied: false }
+    try {
+      const result = await this.#restSignal.run(deadline, () => this.#client.im.v1.messageReaction.create({
+        path: { message_id: messageId }, data: { reaction_type: { emoji_type: emojiType } },
+      }))
+      return result?.code === 0 && result.data?.reaction_id ? { ok: true, reactionId: result.data.reaction_id } : reactionFailure(result)
+    } catch (error) { return reactionFailure(error) }
+  }
+
+  async deleteReaction(messageId: string, reactionId: string, signal: AbortSignal): Promise<{ ok: boolean; permissionDenied: boolean }> {
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
+    if (!messageIdPattern.test(messageId) || !reactionId || deadline.aborted) return { ok: false, permissionDenied: false }
+    try {
+      const result = await this.#restSignal.run(deadline, () => this.#client.im.v1.messageReaction.delete({
+        path: { message_id: messageId, reaction_id: reactionId },
+      }))
+      return result?.code === 0 ? { ok: true, permissionDenied: false } : reactionFailure(result)
+    } catch (error) { return reactionFailure(error) }
   }
 
   /** 更新已绑定的原卡片。此 API 不返回新消息 ID，仅用业务状态码确认成功。 */

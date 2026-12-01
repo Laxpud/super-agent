@@ -1,6 +1,6 @@
 /** Own the native DSH turns behind Studio conversation addresses, and collect only their visible replies. */
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Agent, AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import { freezeMessage, MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
@@ -14,7 +14,7 @@ import { studioDeliverySummary, studioTaskText, type StudioProjectRoute } from '
 import { confirmStudioModel, defaultStudioModel } from './models.ts'
 import { StudioError, StudioPendingBroker, type StudioAnswerVia } from './pending.ts'
 import { namesConfirmation, ownerTextKey, type TextRouteControl } from './owner-text.ts'
-import { ASSISTANT_CONVERSATION, GUARD_PENDING_CHOICES, GUARD_PENDING_PREFIX, STUDIO_TEXT_LIMIT, type StudioForwardSummary, type StudioMessage, type StudioProjectCoordinate, type StudioModel, type StudioRecordEvent,
+import { ASSISTANT_CONVERSATION, FORWARD_PROJECT, WORKER_DELEGATE, GUARD_PENDING_CHOICES, GUARD_PENDING_PREFIX, STUDIO_TEXT_LIMIT, type StudioActivity, type StudioForwardSummary, type StudioMessage, type StudioProjectCoordinate, type StudioModel, type StudioRecordEvent,
   type StudioSettings, type StudioSource, type StudioTaskSummary } from './protocol.ts'
 import { STUDIO_CONTEXT_PREFIX, STUDIO_OWNER_PREFIX, isStudioOwnerMessage, newStudioSessionId, studioOwnerMessageId } from './source.ts'
 import { TASK_WRITE_PENDING_PREFIX } from './store.ts'
@@ -40,7 +40,12 @@ interface NativeTurn {
   session: Session
   turn?: number
   source?: StudioSource
-  text: { text: string; source: StudioSource }[]
+  stream?: { id: string; step: number; pending: Map<number, string>; published: Map<number, string>; dispatch: boolean; unnamedTools: Set<number>; closed?: boolean }
+  phase?: StudioActivity['phase']
+  ended?: boolean
+  lastMessageSeq?: number
+  published?: boolean
+  deferred: { text: string; source: StudioSource }[]
   finalLeaderText?: string
   receipts: { text: string; source: StudioSource }[]
   related?: { taskId: string }
@@ -120,6 +125,7 @@ export class StudioSessions {
   private primaryRouter?: RouterInput
   private foreground = 0
   private readonly lastSession = new Map<string, string>()
+  private readonly onStream: () => void
   private readonly onEvent: () => void
   private readonly broker: StudioPendingBroker
   private readonly background = new Map<string, { control: AbortController; done: Promise<void>; origin: GuardInterceptionSource;
@@ -130,9 +136,11 @@ export class StudioSessions {
     private readonly defaults: Pick<StudioSettings, 'assistant' | 'leader'>,
     private readonly ready: (agent: Agent, role: 'assistant' | 'leader') => boolean,
     private readonly stopping: AbortSignal, private readonly wake: () => void,
-    private readonly prepareChatUpdate: (requestId: string, project?: StudioProjectCoordinate) => string) {
+    private readonly prepareChatUpdate: (requestId: string, project?: StudioProjectCoordinate) => string,
+    private readonly activity?: (event: StudioActivity) => void) {
     this.native = ctx as unknown as NativeSessions
     this.broker = new StudioPendingBroker(domain.studio, wake)
+    this.onStream = ctx.on('agent/assistant-stream', ({ agent, frame }) => this.stream(agent, frame))
     this.onEvent = ctx.on('session/event', (session, event) => { this.event(session, event) })
   }
 
@@ -515,7 +523,7 @@ export class StudioSessions {
   /** 原生 Agent 若在 turn/end 前销毁，只结束持有该确切实例的轮次。 */
   disposed(agent: Agent): void {
     const turn = this.turns.get(agent.id)
-    if (turn?.agent === agent) turn.done.resolve({ kind: 'disposed' })
+    if (turn?.agent === agent) { turn.ended = true; turn.done.resolve({ kind: 'disposed' }) }
   }
 
   private async run(message: StudioMessage, router?: RouterInput, leader?: LeaderInput): Promise<void> {
@@ -529,7 +537,7 @@ export class StudioSessions {
     const { agent, handle, fresh, parallel } = await this.agentFor(message, model, signal, router, leader)
     const session = agent.session
     const room = message.conversationId
-    const turn: NativeTurn = { agent, message, session, ...(router && { router }), ...(leader && { leader }), signal, text: [], receipts: [], done: Promise.withResolvers<TurnEnd>(),
+    const turn: NativeTurn = { agent, message, session, ...(router && { router }), ...(leader && { leader }), signal, deferred: [], receipts: [], done: Promise.withResolvers<TurnEnd>(),
       freshSession: fresh || (!assistant && this.lastSession.get(room) !== agent.id) }
     const cleanup: Array<() => void> = []
     try {
@@ -569,9 +577,9 @@ export class StudioSessions {
       try { await this.ctx.sessionPersistence.flush() }
       catch (error) {
         if (!interrupted && !signal.aborted) throw error
-        turn.text.length = 0; turn.receipts.length = 0; delete turn.source
+        turn.deferred.length = 0; turn.receipts.length = 0; delete turn.source
       }
-      const outputs = [...turn.text, ...turn.receipts].sort((a, b) => a.source.eventSeq - b.source.eventSeq)
+      const outputs = [...turn.deferred, ...turn.receipts].sort((a, b) => a.source.eventSeq - b.source.eventSeq)
       // 读写检查之间没有 await，确保旧 Leader、超时轮次和已撤权发布都不会进入对话与飞书出箱。
       if (signal.aborted || !this.authority(agent, room, router, leader) || (router && this.store.routeControlled(message.id))) {
         this.store.interruptTurn(message.id, (interrupted || signal.aborted) && !outputs.length && !turn.scheduled)
@@ -599,7 +607,7 @@ export class StudioSessions {
         const text = `The Studio turn did not complete${tag}.`
         this.store.finishMessage(message.id, 'failed', text)
         this.store.finishForward(message.id, text, 'failed')
-        if (!outputs.length) this.store.addReply(message.id, text)
+        if (!outputs.length && !turn.published) this.store.addReply(message.id, text)
       }
       this.wake()
     } finally {
@@ -620,6 +628,54 @@ export class StudioSessions {
     }
   }
 
+  private canPublish(turn: NativeTurn): boolean {
+    return !!turn.source && !turn.ended && !turn.scheduled && this.canAsk(turn.agent)
+      && (!turn.router || !this.store.routeControlled(turn.message.id))
+  }
+
+  /** 流帧没有可持久引用的事件序号；只提交已结束、且确实已切回思考或工具的可见文本。 */
+  private stream(agent: Agent, frame: AssistantStreamFrame): void {
+    const turn = this.turns.get(agent.id)
+    if (!turn || turn.agent !== agent || turn.ended || !turn.source || turn.scheduled || turn.signal.aborted) return
+    if (frame.type === 'start') {
+      if (frame.turn !== turn.turn || turn.stream?.id === frame.attemptId) return
+      // 请求重试可以重播同一步的前缀。仅继承已经可见的块，新 attempt 不得接着发布旧的待观察文本。
+      const published = turn.stream && turn.stream.step === frame.step ? turn.stream.published : new Map<number, string>()
+      turn.stream = { id: frame.attemptId, step: frame.step, pending: new Map(), published, dispatch: false, unnamedTools: new Set() }
+      return
+    }
+    const stream = turn.stream
+    if (!stream || stream.id !== frame.attemptId || stream.closed) return
+    if (frame.type === 'end') { stream.closed = true; stream.pending.clear(); return }
+    const { chunk } = frame
+    if (chunk.type === 'block-end' && chunk.block.type === 'text' && chunk.block.text.trim() && stream.published.get(chunk.index) !== chunk.block.text) {
+      stream.pending.set(chunk.index, chunk.block.text)
+    }
+    const block = chunk.type === 'block-start' ? chunk.blockType : undefined
+    const phase = block === 'text' || chunk.type === 'text-delta' ? 'responding'
+      : block === 'reasoning' || block === 'tool-call' || chunk.type === 'reasoning-delta' ? 'thinking' : undefined
+    if (phase && phase !== turn.phase && this.canPublish(turn)) {
+      turn.phase = phase
+      const { id: messageId, conversationId, topicId } = turn.message
+      this.activity?.({ kind: 'activity', messageId, conversationId, topicId, phase })
+    }
+    // block-start 没有工具名。等首个带名称的帧再决定能否发布，避免派工说明抢在宿主登记回执前发出。
+    if (chunk.type === 'block-start' && block === 'tool-call') stream.unnamedTools.add(chunk.index)
+    const name = chunk.type === 'tool-call-delta' ? chunk.name : chunk.type === 'block-end' && chunk.block.type === 'tool-call' ? chunk.block.name : undefined
+    if (name && 'index' in chunk) {
+      stream.dispatch ||= name === WORKER_DELEGATE || name === FORWARD_PROJECT
+      stream.unnamedTools.delete(chunk.index)
+    }
+    if ((block === 'reasoning' || name) && stream.pending.size && !stream.dispatch && !stream.unnamedTools.size && this.canPublish(turn)) {
+      for (const [index, text] of stream.pending) {
+        this.store.addReply(turn.message.id, compact(text, STUDIO_TEXT_LIMIT))
+        stream.published.set(index, text); stream.pending.delete(index)
+      }
+      turn.published = true
+      this.wake()
+    }
+  }
+
   /** Delivered messages come exclusively from the turn that admitted this owner's exact native input. */
   private event(session: Session, event: SessionEvent): void {
     const active = this.turns.get(session.id)
@@ -628,11 +684,29 @@ export class StudioSessions {
     if (event.type === 'turn/start') { active.turn ??= event.data.turn; return }
     if (event.type === 'user/message' && event.data.id === studioOwnerMessageId(active.message.id)) { active.source = source; return }
     if (event.type === 'assistant/message' && event.data.turn === active.turn && active.source && !event.data.interrupted) {
-      const text = visible(event.data.message.content)
-      if (text.trim()) active.text.push({ text: compact(text, STUDIO_TEXT_LIMIT), source })
-      // 原入口只接收最后一个不再请求工具的正文，项目时间线仍保留该轮的可见文本。
+      if (!this.canPublish(active) || (active.lastMessageSeq !== undefined && event.seq <= active.lastMessageSeq)) return
+      active.lastMessageSeq = event.seq
+      const { content } = event.data.message
+      // 一个 attempt 的提交早于其 end 帧。逐次消费已发布块，后续 step 的同文回复仍是独立消息。
+      const published = active.stream && active.stream.step === event.data.step ? [...active.stream.published.values()] : []
+      const text = visible(content.filter(block => {
+        if (block.type !== 'text') return false
+        const index = published.indexOf(block.text)
+        if (index < 0) return true
+        published.splice(index, 1); return false
+      }))
+      if (text.trim()) {
+        const output = compact(text, STUDIO_TEXT_LIMIT)
+        if (content.some(block => block.type === 'tool-call' && (block.name === WORKER_DELEGATE || block.name === FORWARD_PROJECT))) {
+          active.deferred.push({ text: output, source })
+        } else {
+          this.store.addReply(active.message.id, output, source)
+          active.published = true
+          this.wake()
+        }
+      }
       if (active.leader) {
-        if (text.trim() && !event.data.message.content.some(block => block.type === 'tool-call')) active.finalLeaderText = compact(text, 1_500)
+        if (text.trim() && !content.some(block => block.type === 'tool-call')) active.finalLeaderText = compact(text, 1_500)
         else delete active.finalLeaderText
       }
       return
@@ -646,7 +720,7 @@ export class StudioSessions {
       }
       return
     }
-    if (event.type === 'turn/end' && event.data.turn === active.turn) active.done.resolve(event.data.reason as TurnEnd)
+    if (event.type === 'turn/end' && event.data.turn === active.turn) { active.ended = true; active.done.resolve(event.data.reason as TurnEnd) }
   }
 
   private requester(message: StudioMessage): string {
@@ -814,6 +888,7 @@ export class StudioSessions {
       this.store.finishMessage(input.message.id, 'interrupted')
     }
     await Promise.all([...this.queues.values(), ...this.routerRuns, ...[...this.background.values()].map(item => item.done)])
+    this.onStream()
     this.onEvent()
   }
 }

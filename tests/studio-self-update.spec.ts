@@ -21,7 +21,7 @@ import { lockStudioHostDirectory } from '../src/managed-worker/state-lock.ts'
 import { computeReleaseManifest, RELEASE_ASSETS } from '../src/studio/build-info.ts'
 import { openStudioHealthSocket, probeStudioHealth, studioHealthSocket } from '../src/studio/health.ts'
 import { registerStudioHttp, type StudioHttpOperations } from '../src/studio/http.ts'
-import { PREPARE_SELF_UPDATE, SELF_UPDATE_CHOICES, STUDIO_HEADER, STUDIO_HEALTH, type StudioSelfUpdateRecord } from '../src/studio/protocol.ts'
+import { PREPARE_SELF_UPDATE, SELF_UPDATE_CHOICES, STUDIO_HEADER, STUDIO_HEALTH, STUDIO_EVENTS, type StudioSelfUpdateRecord } from '../src/studio/protocol.ts'
 import { StudioSelfUpdate } from '../src/studio/self-update.ts'
 import { handoffStudioUpdate, runStudioUpdateController, type StudioControllerPlan } from '../src/studio/self-update-controller.ts'
 import { atomicJson, copyRelease, lockStudioInstallRoot, releaseTarget, switchRelease } from '../src/studio/self-update-files.ts'
@@ -456,6 +456,35 @@ it('serves authenticated, minimal read-only health and rejects arbitrary request
   expect(api.status).toBe(400)
   expect(await api.json()).toMatchObject({ code: 'INVALID_INPUT' })
   expect(f.precheck).not.toHaveBeenCalled()
+})
+
+it('authenticates bounded live streams, releases disconnected clients and closes all streams on shutdown', async () => {
+  const f = fixture(), peer = { id: 'browser', principal: { kind: 'owner' } }, stopping = new AbortController()
+  const http = createServer()
+  cleanups.push(() => { http.closeAllConnections(); http.close() })
+  const ctx = { ...f.ctx, webServer: { register({ handler }: { handler: Parameters<typeof http.on>[1] }) { http.on('request', handler); return noop } } }
+  cleanups.push(registerStudioHttp(ctx as unknown as Context, { browserPeer: peer, admit: req => ({ peer:
+    req.headers.cookie === 'guest' ? { ...peer, principal: { kind: 'guest' } } : req.headers.cookie === 'other' ? { ...peer, id: 'other' } : peer }) },
+    () => true, f.service.operations as StudioHttpOperations, { beginWrite: () => noop, health: () => f.service.health(), subscribe: f.service.subscribe, stopping: stopping.signal }))
+  await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve))
+  const address = http.address()
+  if (!address || typeof address === 'string') throw new Error('Missing isolated listener')
+  const url = `http://127.0.0.1:${address.port}${STUDIO_EVENTS}`, headers = { [STUDIO_HEADER]: '1' }
+  for (const cookie of ['guest', 'other']) expect((await fetch(url, { headers: { ...headers, cookie } })).status).toBe(403)
+  expect((await fetch(url)).status).toBe(403)
+  const responses = await Promise.all(Array.from({ length: 32 }, () => fetch(url, { headers })))
+  expect((await fetch(url, { headers })).status).toBe(503)
+  const first = responses[0]!, reader = first.body!.getReader()
+  expect(first.headers.get('content-type')).toBe('text/event-stream; charset=utf-8')
+  expect(first.headers.get('cache-control')).toBe('no-store'); expect(first.headers.get('x-content-type-options')).toBe('nosniff')
+  await reader.read()
+  f.domain.studio.addUser({ channel: 'gui', conversationId: 'assistant', requestId: 'push', text: 'private input' })
+  expect(new TextDecoder().decode((await reader.read()).value)).toBe('data: {"kind":"update","scope":"studio"}\n\n')
+  await reader.cancel()
+  await vi.waitFor(async () => expect((await fetch(url, { headers })).status).toBe(200))
+  stopping.abort()
+  expect(await responses[1]!.text()).toContain(': connected')
+  expect((await fetch(url, { headers })).status).toBe(503)
 })
 
 it('echoes independent Unix socket challenges, restricts socket permissions and removes the binding on exit', async () => {

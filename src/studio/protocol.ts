@@ -3,6 +3,7 @@ import type { ConfigurationChange, ConfigurationReceipt, ConfigurationSnapshot, 
 
 export const ASSISTANT_CONVERSATION = 'assistant'
 export const STUDIO_API = '/agent-studio/api'
+export const STUDIO_EVENTS = '/agent-studio/events'
 export const STUDIO_HEALTH = '/agent-studio/health'
 export const STUDIO_HEADER = 'x-agent-studio-request'
 export const STUDIO_TEXT_LIMIT = 32_000
@@ -11,6 +12,9 @@ const INTERNAL_SESSION = /^agent-studio-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9
 
 /** Studio-allocated native identities can be omitted from presentation before their first catalog event. */
 export const isStudioInternalSession = (id: string): boolean => INTERNAL_SESSION.test(id)
+
+export type StudioActivity = { kind: 'activity'; conversationId: string; topicId?: string; messageId: string; phase: 'thinking' | 'responding' }
+export type StudioEvent = { kind: 'update'; scope: 'studio'; conversationId?: string } | StudioActivity
 
 export interface StudioSource { sessionId: string; eventSeq: number }
 export interface StudioArtifact { title: string; text: string; source: StudioSource }
@@ -193,6 +197,7 @@ export interface StudioState {
   pendingCount: number
   settings: StudioSettings
   feishu: FeishuState
+  feishuReactionDegraded?: boolean
   /** Implicit IDs are self-identifying. This list covers adopted native Sessions without a Studio-allocated ID. */
   hiddenSessionIds?: string[]
 }
@@ -257,7 +262,7 @@ export interface StudioOperations {
   saveConfiguration: { input: ConfigurationChange; result: ConfigurationReceipt }
   feishuCheck: { input: FeishuCheck; result: FeishuCheckResult }
   settings: { input: StudioSettings; result: StudioSettings }
-  timeline: { input: { conversationId: string; topicId?: string; before?: number }; result: StudioPage<StudioMessage> & { pending?: StudioPending[] } }
+  timeline: { input: { conversationId: string; topicId?: string; before?: number }; result: StudioPage<StudioMessage> & { pending?: StudioPending[]; activeMessage?: { id: string; status: 'running' | 'queued' } | null } }
   message: { input: { conversationId: string; id: string }; result: StudioMessage }
   send: { input: StudioSend; result: StudioMessage }
   messageStatus: { input: { conversationId: string; id: string }; result: StudioMessageStatus }

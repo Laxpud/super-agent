@@ -1,9 +1,9 @@
-/** Authenticated, owner-only JSON API for the Studio Client. It never accepts Feishu callbacks over HTTP. */
+/** Authenticated, owner-only JSON and live event endpoints for the Studio Client. It never accepts Feishu callbacks over HTTP. */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
-import { STUDIO_API, STUDIO_HEADER, STUDIO_HEALTH, STUDIO_TASK_STATUSES, STUDIO_TEXT_LIMIT, type StudioHealthStatus, type StudioInput, type StudioOp, type StudioResult } from './protocol.ts'
+import { STUDIO_API, STUDIO_EVENTS, STUDIO_HEADER, STUDIO_HEALTH, STUDIO_TASK_STATUSES, STUDIO_TEXT_LIMIT, type StudioEvent, type StudioHealthStatus, type StudioInput, type StudioOp, type StudioResult } from './protocol.ts'
 import { StudioError } from './pending.ts'
 import { configurationChange, feishuCheck } from './settings-schema.ts'
 import { StudioStoreError } from './store.ts'
@@ -103,6 +103,8 @@ const readOnly = new Set<StudioOp>(['state', 'models', 'configuration', 'timelin
   'projectArchive', 'preferences', 'tasks', 'task', 'pending', 'records', 'record', 'selfUpdateStatus'])
 interface StudioHttpRuntime {
   health(): StudioHealthStatus
+  subscribe?(send: (event: StudioEvent) => void): () => void
+  stopping?: AbortSignal
   beginWrite(): () => void
 }
 
@@ -117,10 +119,31 @@ export function registerStudioHttp(ctx: Context, connection: BrowserConnection, 
     }
     return true
   }
-  return ctx.webServer.register({ path: '/agent-studio', kind: 'prefix', async handler(request, response) {
+  const clients = new Set<ServerResponse>()
+  const close = () => { for (const client of clients) client.end(); clients.clear() }
+  runtime?.stopping?.addEventListener('abort', close, { once: true })
+  // 单一订阅与心跳服务所有浏览器；慢客户端直接断流，避免积压事件，重连后仍以快照为准。
+  const broadcast = (frame: string) => {
+    for (const client of clients) {
+      if (!ready() || client.destroyed || !client.write(frame)) { clients.delete(client); client.destroy() }
+    }
+  }
+  const unsubscribe = runtime?.subscribe?.(event => broadcast(`data: ${JSON.stringify(event)}\n\n`))
+  const heartbeat = runtime?.subscribe && setInterval(() => broadcast(': keepalive\n\n'), 15_000)
+  heartbeat?.unref()
+  const unregister = ctx.webServer.register({ path: '/agent-studio', kind: 'prefix', async handler(request, response) {
     const path = (request.url ?? STUDIO_API).split('?', 1)[0]
-    if (path !== STUDIO_API && path !== STUDIO_HEALTH) { send(response, 404, { error: 'Studio endpoint not found.' }); return }
+    if (path !== STUDIO_API && path !== STUDIO_HEALTH && path !== STUDIO_EVENTS) { send(response, 404, { error: 'Studio endpoint not found.' }); return }
     if (!admit(request, response)) return
+    if (path === STUDIO_EVENTS) {
+      if (request.method !== 'GET') { send(response, 405, { error: 'Expected GET.' }, 'GET'); return }
+      if (!ready() || !unsubscribe || runtime?.stopping?.aborted || clients.size >= 32) { send(response, 503, { error: 'Studio event stream unavailable.' }); return }
+      clients.add(response)
+      response.once('close', () => clients.delete(response))
+      response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
+      response.write(': connected\n\n')
+      return
+    }
     if (path === STUDIO_HEALTH && runtime) {
       if (request.method !== 'GET') { send(response, 405, { error: 'Expected GET.' }, 'GET'); return }
       send(response, 200, runtime.health())
@@ -156,4 +179,5 @@ export function registerStudioHttp(ctx: Context, connection: BrowserConnection, 
       }
     } finally { response.off('close', closed) }
   } })
+  return () => { clearInterval(heartbeat); unsubscribe?.(); runtime?.stopping?.removeEventListener('abort', close); close(); unregister() }
 }
