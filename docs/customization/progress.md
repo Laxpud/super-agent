@@ -1,5 +1,33 @@
 # 定制进展与下一步
 
+## 2026-12-04 · V1.1 收尾加固完成记录
+
+在 2026-12-01 完成阶段 A–C 主体实现后，针对收尾审查中暴露的边界条件完成两轮专项加固（仍未操作任何真实 DSH profile，未推送远端）：
+
+- **核心、自更新与桥接加固：**
+  - **中途进度与中断/失败提醒：**区分中途进度消息与终态/控制回复——仅发过中途进度后若遭遇非用户主动停止或改向的 `aborted`、`disposed`、运行异常或宿主硬重启，仍在同事务发出一次性中断或失败提醒；流式分段使用持久幂等键，同一步连续 `text` block 分条落库；流式边界明确为：`text → delegate` 严格抑制，`text → reasoning` 与 `text → 非派工工具` 支持任意自然语言早发，若 `reasoning` 之后才出现 `delegate` 则不补发该步剩余正文。
+  - **自更新锚点、终态通知与工具校验：**自更新确认卡绑定经宿主核验的来源对话、消息或话题（设置页无来源消息入口则在 Assistant 建立稳定通知锚点），批准、拒绝或过期后均保留在原对话时间线显示最终结果与决定渠道，不再消失；恢复通知仅在账本或控制器存在明确切换与回退证据时通知“自动回滚”，排空阶段硬停且无切换证据时如实通知未能确认切换、仍运行原版本；`studio_prepare_self_update` 工具仅对 Assistant 及项目绑定 Studio 源码仓库的现任 Leader 呈现（宿主侧保留双重校验），纯问句仍硬否决，但带事后咨询的明确执行复合指令（如「请执行自举更新，完成后告诉我如何回滚」）不被误拒；`ownerRequest()` 消费桥接 `callId` 并绑定活跃请求上下文，防止跨轮误归属。
+- **飞书体验与可靠性加固：**
+  - **Card 2.0 富文本与长表格分片：**[markdown-links.ts](../../src/studio/markdown-links.ts) 与 [feishu-message.ts](../../src/studio/feishu-message.ts) 补齐带标题行内链接、引用式链接与本机自动链接的清洗；长 Markdown 表格跨卡分片按数据行切分并在续卡自动重复表头与分隔行，严格满足 28,000 JSON UTF-8 字节预算；新增专项测试 [studio-feishu-message.spec.ts](../../tests/studio-feishu-message.spec.ts)。
+  - **Reaction 持久化调和与降级：**[store.ts](../../src/studio/store.ts)、[feishu.ts](../../src/studio/feishu.ts) 与 [feishu-sdk.ts](../../src/studio/feishu-sdk.ts) 将 `OnIt` Reaction 坐标与清理意图持久化至 V2 兼容辅助表；终态清理采用 `pending_delete` 持久化与单轮最多 3 次有限退避重试（250 ms / 1 s），仅删除成功或飞书接口明确返回目标/消息/话题已不存在时移除本地坐标；WS 短断重连不撤掉仍在 `queued`/`running` 轮次的表情、也不重复报警，重连或重启后自动调和活跃与待删项；缺权限降级按绑定去重且不阻塞主通道，宿主重载、重新应用飞书设置或换绑后重置生效。
+  - **分片多别名寻址：**飞书分片消息每确认一片即持久化分片 `remote_id` 回执（第 0 片为主锚点），回复任意已确认分片均可归属原 Studio 消息；若第 0 片成功而后片失败，整笔投递标为 `unconfirmed`（不盲重发），但已确认第 0 片仍可承接后续回复与 GUI Reaction。
+- **Web GUI 加固：**
+  - [events.ts](../../src/studio-web/events.ts)、[query.ts](../../src/studio-web/query.ts)、[pending.tsx](../../src/studio-web/pending.tsx) 与 [conversation.tsx](../../src/studio-web/conversation.tsx)：SSE 断线重连成功后立即补读快照，收到 `401/403` 停止无效重试并清理卸载定时器；高频刷新采用序号版本防 UI 饥饿；独立「待我处理」页（含历史分页）订阅 SSE 实时同步跨端审批；对话时间线内嵌自更新卡处理后保留结果与决定渠道；中途进度到达后只要轮次仍运行继续保留工作态占位行，直至轮次进入终态才平滑移除。
+- **验证与文档同步：**
+  - `LC_ALL=C pnpm check` 退出 `0`：`tsc --noEmit` 通过、Vitest **72/72 个测试文件、1,519/1,519 项测试**全部通过（较阶段 C 完结时的 71 文件 / 1,466 项净增 1 个测试文件、53 项回归用例）、`tsdown` 全目标构建成功。
+  - 离线隔离 Host smoke（[studio-runtime.smoke.mjs](../../tests/fixtures/studio-runtime.smoke.mjs)，独立临时 `HOME` / `DSH_HOME`、DSH `0.2.2-rc.5`）**12/12 项全部通过**，未操作任何真实 DSH profile。
+
+### V1.1 收尾下一步
+
+离线构建、全量单测与隔离宿主 smoke 均已通过；V1.1 最终收尾只需在目标受管 profile 完成一次受控自举更新与真实飞书现场核验（详见 [底座收口与双端体验对齐设计计划](requirements/cross-channel-ux-and-hardening.md#42-待执行受控自举更新与真实飞书现场核验步骤)）：
+
+1. **核对现役基线：**执行 `scripts/studio-deploy status --profile <目标 profile> ...` 确认当前版本、指针、SQLite 与飞书健康状态，确认无在途更新或残留阻塞。
+2. **执行受控自举更新：**在真实对话中先验证纯问句（如「现在可以自举更新了吗」）不误触发预检，再通过明确更新指令（`studio_prepare_self_update`）、Assistant `/studio-update` 或设置页发起预检，核对指纹并批准双端确认卡片；确认新宿主启动收敛并主动推送完成通知，刷新 Web 页面核对构建 ID 一致，且确认卡片在原对话时间线保留处理结果与渠道。
+3. **真实飞书与 Web 双端现场核验：**
+   - **Reaction 权限与实机反馈：**核验未开 `im:message.reaction:write_only` 时设置页显示降级提示且主对话零报错；在开放平台开通权限并发布、重新应用设置或重载宿主后，核验飞书来信与 Web 灰底小卡片秒级贴上 `OnIt` 表情并在轮次终态移除。
+   - **Card 2.0 渲染与分片：**在手机端与桌面端核验 Markdown 标题/列表/代码块、本机路径清洗（含带标题/引用/自动链接）、长表格跨卡重复表头分片，以及回复后续分片准确归属原消息。
+   - **灰底小卡片与跨端同步：**从 Web 发问核验飞书显示「你 · 来自 Web」灰底紧凑小卡片及 `replyCard` 挂载 AI 回复；核验 Web SSE 工作态占位行（中途进度到达后保持直至终态移除）、中途独立说明分条提前送达，以及 Web 内嵌卡片 / 独立「待我处理」页与飞书卡片的跨端实时同步。
+
 ## 2026-12-01 · V1.1 底座收口与双端体验对齐完成记录
 
 对照 [底座收口与双端体验对齐设计计划](requirements/cross-channel-ux-and-hardening.md)，三个阶段已全部实现并分批提交，未操作任何真实 DSH profile，未推送远端：
@@ -13,7 +41,7 @@
   - `4c4cbe1`：[sessions.ts](../../src/studio/sessions.ts) 解除整轮缓冲并订阅 `agent/assistant-stream`，支持原生多步消息与 ACP 单步多块（`text` 切入 `reasoning` / 非派工 `tool-call`）中途即时落库并唤醒出箱，同时保留派工抑制与防重契约；新增同源鉴权 SSE 端点 `GET /agent-studio/events`（[http.ts](../../src/studio/http.ts)、[events.ts](../../src/studio-web/events.ts)）与 GUI 动态工作态占位行；[feishu-sdk.ts](../../src/studio/feishu-sdk.ts) 与 [feishu.ts](../../src/studio/feishu.ts) 新增跨端 `OnIt` 处理中 Reaction（覆盖飞书入站与 GUI 灰底小卡片）及权限缺失优雅降级提示。
 - **验证与边界：**
   - `pnpm check` 退出 `0`：`tsc --noEmit` 通过、Vitest **71/71 个测试文件、1,466/1,466 项测试**全部通过、`tsdown` 构建成功；离线隔离 Host smoke（[studio-runtime.smoke.mjs](../../tests/fixtures/studio-runtime.smoke.mjs)）**12/12 项全部通过**（含 SSE 鉴权与 ACP 单步多块提前发布验证）。
-  - **现场边界**：飞书 Card 2.0 视觉渲染、Reaction 实机权限与真实手机端收发仍需在完成受控自举更新后于真实飞书私聊做一次现场核验。
+  - **现场边界：**飞书 Card 2.0 视觉渲染、Reaction 实机权限与真实手机端收发仍需在完成受控自举更新后于真实飞书私聊做一次现场核验（详见上方「V1.1 收尾下一步」）。
 
 ## 2026-11-28 · 阶段 4（自举无缝更新与 V1 验收）完成记录
 
@@ -25,7 +53,7 @@
 
 ### V1 验收清单与证据
 
-对照 [V1 规格与验收](requirements/v1-scope.md#8-v1-验收清单)。**运行 smoke** 指 [已有 11 项宿主场景](../../tests/fixtures/studio-runtime.smoke.mjs)，**更新 smoke** 指 [隔离多进程更新场景](../../tests/fixtures/studio-self-update.smoke.mjs)。回归证据另见 [后端更新测试](../../tests/studio-self-update.spec.ts) 与 [Web 组件测试](../../tests/studio-web.spec.tsx)。
+对照 [V1 规格与验收](requirements/v1-scope.md#8-v1-验收清单)。**运行 smoke** 指 [已有 11 项宿主场景（V1.1 阶段 C 已扩展至 12 项）](../../tests/fixtures/studio-runtime.smoke.mjs)，**更新 smoke** 指 [隔离多进程更新场景](../../tests/fixtures/studio-self-update.smoke.mjs)。回归证据另见 [后端更新测试](../../tests/studio-self-update.spec.ts) 与 [Web 组件测试](../../tests/studio-web.spec.tsx)。
 
 | # | 核验方式 | 结果与未覆盖范围 |
 | --- | --- | --- |
@@ -166,7 +194,7 @@
 - [单项待办使用项目事实](<managed-worker.md#在一项项目待办中使用当前事实>)：独立 Web profile 验证登记不派工，只有指定 Worker 收到摘录；跨项目拒绝，来源更正在入模前拦住旧摘录，已保存的结果只可查出处。Worker 已进入适配器后才修订所引用的事实时，旧轮次虽正常输出，Studio 仍拒绝保存，重投不派工；引用新修订的独立待办正常交付。移交后只修订另一事实键的对照中，原 Worker 正常结算一次，现任 Leader 可取回正文，原 Leader 只查出处。
 - [单项待办引用已交付成果](<managed-worker.md#在一项项目待办中引用已交付成果>)：独立 Web profile 验证绑定不派工，只向指定 Worker 转交摘录；原正文改变但坐标未变时，阻止推理，已完成的派生成果只可查出处。
 
-### 下一步
+### 历史遗留局限（重整前保留）
 
 对照新的 [V1 验收清单](requirements/v1-scope.md#8-v1-验收清单) 与 [现有代码保留与清理边界](requirements/cleanup-and-reuse.md)，以下保留重整前记录的旧局限：
 
