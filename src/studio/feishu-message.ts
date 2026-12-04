@@ -1,28 +1,89 @@
 /** 普通消息卡的显示与分段独立于确认卡协议；不向正文注入按钮或回调数据。 */
-import { fenceEnd, fenceStart, localDestination, markdownLink } from './markdown-links.ts'
+import { fenceEnd, fenceStart, localDestination, markdownDefinition, markdownLink, markdownReference } from './markdown-links.ts'
 
 export const CARD_CONTENT_BYTES = 28_000
-const inline = new RegExp([/`[^`\n]*`/.source, markdownLink.source].join('|'), 'g')
+const linesWithEndings = /[^\n]*\n|[^\n]+$/g
 
-/** 保留围栏和行内代码中的示例；移动端不能打开的本机链接仅显示其标签。 */
-export function formatFeishuMarkdown(text: string): string {
-  let fence: string | undefined
-  return text.split('\n').map(line => {
-    const markerLine = line.replace(/\r$/, '')
+/** 仅返回围栏以外的正文区间。空行截断行内代码的查找范围，单个换行则可以出现在代码跨度内。 */
+function* proseSections(text: string) {
+  let start = 0, fence: string | undefined
+  for (const match of text.matchAll(linesWithEndings)) {
+    const line = match[0].replace(/\r?\n$/, '')
     if (fence) {
-      if (fenceEnd(markerLine, fence)) fence = undefined
+      if (fenceEnd(line, fence)) fence = undefined
     } else {
-      fence = fenceStart.exec(markerLine)?.[1]
-      if (!fence) return line.replace(inline, (token, label: string | undefined, wrapped: string | undefined, bare: string | undefined) => {
-        if (label === undefined || !localDestination(wrapped ?? bare!)) return token
-        let width = 1
-        for (const run of label.matchAll(/`+/g)) width = Math.max(width, run[0].length + 1)
-        const marker = '`'.repeat(width)
-        return label.includes('`') ? `${marker} ${label} ${marker}` : `${marker}${label}${marker}`
-      })
+      fence = fenceStart.exec(line)?.[1]
+      if (!fence && line.trim()) continue
+      if (start < match.index) yield { start, prose: text.slice(start, match.index) }
     }
-    return line
-  }).join('\n')
+    start = match.index + match[0].length
+  }
+  if (start < text.length) yield { start, prose: text.slice(start) }
+}
+
+function inlineCode(label: string): string {
+  let width = 1
+  for (const run of label.matchAll(/`+/g)) width = Math.max(width, run[0].length + 1)
+  const marker = '`'.repeat(width)
+  return width === 1 ? `${marker}${label}${marker}` : `${marker} ${label} ${marker}`
+}
+
+const referenceKey = (label: string) => label.trim().replace(/\s+/g, ' ').toLowerCase()
+const tokens = new RegExp([/\\[!-/:-@\[-`{-~]|`+/.source, markdownDefinition.source, markdownLink.source,
+  markdownReference.source, /<((?:[a-zA-Z][a-zA-Z\d+.-]*:|\/|\\\\)[^<>\r\n]*)>/.source].join('|'), 'gm')
+
+function* linkTokens(prose: string, references?: Map<string, boolean>) {
+  // 相同长度的下一串反引号才是闭合标记。若开头的首个反引号被反斜杠转义，余下的短串也可以开启代码。
+  const closing = new Map<number, number>(), codeEnds = new Map<number, number>()
+  for (const run of Array.from(prose.matchAll(/`+/g)).reverse()) {
+    const width = run[0].length, next = closing.get(width), shorter = closing.get(width - 1)
+    if (next !== undefined) codeEnds.set(run.index, next)
+    if (prose[run.index - 1] === '\\' && shorter !== undefined) codeEnds.set(run.index + 1, shorter)
+    closing.set(width, run.index + width)
+  }
+  const scanner = new RegExp(tokens)
+  for (let match; (match = scanner.exec(prose));) {
+    const [token, definition, defWrapped, defBare, label, wrapped, bare, refLabel, refId, auto] = match
+    const range = { start: match.index, end: scanner.lastIndex }
+    if (token.startsWith('`')) scanner.lastIndex = codeEnds.get(match.index) ?? scanner.lastIndex
+    else if (definition !== undefined) yield { ...range, definition, local: localDestination(defWrapped ?? defBare!) }
+    else if (label !== undefined) yield { ...range, label, local: localDestination(wrapped ?? bare!) }
+    else if (auto !== undefined) yield { ...range, label: auto, local: localDestination(auto) }
+    else if (refLabel !== undefined) {
+      const local = references?.get(referenceKey(refId || refLabel))
+      // 未定义的首个方括号是普通文本；后面仍可能紧跟另一个有效链接，如 [注][日志](/tmp/log)。
+      if (local === undefined) scanner.lastIndex = match.index + 1
+      else yield { ...range, label: refLabel, local }
+    }
+  }
+}
+
+/** 只改写正文中的本机目标；先收集首个同名定义，再解析前向引用。原文切片保留示例、换行及远端链接。 */
+export function formatFeishuMarkdown(text: string): string {
+  if (!text.includes('[') && !text.includes('<')) return text
+  const sections = Array.from(proseSections(text)), references = new Map<string, boolean>()
+  for (const { prose } of sections) {
+    if (!prose.includes(']:')) continue
+    for (const token of linkTokens(prose)) {
+      if (!('definition' in token)) continue
+      const key = referenceKey(token.definition)
+      if (!references.has(key)) references.set(key, token.local)
+    }
+  }
+  let end = 0, definitionOnly = ''
+  const parts: string[] = []
+  for (const { start, prose } of sections) {
+    for (const token of linkTokens(prose, references)) {
+      if (!token.local) continue
+      parts.push(text.slice(end, start + token.start))
+      if ('label' in token) parts.push(inlineCode(token.label))
+      // 定义不是可见正文。若整条消息只有定义，显示标签而不是空卡；两种情况都不暴露目标路径。
+      else if (!definitionOnly) definitionOnly = inlineCode(token.definition)
+      end = start + token.end
+    }
+  }
+  const result = parts.join('') + text.slice(end)
+  return definitionOnly && !result.trim() ? definitionOnly : result
 }
 
 const plainBlock = (content: string) => ({ tag: 'div', text: { tag: 'plain_text', content } })
@@ -55,26 +116,59 @@ function* splitText(text: string, budget: number): Generator<string> {
   }
 }
 
-/** 能独占一张卡的代码块保持完整；更长的代码在各卡补齐同型围栏，避免后半段变成可点击的正文。 */
+/** 统计表格列数，不把反斜杠转义的竖线或首尾的可选竖线算成额外的列。无管道分隔符时返回零。 */
+function pipeColumns(line: string): number {
+  const row = line.trim()
+  let pipes = 0, first = -1, last = -1
+  for (let i = 0; i < row.length; i++) {
+    if (row[i] === '\\') i++
+    else if (row[i] === '|') {
+      if (pipes === 0) first = i
+      pipes++
+      last = i
+    }
+  }
+  return pipes ? pipes + 1 - Number(first === 0) - Number(last === row.length - 1) : 0
+}
+
+function tableStart(header: string, delimiter: string | undefined): boolean {
+  if (!delimiter?.includes('-') || !header.includes('|')) return false
+  const cells = delimiter.trim().replace(/^\||\|$/g, '').split('|')
+  return cells.every(cell => /^:?-+:?$/.test(cell.trim())) && cells.length === pipeColumns(header)
+}
+
+/** 表头和分隔行按原样计入每片预算。数据区没有空段，splitText 会优先选整行，其次才切开超长行。 */
+function* tableParts(header: string, rows: string, budget: number): Generator<string> {
+  const space = budget - jsonBytes(header)
+  if (space >= jsonBytes(rows)) yield header + rows
+  // JSON 中一个码点最多占 6 字节；表头本身过长时不再重复它，以免挤掉整片正文、无法向前推进。
+  else if (space < 6) yield* splitText(header + rows, budget)
+  else for (const part of splitText(rows, space)) yield header + part
+}
+
+/** 围栏优先于表格；能独占一张卡的结构块不拆分，跨卡时为每片正文补齐围栏或重复表头。 */
 function* markdownParts(text: string, budget: number): Generator<string> {
-  const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? []
+  const lines = text.match(linesWithEndings) ?? []
   let start = 0
   for (let i = 0; i < lines.length;) {
     const open = lines[i]!, marker = fenceStart.exec(open.trimEnd())?.[1]
-    if (!marker) { i++; continue }
+    if (!marker && !tableStart(open, lines[i + 1])) { i++; continue }
     if (i > start) yield* splitText(lines.slice(start, i).join(''), budget)
-    start = i++
-    while (i < lines.length && !fenceEnd(lines[i]!.trimEnd(), marker)) i++
-    const end = i, close = lines[i++] ?? marker
-    const block = lines.slice(start, i).join('')
-    if (jsonBytes(block) <= budget) yield block
-    else {
+    start = i
+    if (!marker) {
+      i += 2
+      while (i < lines.length && !fenceStart.test(lines[i]!.trimEnd()) && pipeColumns(lines[i]!)) i++
+      yield* tableParts(open + lines[start + 1]!, lines.slice(start + 2, i).join(''), budget)
+    } else {
+      i++
+      while (i < lines.length && !fenceEnd(lines[i]!.trimEnd(), marker)) i++
+      const body = lines.slice(start + 1, i).join(''), close = lines[i] ?? marker
+      if (i < lines.length) i++
+      const block = lines.slice(start, i).join('')
       const space = budget - jsonBytes(open + '\n' + close)
-      // 即使异常长的围栏本身无法放进卡片，也不能截断原文或产生空分片。
-      if (space < 6) yield* splitText(block, budget)
-      else for (const part of splitText(lines.slice(start + 1, end).join(''), space)) {
-        yield open + part + (part.endsWith('\n') ? '' : '\n') + close
-      }
+      if (jsonBytes(block) <= budget) yield block
+      else if (space < 6) yield* splitText(block, budget)
+      else for (const part of splitText(body, space)) yield open + part + (part.endsWith('\n') ? '' : '\n') + close
     }
     start = i
   }

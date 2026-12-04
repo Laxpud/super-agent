@@ -15,8 +15,10 @@ export function createQuery<T>(load: (signal: AbortSignal) => Promise<T>, interv
   let snapshot: QuerySnapshot<T> = {}
   let timer: ReturnType<typeof setTimeout> | undefined
   let request: AbortController | undefined
-  let refreshQueued = false
-  const publish = (value: QuerySnapshot<T>) => {
+  let refreshQueued = false, sequence = 0, published = 0
+  const publish = (version: number, value: QuerySnapshot<T>) => {
+    if (version <= published) return
+    published = version
     snapshot = value
     for (const listener of listeners) listener()
   }
@@ -24,11 +26,12 @@ export function createQuery<T>(load: (signal: AbortSignal) => Promise<T>, interv
     if (!listeners.size) return
     clearTimeout(timer)
     const controller = request = new AbortController()
+    const version = ++sequence
     try {
       const data = await load(controller.signal)
-      if (!controller.signal.aborted && !refreshQueued) publish({ data })
+      if (!controller.signal.aborted) publish(version, { data })
     } catch (failure) {
-      if (!controller.signal.aborted && !refreshQueued) publish({ ...snapshot, failure })
+      if (!controller.signal.aborted) publish(version, { ...snapshot, failure })
     } finally {
       if (!controller.signal.aborted) {
         request = undefined
@@ -44,7 +47,7 @@ export function createQuery<T>(load: (signal: AbortSignal) => Promise<T>, interv
   const start = () => { if (!request) void run() }
   const visibility = () => { if (!document.hidden) start() }
   const reload = () => {
-    // 丢弃写入完成前发出的旧快照；合并多个刷新请求，等这一轮结束再读。
+    // 失效通知只合并为一次尾随读取，不提高已展示的版本；持续收到通知时，每轮仍可发布快照。
     if (request) refreshQueued = true
     else start()
   }
@@ -70,10 +73,10 @@ export function createQuery<T>(load: (signal: AbortSignal) => Promise<T>, interv
     },
     reload,
     reconcile(update) {
-      // 先排除写入前发出的读请求，再直接呈现写入收据；随后以宿主的新快照为准。
-      reload()
+      // 写入回执和请求启动共用序号，回执一经展示便不能被写入前启动的读取覆盖。
       const data = update(snapshot.data)
-      if (data !== undefined) publish({ data })
+      if (data !== undefined) publish(++sequence, { data })
+      reload()
     },
   }
 }

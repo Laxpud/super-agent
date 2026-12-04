@@ -113,6 +113,7 @@ function fixture() {
     tools: Map<string, (args: object, exec: ToolExecution) => Promise<unknown>>, emit: (type: string, data: object) => void) {
     let calls = 0
     return { agent, signal: local, prompt,
+      end(kind: 'error' | 'aborted') { emit('turn/end', { turn, reason: { kind } }) },
       stream(frame: object) { events.emit('agent/assistant-stream', { agent, frame: { attemptId: 'attempt', revision: 1, turn, step: 1, ...frame } }) },
       message(content: object[]) { emit('assistant/message', { turn, step: 1, message: { content } }) },
       say(text: string, withTool: boolean | string = false) {
@@ -330,6 +331,82 @@ describe('Studio Phase 3 owner flows', () => {
       release.resolve(); await f.wait(async () => (await f.status(input.id)).messageStatus === 'interrupted')
       expect((await f.replies(input.id)).map(item => item.text)).toEqual([progress])
     } finally { release.resolve() }
+  })
+
+  it.each(['stream', 'committed only'] as const)('publishes consecutive text blocks separately with durable keys (%s)', async mode => {
+    const f = fixture(), blocks = ['First', 'First', 'Last'].map(text => ({ type: 'text', text }))
+    f.drive('assistant', mode, turn => {
+      if (mode === 'stream') {
+        turn.stream({ type: 'start' })
+        for (const index of [0, 1]) turn.stream({ type: 'chunk', chunk: { type: 'block-end', index, block: blocks[index] } })
+        turn.stream({ type: 'chunk', chunk: { type: 'block-start', index: 2, blockType: 'reasoning' } })
+      }
+      const content = [...blocks.slice(0, 2), { type: 'reasoning', text: 'private' }, blocks[2]!]
+      turn.message(content); turn.message(content)
+    })
+    const input = await f.send(mode); await f.wait(() => !f.service.sessions.busy)
+    const replies = await f.replies(input.id)
+    expect(replies.map(item => item.text)).toEqual(['First', 'First', 'Last'])
+    expect(new Set(replies.map(item => item.source?.eventSeq)).size).toBe(1)
+    expect(replies[0]?.source?.eventSeq).toEqual(expect.any(Number))
+    expect(f.readSql('SELECT kind, segment_index FROM agent_studio_reply_segment ORDER BY segment_index'))
+      .toEqual([{ kind: 'progress', segment_index: 0 }, { kind: 'progress', segment_index: 1 }, { kind: 'final', segment_index: 3 }])
+  })
+
+  it('does not replay a rewritten prefix or publish an abandoned buffered segment', async () => {
+    const f = fixture(), text = 'Rewrite the prefix'
+    f.drive('assistant', text, turn => {
+      const end = (attemptId: string, index: number, text: string) => turn.stream({ type: 'chunk', attemptId,
+        chunk: { type: 'block-end', index, block: { type: 'text', text } } })
+      const thinking = (attemptId: string) => turn.stream({ type: 'chunk', attemptId, chunk: { type: 'block-start', index: 1, blockType: 'reasoning' } })
+      turn.stream({ type: 'start' }); end('attempt', 0, 'Already delivered'); thinking('attempt'); end('attempt', 2, 'Abandoned draft')
+      turn.stream({ type: 'end', outcome: { kind: 'abandoned' } }); turn.stream({ type: 'start', attemptId: 'retry' })
+      end('retry', 0, 'Rewritten prefix'); thinking('retry')
+      turn.message([{ type: 'text', text: 'Rewritten prefix' }, { type: 'reasoning', text: 'private' }, { type: 'text', text: 'Final' }])
+    })
+    const message = await f.send(text); await f.wait(() => !f.service.sessions.busy)
+    const replies = await f.replies(message.id)
+    expect(replies.map(item => item.text)).toEqual(['Already delivered', 'Final'])
+    expect(replies[0]?.source).toBeUndefined()
+  })
+
+  it.each([true, false])('suppresses dispatch text without retracting already delivered progress (reasoning first: %s)', async early => {
+    const f = fixture(), input = 'Dispatch this'
+    f.drive('assistant', input, turn => {
+      const blocks = [{ type: 'text', text: 'Prefix' }, { type: 'reasoning', text: 'private' }, { type: 'text', text: 'Dispatch narration' },
+        { type: 'tool-call', name: WORKER_DELEGATE }]
+      const chunk = (value: object) => turn.stream({ type: 'chunk', chunk: value })
+      turn.stream({ type: 'start' }); chunk({ type: 'block-end', index: 0, block: blocks[0] })
+      if (early) chunk({ type: 'block-start', index: 1, blockType: 'reasoning' })
+      chunk({ type: 'block-end', index: 2, block: blocks[2] }); chunk({ type: 'block-start', index: 3, blockType: 'tool-call' })
+      chunk({ type: 'tool-call-delta', index: 3, name: WORKER_DELEGATE.slice(0, 6) })
+      chunk({ type: 'tool-call-delta', index: 3, name: WORKER_DELEGATE.slice(6) }); chunk({ type: 'block-end', index: 3, block: blocks[3] })
+      turn.message(blocks)
+    })
+    const message = await f.send(input); await f.wait(() => !f.service.sessions.busy)
+    expect((await f.replies(message.id)).map(item => item.text)).toEqual(early ? ['Prefix'] : [])
+  })
+
+  it.each(['aborted', 'disposed', 'error'] as const)('publishes a terminal notice after progress only: %s', async cause => {
+    const f = fixture(), port = f.service.feishu; port.activate('offline', cutover)
+    f.drive('assistant', cause, turn => {
+      const progress = { type: 'text', text: 'Progress only' }
+      if (cause === 'error') turn.say(progress.text, true)
+      else {
+        turn.stream({ type: 'start' }); turn.stream({ type: 'chunk', chunk: { type: 'block-end', index: 0, block: progress } })
+        turn.stream({ type: 'chunk', chunk: { type: 'block-start', index: 1, blockType: 'reasoning' } })
+        if (cause === 'aborted') turn.message([progress, { type: 'reasoning', text: 'private' }])
+      }
+      if (cause === 'disposed') f.service.sessions.disposed(turn.agent)
+      else turn.end(cause)
+    })
+    const message = await f.send(cause); await f.wait(() => !f.service.sessions.busy)
+    const notice = cause === 'error' ? 'The Studio turn did not complete.' : '本轮处理已中断，请核查状态或重试。'
+    expect((await f.replies(message.id)).map(item => item.text)).toEqual(['Progress only', notice])
+    for (const [i, text] of [cause, 'Progress only', notice].entries()) {
+      const delivery = port.next('offline')!; expect(delivery.text).toBe(text); port.finish(delivery.id, `om_${i}`)
+    }
+    expect(port.next('offline')).toBeUndefined()
   })
 
   it.each(['aborted', 'disposed', 'shutdown', 'already answered'] as const)('publishes one interruption only for a silent uncontrolled turn: %s', async cause => {

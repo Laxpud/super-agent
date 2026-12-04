@@ -1,4 +1,10 @@
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
 import type { EventDispatcher } from '@larksuiteoapi/node-sdk'
+import { ManagedWorkerStore } from '../src/managed-worker/store.ts'
+import { StudioService } from '../src/studio/service.ts'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { feishuSourceScope, type FeishuBindingConfig } from '../src/studio/feishu-binding.ts'
 import { StudioFeishuSdk } from '../src/studio/feishu-sdk.ts'
@@ -33,7 +39,7 @@ vi.mock('@larksuiteoapi/node-sdk', async importOriginal => {
 
 const binding: FeishuBindingConfig = { appId: 'cli_0123456789abcdef', botOpenId: 'ou_robot', ownerOpenId: 'ou_owner', chatId: 'oc_private' }
 const scope = feishuSourceScope(binding)
-const cutover = 1_790_000_000_000
+const cutover = Date.now() - 60_000
 const receipt = (messageId: string, chatId = binding.chatId) => ({ code: 0, data: { message_id: messageId, chat_id: chatId } })
 const newSdk = () => new StudioFeishuSdk(binding.appId, 'mock-app-secret')
 const path = (config: HttpRequest) => new URL(config.url!).pathname
@@ -61,8 +67,43 @@ function track(start: (signal: AbortSignal) => Promise<void>) {
   return { stop, done }
 }
 
+const disposals: (() => void)[] = []
+function database() {
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), 'studio-feishu-runtime-'))
+  disposals.push(() => { if (realpathSync(dir) === dir) rmSync(dir, { recursive: true, force: true }) })
+  return join(dir, 'studio.sqlite')
+}
+
+/** 使用真正的宿主恢复、出箱和入站归属，只替换模型执行和 SDK 的网络边界。 */
+function host(file = database()) {
+  const domain = new ManagedWorkerStore(file), store = domain.studio
+  disposals.push(() => domain.close())
+  const stopping = new AbortController(), warn = vi.fn<(message: string) => void>()
+  const ctx = { on: () => () => {}, logger: { warn } } as unknown as Context
+  const service = new StudioService(ctx, domain, '.', { assistant: null, leader: null }, () => true, stopping.signal,
+    () => adapter.state, () => adapter.wake())
+  vi.spyOn(service.sessions, 'enqueue').mockImplementation(() => {})
+  const adapter: StudioFeishuConversation = new StudioFeishuConversation(newSdk(), binding, service.feishu, () => true, warn)
+  store.activateFeishu(scope, cutover)
+  const run = track(signal => adapter.run(AbortSignal.any([signal, stopping.signal])))
+  const part = vi.spyOn(store, 'recordFeishuDeliveryPart'), finish = vi.spyOn(store, 'finishFeishu')
+  return { store, adapter, service, warn, finish, part, file, ...run,
+    close: async () => { stopping.abort(); await run.done; domain.close() },
+    send: (requestId: string, text: string) => service.operations.send({ requestId, text, conversationId: ASSISTANT_CONVERSATION }, stopping.signal),
+    activeRows: () => store.listActiveFeishuReactions(store.feishuBindingGeneration(scope)!),
+    pendingRows: () => store.listPendingDeleteFeishuReactions(store.feishuBindingGeneration(scope)!),
+  }
+}
+
 function harness(queue: StudioFeishuDelivery[] = [], ready = () => true) {
+  // 纯传输用例用手工出箱，不需要真实消息或表情账本；分片/表情的持久化用例改用上面的 host。
+  const ledger: NonNullable<ReturnType<StudioFeishuPort['ledger']>> = {
+    feishuBindingGeneration: () => 1, findMessageByFeishuRemoteId: vi.fn(), message: vi.fn(), recordFeishuDeliveryPart: vi.fn(() => true),
+    listActiveFeishuReactions: () => [], listPendingDeleteFeishuReactions: () => [], upsertFeishuReaction: vi.fn(),
+    markFeishuReactionPendingDelete: vi.fn(), recordFeishuReactionAttempt: vi.fn(), removeFeishuReaction: vi.fn(),
+  }
   const port = {
+    ledger: () => ledger,
     activate: vi.fn<StudioFeishuPort['activate']>().mockReturnValue(cutover),
     receive: vi.fn<StudioFeishuPort['receive']>().mockResolvedValue(undefined),
     answer: vi.fn<StudioFeishuPort['answer']>().mockReturnValue(false),
@@ -75,8 +116,8 @@ function harness(queue: StudioFeishuDelivery[] = [], ready = () => true) {
   return { ...run, adapter, port, warn }
 }
 
-async function socket() {
-  await vi.waitFor(() => expect(network.socket).toHaveBeenCalled())
+async function socket(count = 1) {
+  await vi.waitFor(() => expect(network.socket.mock.calls.length).toBeGreaterThanOrEqual(count), { timeout: 3_000 })
   return network.socket.mock.lastCall![0]
 }
 
@@ -98,6 +139,7 @@ afterEach(async () => {
   const running = active.splice(0)
   for (const { stop } of running) stop.abort()
   await Promise.allSettled(running.map(({ done }) => done))
+  for (const dispose of disposals.splice(0).reverse()) dispose()
 })
 
 const invoke = ({ dispatcher }: MockSocket, wire: unknown) => dispatcher.invoke(wire, { needCheck: false }) as Promise<unknown>
@@ -107,50 +149,143 @@ describe('Studio Feishu official SDK channel', () => {
     const remote = channel === 'gui' ? 'om_gui' : 'om_input', endpoint = `/open-apis/im/v1/messages/${remote}/reactions`
     const pending = Promise.withResolvers<object>()
     installHttp(request => path(request) === endpoint ? pending.promise : receipt('om_gui'))
-    const { port } = harness(channel === 'gui' ? [{ id: 'gui', channel, kind: 'message', text: 'From GUI' }] : [])
-    port.processing.mockImplementation((_scope, id) => id === remote)
-    const ws = await socket(); ws.open()
-    if (channel === 'inbound') await invoke(ws, message())
-    await vi.waitFor(() => expect(writes().map(path)).toContain(endpoint))
-    expect(body(writes().find(request => path(request) === endpoint)!)).toEqual({ reaction_type: { emoji_type: FEISHU_PROCESSING_EMOJI } })
-    if (channel === 'gui') expect(port.finish).toHaveBeenCalledWith('gui', remote)
-    if (channel === 'inbound') { port.processing.mockReturnValue(false); port.onChange.mock.lastCall![0]() }
-    pending.resolve({ code: 0, data: { reaction_id: 'exact' } })
-    if (channel === 'gui') { await Promise.resolve(); port.processing.mockReturnValue(false); port.onChange.mock.lastCall![0]() }
-    await vi.waitFor(() => expect(writes().filter(req => req.method === 'delete').map(path)).toEqual([`${endpoint}/exact`]))
-    await invoke(ws, message({ message_id: 'om_quick' }))
-    expect(writes().filter(req => path(req).includes('/om_quick/reactions'))).toEqual([])
+    const f = host(), ws = await socket(); ws.open()
+    try {
+      if (channel === 'inbound') await invoke(ws, message())
+      else await f.send('gui', 'From GUI')
+      await vi.waitFor(() => expect(writes().map(path)).toContain(endpoint))
+      expect(body(writes().find(request => path(request) === endpoint)!)).toEqual({ reaction_type: { emoji_type: FEISHU_PROCESSING_EMOJI } })
+      const id = f.store.findMessageByFeishuRemoteId(remote)!.id
+      if (channel === 'inbound') f.store.finishMessage(id, 'completed')
+      pending.resolve({ code: 0, data: { reaction_id: 'exact' } })
+      if (channel === 'gui') {
+        await vi.waitFor(() => expect(f.activeRows()).toMatchObject([{ studioMessageId: id, remoteMessageId: remote, reactionId: 'exact' }]))
+        f.store.finishMessage(id, 'failed')
+      }
+      await vi.waitFor(() => expect(writes().filter(req => req.method === 'delete').map(path)).toEqual([`${endpoint}/exact`]))
+      expect(f.activeRows()).toEqual([]); expect(f.pendingRows()).toEqual([])
+      await invoke(ws, message({ message_id: 'om_quick', content: JSON.stringify({ text: '还有什么待我处理？' }) }))
+      expect(writes().filter(req => path(req).includes('/om_quick/reactions'))).toEqual([])
+    } finally { pending.resolve({ code: 0, data: { reaction_id: 'exact' } }) }
   })
 
-  it('drains an in-flight add on disconnect and deletes its late receipt before reconnecting', async () => {
-    const pending = Promise.withResolvers<object>(), { port, stop, done } = harness()
-    port.processing.mockReturnValue(true)
+  it.each(['queued', 'running'])('keeps a %s reaction across a disconnect, including a late add receipt', async status => {
+    const f = host(), pending = Promise.withResolvers<object>(), added = { code: 0, data: { reaction_id: 'late' } }
     installHttp(req => req.method === 'delete' ? { code: 0 } : pending.promise)
     const ws = await socket(); ws.open(); await invoke(ws, message())
+    const id = f.store.feishuInput(scope, 'om_input')!.id
     try {
       await vi.waitFor(() => expect(writes()).toHaveLength(1))
-      ws.disconnect(); stop.abort()
-    } finally { pending.resolve({ code: 0, data: { reaction_id: 'late' } }) }
-    await done
-    expect(writes().map(path)).toEqual(['/open-apis/im/v1/messages/om_input/reactions', '/open-apis/im/v1/messages/om_input/reactions/late'])
-    expect(network.socket).toHaveBeenCalledTimes(1)
+      if (status === 'running') {
+        f.store.startMessage(id, 'fixture-session'); pending.resolve(added)
+        await vi.waitFor(() => expect(f.activeRows()).toHaveLength(1))
+      }
+      ws.disconnect()
+      const reconnected = await socket(2); reconnected.open(); pending.resolve(added)
+      await vi.waitFor(() => expect(f.activeRows()).toMatchObject([{ studioMessageId: id, reactionId: 'late', state: 'active' }]))
+      await invoke(reconnected, message()); expect(writes()).toHaveLength(1)
+      f.store.finishMessage(id, 'completed')
+      await vi.waitFor(() => expect(writes().map(path)).toEqual(['/open-apis/im/v1/messages/om_input/reactions', '/open-apis/im/v1/messages/om_input/reactions/late']))
+    } finally { pending.resolve(added) }
   })
 
-  it.each(['add', 'delete'] as const)('disables only reactions when %s lacks permission, without retries or reconnects', async denied => {
-    const queue: StudioFeishuDelivery[] = [], { adapter, port, warn } = harness(queue)
+  it.each(['add', 'delete'] as const)('keeps %s permission degradation across WS reconnects but resets on settings reload', async denied => {
+    const f = host(), permission = vi.spyOn(f.service.feishu, 'reactionPermission')
     installHttp(req => !path(req).includes('/reactions') ? receipt('om_delivered') : req.method === 'delete' || denied === 'add'
       ? { code: 99991672, msg: 'Permission denied' } : { code: 0, data: { reaction_id: 'exact' } })
-    port.processing.mockReturnValue(true)
     const ws = await socket(); ws.open(); await invoke(ws, message())
-    await vi.waitFor(() => expect(writes()).toHaveLength(1))
-    if (denied === 'delete') { port.processing.mockReturnValue(false); port.onChange.mock.lastCall![0]() }
-    await vi.waitFor(() => expect(port.reactionPermission).toHaveBeenCalledWith(true))
-    port.processing.mockReturnValue(true); await invoke(ws, message({ message_id: 'om_second' }))
-    queue.push({ id: 'gui', kind: 'message', channel: 'gui', text: 'Still delivered' }); adapter.wake()
-    await vi.waitFor(() => expect(port.finish).toHaveBeenCalledWith('gui', 'om_delivered'))
-    expect(port.receive).toHaveBeenCalledTimes(2)
+    if (denied === 'delete') {
+      await vi.waitFor(() => expect(f.activeRows()).toHaveLength(1))
+      f.store.finishMessage(f.activeRows()[0]!.studioMessageId, 'completed')
+    }
+    await vi.waitFor(() => expect(permission).toHaveBeenCalledWith(true))
+    ws.disconnect(); const reconnected = await socket(2); reconnected.open()
+    await invoke(reconnected, message({ message_id: 'om_second' })); expect(f.store.feishuInput(scope, 'om_second')).toBeDefined()
+    await f.send('gui', 'Still delivered')
+    await vi.waitFor(() => expect(f.finish).toHaveBeenCalledWith(expect.anything(), 'om_delivered'))
     expect(writes().filter(req => path(req).includes('/reactions'))).toHaveLength(denied === 'add' ? 1 : 2)
-    expect(warn).toHaveBeenCalledTimes(1); expect(network.socket).toHaveBeenCalledTimes(1); expect(adapter.state).toBe('online')
+    expect(permission.mock.calls).toEqual([[false], [true]])
+    expect(f.warn.mock.calls.filter(([msg]) => msg.includes('missing reaction permission'))).toHaveLength(1)
+    expect(f.pendingRows()).toHaveLength(denied === 'delete' ? 1 : 0)
+    await f.close()
+    let serial = 0
+    installHttp(req => req.method === 'delete' ? { code: 0 } : path(req).endsWith('/reactions')
+      ? { code: 0, data: { reaction_id: 'restored' } } : receipt(`om_recovery${serial++}`))
+    const restored = host(f.file), fresh = await socket(3); fresh.open()
+    await invoke(fresh, message({ message_id: 'om_new' }))
+    await vi.waitFor(() => expect(restored.activeRows()).toMatchObject([{ remoteMessageId: 'om_new', reactionId: 'restored' }]))
+    expect(restored.pendingRows()).toEqual([])
+  })
+
+  it('recovers a persisted OnIt after the host interrupts its turn on startup', async () => {
+    const f = host(), removed = Promise.withResolvers<object>()
+    installHttp(req => req.method === 'delete' ? removed.promise : path(req).endsWith('/reactions')
+      ? { code: 0, data: { reaction_id: 'survives' } } : receipt('om_notice'))
+    const ws = await socket(); ws.open(); await invoke(ws, message())
+    await vi.waitFor(() => expect(f.activeRows()).toHaveLength(1))
+    const row = f.activeRows()[0]!
+    expect(row).toMatchObject({ bindingGeneration: 1, remoteMessageId: 'om_input', reactionId: 'survives', emoji: 'OnIt', attempts: 0 })
+    f.store.startMessage(row.studioMessageId, 'before-restart'); await f.close()
+    expect(writes().filter(req => req.method === 'delete')).toEqual([])
+    const restored = host(f.file)
+    expect(restored.activeRows()).toEqual([row]); expect(restored.store.feishuInput(scope, 'om_input')!.status).toBe('interrupted')
+    try {
+      ;(await socket(2)).open()
+      await vi.waitFor(() => expect(writes().filter(req => req.method === 'delete').map(path)).toEqual(['/open-apis/im/v1/messages/om_input/reactions/survives']))
+      expect(restored.pendingRows()).toMatchObject([{ reactionId: 'survives', state: 'pending_delete' }])
+    } finally { removed.resolve({ code: 0 }) }
+    await vi.waitFor(() => expect(restored.pendingRows()).toEqual([]))
+  })
+
+  it('retains the exact coordinate after timeout and continues delivering while its retry is in flight', async () => {
+    const f = host(), retry = Promise.withResolvers<object>(); let deletes = 0
+    installHttp(req => {
+      if (req.method === 'delete') { if (++deletes === 1) throw new Error('Request timed out'); return retry.promise }
+      return path(req).endsWith('/reactions') ? { code: 0, data: { reaction_id: 'exact' } } : receipt('om_other')
+    })
+    const ws = await socket(); ws.open(); await invoke(ws, message())
+    await vi.waitFor(() => expect(f.activeRows()).toHaveLength(1))
+    const id = f.activeRows()[0]!.studioMessageId
+    f.store.finishMessage(id, 'failed')
+    try {
+      await vi.waitFor(() => expect(deletes).toBe(2))
+      expect(f.pendingRows()).toMatchObject([{ studioMessageId: id, reactionId: 'exact', attempts: 1 }])
+      await f.send('other', 'Continue while REST is pending')
+      await vi.waitFor(() => expect(f.finish).toHaveBeenCalledWith(expect.anything(), 'om_other'))
+    } finally { retry.resolve({ code: 0 }) }
+    await vi.waitFor(() => expect(f.pendingRows()).toEqual([]))
+    expect(writes().filter(req => req.method === 'delete').map(path)).toEqual(Array(2).fill('/open-apis/im/v1/messages/om_input/reactions/exact'))
+  })
+
+  it('stops after three inconclusive deletes, retains the coordinate, and resumes only at the next reconciliation', async () => {
+    const f = host(); let deletes = 0
+    installHttp(req => {
+      if (req.method !== 'delete') return { code: 0, data: { reaction_id: 'keep' } }
+      if (++deletes <= 3) throw { response: { status: 404, data: { code: 231011, msg: 'invalid reaction_id' } } }
+      return { code: 0 }
+    })
+    const ws = await socket(); ws.open(); await invoke(ws, message())
+    await vi.waitFor(() => expect(f.activeRows()).toHaveLength(1))
+    f.store.finishMessage(f.activeRows()[0]!.studioMessageId, 'completed')
+    await vi.waitFor(() => expect(f.pendingRows()).toMatchObject([{ attempts: 3, state: 'pending_delete' }]), { timeout: 3_000 })
+    await invoke(ws, message({ message_id: 'om_another' }))
+    await vi.waitFor(() => expect(f.activeRows()).toHaveLength(1)); expect(deletes).toBe(3)
+    ws.disconnect(); (await socket(2)).open()
+    await vi.waitFor(() => expect(f.pendingRows()).toEqual([])); expect(deletes).toBe(4)
+  })
+
+  it.each([230110, 231003, 231005, 'reaction not found'])('removes a pending coordinate on explicit Feishu not-found: %s', async reason => {
+    const f = host()
+    installHttp(req => {
+      if (req.method !== 'delete') return { code: 0, data: { reaction_id: 'gone' } }
+      if (typeof reason === 'number') throw { response: { status: 400, data: { code: reason } } }
+      return { code: 1, msg: reason }
+    })
+    const ws = await socket(); ws.open(); await invoke(ws, message())
+    await vi.waitFor(() => expect(f.activeRows()).toHaveLength(1))
+    f.store.finishMessage(f.activeRows()[0]!.studioMessageId, 'completed')
+    await vi.waitFor(() => expect(writes().filter(req => req.method === 'delete')).toHaveLength(1))
+    expect(f.pendingRows()).toEqual([]); expect(f.activeRows()).toEqual([])
   })
 
   it.each([99991679, 230027, '403', 'scope', 'network'])('classifies reaction REST failure %s without throwing', async reason => {
@@ -285,6 +420,38 @@ describe('Studio Feishu official SDK channel', () => {
     expect(parts[0]?.startsWith(paragraph)).toBe(true)
     expect(parts[0]?.endsWith('\n')).toBe(true)
     expect(parts.join('')).toBe(text)
+  })
+
+  it.each(['complete', 'partial'])('persists each acknowledged part before the next send, preserving the primary anchor on %s delivery', async outcome => {
+    const f = host(), second = Promise.withResolvers<object>(); let parts = 0
+    installHttp(req => {
+      if (req.method === 'delete') return { code: 0 }
+      if (path(req).endsWith('/reactions')) return { code: 0, data: { reaction_id: 'on-first' } }
+      if (path(req).endsWith('/reply')) return receipt('om_followup')
+      return ++parts === 1 ? receipt('om_part0') : second.promise
+    })
+    const ws = await socket(); ws.open(); const input = await f.send('long', '字'.repeat(10_000))
+    try {
+      await vi.waitFor(() => expect(parts).toBe(2))
+      expect(f.store.findMessageByFeishuRemoteId('om_part0')?.id).toBe(input.id)
+      expect(f.part.mock.calls).toEqual([[expect.any(String), 0, 'om_part0']])
+      expect(f.finish).not.toHaveBeenCalled()
+    } finally { second.resolve(outcome === 'complete' ? receipt('om_part1') : { code: 123 }) }
+    const outboxId = f.part.mock.calls[0]![0]
+    await vi.waitFor(() => expect(f.finish.mock.calls).toEqual([[outboxId, outcome === 'complete' ? 'om_part0' : undefined]]))
+    expect(f.activeRows()).toMatchObject([{ remoteMessageId: 'om_part0', studioMessageId: input.id }])
+    if (outcome === 'complete') {
+      expect(f.part.mock.calls).toEqual([[outboxId, 0, 'om_part0'], [outboxId, 1, 'om_part1']])
+      expect(f.store.findMessageByFeishuRemoteId('om_part1')?.id).toBe(input.id)
+      await invoke(ws, message({ parent_id: 'om_part1', root_id: 'om_part1' }))
+      expect(f.store.feishuInput(scope, 'om_input')).toMatchObject({ topicId: input.id, replyTo: input.id })
+    } else {
+      expect(f.store.findMessageByFeishuRemoteId('om_part1')).toBeUndefined()
+      expect(f.store.nextFeishu(scope)).toBeUndefined()
+    }
+    f.store.addReply(input.id, 'Reply on the primary coordinate'); f.adapter.wake()
+    await vi.waitFor(() => expect(writes().map(path)).toContain('/open-apis/im/v1/messages/om_part0/reply'))
+    expect(parts).toBe(2)
   })
 
   it('keeps long fenced examples literal on every card and leaves partial sends unconfirmed', async () => {

@@ -1,4 +1,5 @@
 /** Assistant 和 Leader 从当前已认证的用户原文登记任务，Worker 只处理指定执行轮次。 */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { freezeMessage, MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
@@ -75,35 +76,48 @@ export function createStudioSession(ctx: Context, id: SessionId, preset: string,
 
 export interface OwnerRequest { sourceMessageId: string; sourceRequestId: string; requestText: string }
 
-// 桥接调用没有原生事件；增量索引已结束轮次的调用 ID，避免把旧原生调用的重放误认作新桥接调用。
-const previousCalls = new WeakMap<Agent['session'], { end: number; ids: Set<string> }>()
-function historicalCall(session: Agent['session'], before: number, callId: string): boolean {
-  const index = previousCalls.get(session) ?? { end: 0, ids: new Set<string>() }
+// 原生 followup 的异步子调用可携带宿主原始请求；不同轮的迟到回调不会随当前 Session 漂移。
+const ownerContext = new AsyncLocalStorage<{ agent: Agent; requestId: string }>()
+export function withStudioOwnerContext(agent: Agent, requestId: string, submit: () => void): void {
+  ownerContext.run({ agent, requestId }, submit)
+}
+
+// 无日志桥接没有可重读的 tool/call；在 Session 实例存活期内消费一次，并增量排除历史原生调用。
+const previousCalls = new WeakMap<Agent['session'], { end: number; previousTurn: boolean; ids: Set<string> }>()
+function claimBridgeCall(agent: Agent, before: number, callId: string, input: OwnerRequest): boolean {
+  const { session } = agent, scope = ownerContext.getStore()
+  const index = previousCalls.get(session) ?? { end: 0, previousTurn: false, ids: new Set<string>() }
+  const first = Math.max(session.firstLiveSeq, session.inheritedEventCount)
+  if (index.end < first) { index.end = first; index.previousTurn = true }
   for (; index.end < before; index.end++) {
     const event = session.eventAt(SessionSeq(index.end))
     if (event?.type === 'tool/call') index.ids.add(event.data.callId)
+    if (!event || event.type === 'turn/start' || event.type === 'turn/end') index.previousTurn = true
   }
   previousCalls.set(session, index)
-  return index.ids.has(callId)
+  if (index.ids.has(callId)) return false
+  index.ids.add(callId)
+  // 脱离异步上下文的首次调用仅能证明属于无前序轮次的 Session。后续轮必须有宿主上下文或原生事件。
+  return scope ? scope.agent === agent && scope.requestId === input.sourceRequestId : !index.previousTurn
 }
 
 /**
  * 从当前未结束的活跃轮次中提取唯一真实的所有者输入，防止历史消息、转述或模型上下文冒充任务授权。
  * 若事件流中存在同 callId 的 `tool/call`（原生 DSH 执行路径），校验其工具名、出现顺序与所属轮次；
- * 若外部 MCP 桥接（如 `dsh-agy-link`）直接调用 `tools.execute()` 而未写入 `tool/call`，则退化为校验当前未结束轮次内的唯一所有者消息，仍由宿主 `matchesOwnerRequest()` 绑定当前在途请求。
+ * 外部桥接未写 `tool/call` 时，只接受可归属的首次调用，仍由宿主 `matchesOwnerRequest()` 核对在途请求。
  */
 export function ownerRequest(agent: Agent, callId: string, toolName: string): OwnerRequest | undefined {
   const session = agent.session
   if (!callId.trim() || session.header.origin === 'subagent' || agent.inbox.nextStep.length || agent.inbox.nextTurn.length) return
   let nativeCalls = false, callTurn: number | undefined
   let input: OwnerRequest | undefined
-  const first = Math.max(session.inheritedEventCount, session.firstLiveSeq, session.seq - 256)
+  const first = Math.max(session.inheritedEventCount, session.firstLiveSeq)
   for (let offset = session.seq - 1; offset >= first; offset--) {
     const event = session.eventAt(SessionSeq(offset))
     if (!event || event.type === 'turn/end') return
     if (event.type === 'turn/start') {
       if (nativeCalls) return event.data.turn === callTurn ? input : undefined
-      return input && !historicalCall(session, offset, callId) ? input : undefined
+      return input && claimBridgeCall(agent, offset, callId, input) ? input : undefined
     }
     if (event.type === 'tool/result' && event.data.message.toolCallId === callId) return
     if (event.type === 'tool/call') {
@@ -146,13 +160,20 @@ export class StudioAssistant {
 
   constructor(private readonly ctx: Context, private readonly store: ManagedWorkerStore, private readonly sessions: StudioSessions,
     private readonly models: WorkerModelPolicy, private readonly ready: (agent: Agent, role: StudioRole) => boolean,
-    private readonly cwd: string) {}
+    private readonly cwd: string, private readonly updateRepoPath?: string) {}
+
+  canPresentSelfUpdate(agent: Agent, role: StudioRole): boolean {
+    return role === 'assistant' || role === 'leader' && !!this.updateRepoPath
+      && this.store.projects.currentLeader(agent.id)?.workspacePath === this.updateRepoPath
+  }
 
   private systemPrompt(agent: Agent, role: StudioRole): string {
     if (role === 'worker') return prompts.worker
     const project = role === 'leader' ? this.sessions.activeLeader(agent) : undefined
-    return `${prompts[role]}
-Only when the owner explicitly instructs you to update Agent Studio itself, use ${PREPARE_SELF_UPDATE} instead of delegating or running commands. A Leader must be bound to the registered Studio source. Questions such as “现在可以自举更新了吗” or “怎么实现的” are not update instructions; answer them without starting a precheck.
+    const updateHint = this.canPresentSelfUpdate(agent, role)
+      ? `Only when the owner explicitly instructs you to update Agent Studio itself, use ${PREPARE_SELF_UPDATE} instead of delegating or running commands. Questions such as “现在可以自举更新了吗” or “怎么实现的” are not update instructions; answer them without starting a precheck.`
+      : 'This project is not authorized to prepare a Studio self-update.'
+    return `${prompts[role]}\n${updateHint}
 Even on ACP routes with local tools, change Studio source through the explicit project workflow. Never silently edit code and deploy to the running profile; switch versions only through the owner's update confirmation.\n\n${studioPromptContext(this.store, project)}`
   }
 
@@ -177,7 +198,7 @@ Even on ACP routes with local tools, change Studio source through the explicit p
         }))
         return () => { for (const dispose of disposers.reverse()) dispose() }
       }
-      disposers.push(agent.ctx.tools.register({ name: PREPARE_SELF_UPDATE,
+      if (this.canPresentSelfUpdate(agent, role)) disposers.push(agent.ctx.tools.register({ name: PREPARE_SELF_UPDATE,
         description: 'Prepare an explicitly requested Agent Studio self-update. Returns a precheck receipt; switching versions requires separate owner approval.',
         parameters: z.toJSONSchema(noArgs), output: receipt,
         execute: async (args, exec) => {
@@ -188,7 +209,9 @@ Even on ACP routes with local tools, change Studio source through the explicit p
             throw new StudioError('EXPECTED_EXACT_OWNER_REQUEST', 'Studio self-update requires the exact current owner request.')
           }
           // 明显的询问只能否决本次模型调用，不能靠关键词发起预检；其他自然语言意图由模型判断。
-          if (/[?？]|吗|怎么|如何|是否|能否|^(?:how|what|why|can|could|is)\b/iu.test(raw.requestText.trim())) {
+          // 独立主句之后的「完成后告诉我如何…」只是结果说明要求，不把它当成主句的问号。
+          const mainClause = raw.requestText.trim().split(/[，,；;。]\s*(?:完成|结束|执行|更新)(?:之)?后[，,\s]*(?:请)?(?:告诉|说明|解释|告知)/u, 1)[0]!
+          if (/[?？]|吗|怎么|如何|是否|能否|^(?:how|what|why|can|could|is)\b/iu.test(mainClause)) {
             throw new StudioError('STUDIO_UPDATE_NOT_REQUESTED', 'Answer the question without starting a Studio update.')
           }
           return { text: this.sessions.prepareSelfUpdate(agent, role, raw) }

@@ -8,6 +8,8 @@ import { STUDIO_TASK_STATUSES, type StudioPreference, type StudioProjectArchive,
 import type { ConfigurationSnapshot } from '../src/studio/settings-protocol.ts'
 import { apply } from '../src/studio-web/index.tsx'
 import { STUDIO_WEB_BUILD_ID } from '../src/studio-web/api.ts'
+import { subscribeStudioEvents } from '../src/studio-web/events.ts'
+import { createQuery } from '../src/studio-web/query.ts'
 import { SELF_UPDATE_CHOICES, STUDIO_HEALTH, type StudioSelfUpdateRecord } from '../src/studio/protocol.ts'
 import { en, NS, zh, type T } from '../src/studio-web/locales.ts'
 
@@ -137,24 +139,35 @@ it('adds a localized Agent Studio entry, shares state with its pending-only badg
   }
 })
 
+const studioUpdate = { kind: 'update', scope: 'studio' } as const
+function eventStream() {
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  return {
+    open: () => new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller } }), { headers: { 'content-type': 'text/event-stream' } }),
+    close: () => stream.close(),
+    frame: (event: object) => act(async () => {
+      for (const part of [': keepalive\r\n\r\nda', `ta: ${JSON.stringify(event)}\r\n`, '\r\n']) stream.enqueue(new TextEncoder().encode(part))
+    }),
+  }
+}
+
 it('refreshes state and timeline on fragmented SSE frames and limits live work to this topic and the latest page', async () => {
   const owner = message('wip', 'Check this', { status: 'queued' })
-  let stream!: ReadableStreamDefaultController<Uint8Array>, signal!: AbortSignal, include = true
+  const events = eventStream()
+  let signal!: AbortSignal, include = true
   const app = server(({ op }) => op === 'timeline' ? { items: include ? [owner] : [], next: 42 } : undefined, init => {
     expect(init.credentials).toBe('same-origin')
     expect(new Headers(init.headers).get(STUDIO_HEADER)).toBe('1')
     expect(new Headers(init.headers).get('accept')).toBe('text/event-stream')
     signal = init.signal!
-    return new Response(new ReadableStream({ start(controller) { stream = controller } }), { headers: { 'content-type': 'text/event-stream' } })
+    return events.open()
   })
-  const frame = async (event: object) => act(async () => {
-    for (const part of [': keepalive\r\n\r\nda', `ta: ${JSON.stringify(event)}\r\n`, '\r\n']) stream.enqueue(new TextEncoder().encode(part))
-  })
+  const { frame } = events
   const panel = await render(slots().main)
   const working = () => node('.as-working', panel).textContent
   expect(working()).toContain(en['work.queued'])
   owner.status = 'running'
-  const update = { kind: 'update', scope: 'studio' }
+  const update = studioUpdate
   await frame(update)
   expect(working()).toContain(en['work.thinking'])
   for (const op of ['state', 'timeline']) expect(app.requests.filter(req => req.op === op)).toHaveLength(2)
@@ -167,6 +180,94 @@ it('refreshes state and timeline on fragmented SSE frames and limits live work t
   const mounted = roots.pop()!
   act(() => mounted.root.unmount()); mounted.host.remove()
   expect(signal.aborted).toBe(true)
+})
+
+it('rereads snapshots on reconnect without a data frame and cancels a pending reconnect on unmount', async () => {
+  vi.useFakeTimers()
+  const events = eventStream(), connect = vi.fn(events.open)
+  let text = 'Before disconnect'
+  const app = server(({ op }) => op === 'timeline' ? { items: [message('latest', text)] } : undefined, connect)
+  const panel = await render(slots().main)
+  expect(node('[data-message-id="latest"]', panel).textContent).toContain(text)
+  await act(async () => { events.close() })
+  text = 'Completed while disconnected'
+  app.state.pendingCount = 1
+  await act(async () => { await vi.advanceTimersByTimeAsync(499) })
+  expect(panel.textContent).not.toContain(text)
+  await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+  expect(connect).toHaveBeenCalledTimes(2)
+  expect(node('[data-message-id="latest"]', panel).textContent).toContain(text)
+  expect(node('.as-nav .as-count', panel).textContent).toBe('1')
+  for (const op of ['state', 'timeline']) expect(app.requests.filter(request => request.op === op)).toHaveLength(2)
+
+  await act(async () => { events.close() })
+  const mounted = roots.pop()!
+  await act(async () => { mounted.root.unmount(); mounted.host.remove() })
+  expect(vi.getTimerCount()).toBe(0)
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(connect).toHaveBeenCalledTimes(2)
+})
+
+it.each([401, 403])('does not retry the event stream after HTTP %i', async status => {
+  vi.useFakeTimers()
+  const fetch = vi.fn(async () => new Response(null, { status })), notify = vi.fn()
+  vi.stubGlobal('fetch', fetch)
+  const stop = subscribeStudioEvents(notify)
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(fetch).toHaveBeenCalledTimes(1)
+  expect(notify).not.toHaveBeenCalled()
+  expect(vi.getTimerCount()).toBe(0)
+  stop()
+})
+
+it('publishes each completed snapshot during a reload burst, coalesces trailing reads, and never rolls back a write receipt', async () => {
+  const reads: ReturnType<typeof deferred<number>>[] = []
+  const query = createQuery(() => { const read = deferred<number>(); reads.push(read); return read.promise })
+  const seen: number[] = []
+  const stop = query.subscribe(() => seen.push(query.getSnapshot().data!))
+  for (let i = 0; i < 3; i++) {
+    for (let burst = 0; burst < 20; burst++) query.reload()
+    expect(reads).toHaveLength(i + 1)
+    const read = reads[i]!
+    read.resolve(i); await read.promise
+    expect(seen.at(-1)).toBe(i)
+    expect(reads).toHaveLength(i + 2)
+  }
+  query.reconcile(() => 10)
+  reads[3]!.resolve(3); await reads[3]!.promise
+  expect(seen).toEqual([0, 1, 2, 10])
+  reads[4]!.resolve(11); await reads[4]!.promise
+  expect(seen).toEqual([0, 1, 2, 10, 11])
+  expect(reads).toHaveLength(5)
+  stop()
+})
+
+it.each([true, false])('keeps one working row through progress, then falls back to queued until both requests end (activeMessage=%s)', async withActive => {
+  vi.useFakeTimers()
+  const events = eventStream()
+  const running = message('first', 'Execute', { status: 'running' }), queued = message('second', 'Follow up', { status: 'queued' })
+  const items = [running, queued]
+  const active = () => running.status === 'running' ? { id: running.id, status: running.status }
+    : queued.status === 'queued' ? { id: queued.id, status: queued.status } : null
+  server(({ op }) => op === 'timeline' ? { items, ...(withActive && { activeMessage: active() }) } : undefined, events.open)
+  const panel = await render(slots().main)
+  const working = () => node('.as-working:not([aria-hidden])', panel)
+  expect(working().textContent).toContain(en['work.thinking'])
+  const activity = { kind: 'activity', conversationId: 'assistant', phase: 'responding' }
+  await events.frame({ ...activity, messageId: running.id })
+  await events.frame({ ...activity, messageId: queued.id, phase: 'thinking' })
+  expect(working().textContent).toContain(en['work.responding'])
+  items.push(message('progress', 'Partial result', { role: 'assistant', channel: 'studio' }))
+  await events.frame(studioUpdate)
+  expect(node('[data-message-id="progress"]', panel).textContent).toContain('Partial result')
+  expect(panel.querySelectorAll('.as-working')).toHaveLength(1)
+  expect(working().textContent).toContain(en['work.responding'])
+  running.status = 'completed'; await events.frame(studioUpdate)
+  expect(working().textContent).toContain(en['work.queued'])
+  queued.status = 'interrupted'; await events.frame(studioUpdate)
+  expect(panel.querySelector('.as-working:not([aria-hidden])')).toBeNull()
+  await act(async () => { await vi.advanceTimersByTimeAsync(160) })
+  expect(panel.querySelector('.as-working')).toBeNull()
 })
 
 it('opens an older quote directly, keeps topic replies off the main timeline, and routes replies separately from quotes', async () => {
@@ -220,7 +321,7 @@ it('places pending cards once at their anchors or above the composer and refresh
   let question: StudioPending = { ...decision, id: 'unit', title: 'Which unit?', kind: 'question', options: [], acceptsText: true }
   let update: StudioPending = { ...decision, id: 'self-update', title: 'Switch release?', messageId: undefined }
   const app = server(({ op, input }) => {
-    if (op === 'timeline') return { items: [owner, notice], pending: [decision, question, ...(update.state === 'pending' ? [update] : [])] }
+    if (op === 'timeline') return { items: [owner, notice], pending: [decision, question, update] }
     if (op === 'pending') return { items: [confirmation, update, question, decision] }
     if (op === 'answer') {
       app.state.pendingCount--
@@ -259,6 +360,29 @@ it('places pending cards once at their anchors or above the composer and refresh
   await click(count().closest('button')!)
   expect(node(`[data-pending-id="${confirmation.id}"]`).textContent).toContain('Project A')
   expect(node('[data-pending-id="self-update"]').textContent).toContain('Assistant')
+})
+
+it.each(['notice', 'source'] as const)('retains a resolved self-update confirmation at its %s anchor with the decision channel', async anchor => {
+  const events = eventStream(), owner = message('request-update', 'Prepare update')
+  const id = `self-update:${updateId}`, notice = message(id, 'Update notice', { role: 'assistant', channel: 'studio' })
+  const after = message('later', 'Later message')
+  const items = anchor === 'notice' ? [owner, notice, after] : [owner, after]
+  let confirmationCard: StudioPending = { ...confirmation, id, title: 'Install candidate build?', conversationId: owner.conversationId,
+    messageId: owner.id, options: [...SELF_UPDATE_CHOICES] }
+  server(({ op }) => op === 'timeline' ? { items, pending: [confirmationCard] } : undefined, events.open)
+  const panel = await render(slots().main)
+  const atAnchor = anchor === 'notice' ? `[data-message-id="${id}"] [data-pending-id="${id}"]` : `[data-message-id="${owner.id}"] + [data-pending-id="${id}"]`
+  const card = node(atAnchor, panel)
+  expect(button(SELF_UPDATE_CHOICES[0], card).disabled).toBe(false)
+  const answer = SELF_UPDATE_CHOICES[anchor === 'notice' ? 0 : 1], answeredBy = anchor === 'notice' ? 'feishu' : 'gui'
+  confirmationCard = { ...confirmationCard, state: 'resolved', answer, answeredBy }
+  await events.frame(studioUpdate)
+  expect(node(atAnchor, panel)).toBe(card)
+  expect(panel.querySelectorAll(`[data-pending-id="${id}"]`)).toHaveLength(1)
+  expect(card.textContent).toContain(en['pendingState.resolved'])
+  expect(card.textContent).toContain(answer)
+  expect(card.textContent).toContain(en[`answerFrom.${answeredBy}`])
+  expect(Array.from(card.querySelectorAll('button'), el => el.textContent)).toEqual([en.source])
 })
 
 it('keeps all three avatar roles left-aligned, renders only Feishu attribution and preserves literal owner input', async () => {
@@ -361,6 +485,28 @@ it('searches Session history read-only and opens the precise source event withou
   expect(document.body.textContent).toContain(en['role.draft-worker'])
   expect(document.body.textContent).toContain(en.legacyReadOnly)
   expect(app.requests.some(request => request.op === 'send')).toBe(false)
+})
+
+it.each([undefined, 42])('refreshes a Feishu decision on the current standalone pending page without polling (before=%s)', async before => {
+  vi.useFakeTimers()
+  const events = eventStream(), oldItem = { ...confirmation, id: 'older-approval' }
+  let item = before === undefined ? confirmation : oldItem
+  const app = server(({ op, input }) => {
+    if (op === 'pending') return { items: [input.before === before ? item : confirmation], next: input.before === undefined ? 42 : undefined }
+  }, events.open)
+  const panel = await render(slots().main)
+  await click(en.pending, panel)
+  if (before !== undefined) await click(en.olderItems, panel)
+  const card = node(`[data-pending-id="${item.id}"]`, panel)
+  expect(button('Approve', card).disabled).toBe(false)
+  const reads = () => app.requests.filter(request => request.op === 'pending').map(request => request.input.before)
+  const previousReads = reads()
+  item = { ...item, state: 'resolved', answer: 'Decline', answeredBy: 'feishu' }
+  await events.frame({ ...studioUpdate, conversationId: item.conversationId })
+  expect(reads()).toEqual([...previousReads, before])
+  expect(card.textContent).toContain(en['pendingState.resolved'])
+  expect(card.textContent).toContain(en['answerFrom.feishu'])
+  expect(Array.from(card.querySelectorAll('button'), el => el.textContent)).toEqual([en.source])
 })
 
 it('opens a pending item’s context, serializes explicit answers, and keeps text after a rejection', async () => {

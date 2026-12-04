@@ -57,6 +57,15 @@ function reactionFailure(error: unknown): ReactionFailure {
   return { ok: false, permissionDenied }
 }
 
+/** 只把删除接口明确报告的目标消失视为成功；通用 404、无权访问或坐标无效都不足以丢弃本地记录。 */
+function deletionFailure(error: unknown) {
+  const failure = reactionFailure(error)
+  const value = object(error), body = object(object(value.response).data ?? value)
+  const notFound = !failure.permissionDenied && ([230110, 231003, 231005].includes(Number(body.code))
+    || (typeof body.msg === 'string' && /^(?:the )?(?:reaction|message) (?:is not found|not found|does not exist|has been deleted)\.?$/iu.test(body.msg)))
+  return { ...failure, notFound }
+}
+
 export interface StudioFeishuCardResponse {
   toast: { type: 'success' | 'warning'; content: string }
 }
@@ -228,15 +237,15 @@ export class StudioFeishuSdk {
     } catch (error) { return reactionFailure(error) }
   }
 
-  async deleteReaction(messageId: string, reactionId: string, signal: AbortSignal): Promise<{ ok: boolean; permissionDenied: boolean }> {
+  async deleteReaction(messageId: string, reactionId: string, signal: AbortSignal): Promise<{ ok: boolean; permissionDenied: boolean; notFound?: boolean }> {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
     if (!messageIdPattern.test(messageId) || !reactionId || deadline.aborted) return { ok: false, permissionDenied: false }
     try {
       const result = await this.#restSignal.run(deadline, () => this.#client.im.v1.messageReaction.delete({
         path: { message_id: messageId, reaction_id: reactionId },
       }))
-      return result?.code === 0 ? { ok: true, permissionDenied: false } : reactionFailure(result)
-    } catch (error) { return reactionFailure(error) }
+      return result?.code === 0 ? { ok: true, permissionDenied: false } : deletionFailure(result)
+    } catch (error) { return deletionFailure(error) }
   }
 
   /** 更新已绑定的原卡片。此 API 不返回新消息 ID，仅用业务状态码确认成功。 */

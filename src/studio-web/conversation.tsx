@@ -1,6 +1,6 @@
 /** 主时间线、独立话题和跨分页的原消息入口。 */
 import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
-import { ASSISTANT_CONVERSATION, STUDIO_TEXT_LIMIT, type StudioActivity, type StudioMessage, type StudioPending } from '../studio/protocol.ts'
+import { ASSISTANT_CONVERSATION, STUDIO_TEXT_LIMIT, type StudioActivity, type StudioMessage, type StudioPending, type StudioResult } from '../studio/protocol.ts'
 import { Markdown } from './markdown.tsx'
 import { PendingCard } from './pending.tsx'
 import { addressKey, reference, snippet, type Address } from './drafts.ts'
@@ -144,7 +144,7 @@ function TopicRoot({ conversationId, topicId, readOnly }: Required<Address> & { 
   </section>
 }
 
-/** 确认通知优先占据自己的消息位置；问题挂在来源下，未在本页的活跃待办留在输入框之前。 */
+/** 本页锚点保留待办及其决定：优先替换通知正文，否则挂在来源消息下。只有仍待处理的无锚点项留在输入框之前。 */
 function TimelineItems({ items, pending = [], refresh, readOnly, inTopic }: {
   items: StudioMessage[]; pending?: StudioPending[]; refresh: () => void; readOnly: boolean; inTopic: boolean
 }) {
@@ -189,6 +189,13 @@ function Working({ phase, role }: { phase?: StudioActivity['phase'] | 'queued'; 
   </div>
 }
 
+/** 宿主能定位页外的活跃请求；旧宿主未提供该字段时，同样优先展示运行中而非刚排队的请求。 */
+function activeWork(page?: StudioResult<'timeline'>) {
+  if (page?.activeMessage !== undefined) return page.activeMessage
+  return page?.items.findLast(item => item.role === 'user' && item.status === 'running')
+    ?? page?.items.findLast(item => item.role === 'user' && item.status === 'queued')
+}
+
 /** 旧页固定在服务端游标上，但和最新页一样刷新卡片状态。原消息按 id 读取，不逐页遍历。 */
 export function Conversation({ view }: { view: ChatView }) {
   const { t, call, state, open, observe } = useStudio()
@@ -200,13 +207,14 @@ export function Conversation({ view }: { view: ChatView }) {
   useEffect(() => observe(event => {
     if (event.conversationId !== undefined && event.conversationId !== conversationId) return
     if (event.kind === 'update') query.reload()
-    else if (before === undefined && topicId === event.topicId) setActivity({ signal: event, snapshot: query.getSnapshot().data })
+    else if (before === undefined && topicId === event.topicId) {
+      const snapshot = query.getSnapshot().data, current = activeWork(snapshot)
+      // 工作阶段只细化当前请求；快照尚无活跃项时只接受未知消息，不让已结束的请求重新出现。
+      if (current ? current.id === event.messageId : !snapshot?.items.some(item => item.id === event.messageId)) setActivity({ signal: event, snapshot })
+    }
   }), [observe, conversationId, topicId, before, query])
-  const { items = [], activeMessage } = result.data ?? {}
-  const known = activity && items.find(item => item.id === activity.signal.messageId)
-  const live = (status: StudioMessage['status']) => status === 'running' || status === 'queued'
-  const current = activeMessage ?? items.findLast(item => item.role === 'user' && live(item.status))
-  const phase = activity && (known ? live(known.status) : current?.id === activity.signal.messageId || activity.snapshot === result.data)
+  const current = activeWork(result.data)
+  const phase = activity && (current ? current.id === activity.signal.messageId : activity.snapshot === result.data)
     ? activity.signal.phase : current?.status === 'running' ? 'thinking' : current?.status === 'queued' ? 'queued' : undefined
   const role = conversationId === ASSISTANT_CONVERSATION ? 'assistant' : 'leader'
   const next = nextPage(cursors, result.data?.next)

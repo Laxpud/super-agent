@@ -432,6 +432,105 @@ it('renders an expired card directly if its initial send was never claimed', () 
   expect(store.nextFeishu('one')).toBeUndefined()
 })
 
+it('mirrors only the Host interruption notice for a direct Leader conversation', () => {
+  store.activateFeishu('one', 1)
+  const input = gui('direct leader', { conversationId: 'project' }).message
+  store.startMessage(input.id, 'leader'); store.publishSegments(input.id, 'step:1', [{ index: 0, text: 'Private progress', kind: 'progress' }])
+  store.interruptTurn(input.id, true); store.interruptTurn(input.id, true)
+  const notice = store.nextFeishu('one')!
+  expect(notice).toMatchObject({ text: '本轮处理已中断，请核查状态或重试。' }); expect(notice.parentId).toBeUndefined()
+  expect(store.nextFeishu('one')).toBeUndefined()
+})
+
+it('persists segment keys through a hard restart and notifies only uncontrolled unfinished conversations once', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'studio-segment-recovery-')), path = join(directory, 'state.sqlite')
+  let domain = new ManagedWorkerStore(path)
+  try {
+    store = domain.studio; store.activateFeishu('scope', 1)
+    const progress = feishu('scope', 'remote-progress', 2).message, final = feishu('scope', 'remote-final', 3).message
+    const stopped = feishu('scope', 'remote-stopped', 4).message, control = feishu('scope', 'remote-control', 5).message
+    store.finishMessage(control.id, 'completed'); store.recordRouteControl(stopped.id, control.id, 'stop')
+    for (const item of [progress, final, stopped]) {
+      store.startMessage(item.id, 'native')
+      store.publishSegments(item.id, 'step:1', [{ index: 0, text: 'Part 1', kind: 'progress' }])
+    }
+    store.addReply(final.id, 'Final')
+    domain.close(); domain = new ManagedWorkerStore(path); store = domain.studio
+    store.recover()
+    expect(store.messages(assistant).items.filter(item => item.text === '本轮处理已中断，请核查状态或重试。').map(item => item.replyTo)).toEqual([progress.id])
+    const notices: string[] = []
+    for (let item; (item = store.nextFeishu('scope'));) {
+      if (item.text?.includes('本轮处理已中断')) notices.push(item.parentId!)
+      store.finishFeishu(item.id, `out-${item.id}`)
+    }
+    expect(notices).toEqual(['remote-progress'])
+    store.publishSegments(progress.id, 'step:1', [{ index: 0, text: 'New prefix after replay', kind: 'progress' }])
+    expect(store.nextFeishu('scope')).toBeUndefined()
+    expect(store.messages(assistant).items.some(item => item.text === 'New prefix after replay')).toBe(false)
+    using db = new DatabaseSync(path, { readOnly: true }); expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 2 })
+  } finally { domain.close(); rmSync(directory, { recursive: true, force: true }) }
+})
+
+it('keeps a real replacement final at a reused progress index exactly once across Store instances', () => {
+  const input = gui('rewrite').message; store.startMessage(input.id, 'native')
+  const segment = [{ index: 0, text: 'Old progress', kind: 'progress' as const }]
+  store.publishSegments(input.id, 'step:1', segment)
+  store = new StudioStore(db, assertActive)
+  store.publishSegments(input.id, 'step:1', [{ ...segment[0]!, text: 'Replayed progress' }])
+  const final = [{ index: 0, text: 'Actual final', kind: 'final' as const }]
+  store.publishSegments(input.id, 'step:1', final, { sessionId: 'native', eventSeq: 12 })
+  store.publishSegments(input.id, 'step:1', final, { sessionId: 'native', eventSeq: 12 })
+  store.failTurn(input.id, 'Late error')
+  const replies = store.messages(assistant).items.filter(message => message.replyTo === input.id)
+  expect(replies.map(message => message.text)).toEqual(['Old progress', 'Actual final'])
+  expect(replies[0]?.source).toBeUndefined(); expect(replies[1]?.source).toEqual({ sessionId: 'native', eventSeq: 12 })
+})
+
+it('persists exact reaction coordinates, monotonic cleanup intent and retry count', () => {
+  store.activateFeishu('one', 10)
+  const message = feishu('one', 'om_input', 11).message, generation = store.feishuBindingGeneration('one')!
+  const input = { bindingGeneration: generation, studioMessageId: message.id, remoteMessageId: 'om_input', reactionId: 'reaction-1', emoji: 'OnIt' }
+  expect(store.upsertFeishuReaction({ ...input, remoteMessageId: 'unknown' })).toBe(false)
+  expect(store.upsertFeishuReaction(input)).toBe(true); expect(store.upsertFeishuReaction(input)).toBe(true)
+  expect(store.listActiveFeishuReactions(generation)).toEqual([{ ...input, state: 'active', attempts: 0, updatedAt: expect.any(Number) }])
+  expect(store.removeFeishuReaction(input)).toBe(false); expect(store.recordFeishuReactionAttempt(input)).toBe(false)
+  expect(store.markFeishuReactionPendingDelete(input)).toBe(true); expect(store.upsertFeishuReaction(input)).toBe(true)
+  store = new StudioStore(db, assertActive)
+  expect(store.listActiveFeishuReactions(generation)).toEqual([])
+  expect(store.recordFeishuReactionAttempt(input)).toBe(true)
+  expect(store.listPendingDeleteFeishuReactions(generation)).toEqual([{ ...input, state: 'pending_delete', attempts: 1, updatedAt: expect.any(Number) }])
+  store.activateFeishu('two', 20)
+  expect(store.upsertFeishuReaction(input)).toBe(false)
+  const other = store.feishuBindingGeneration('two')!
+  expect(store.listPendingDeleteFeishuReactions(other)).toEqual([]); expect(store.removeFeishuReaction({ ...input, bindingGeneration: other })).toBe(false)
+  expect(store.removeFeishuReaction(input)).toBe(true); expect(store.listPendingDeleteFeishuReactions(generation)).toEqual([])
+})
+
+it('resolves acknowledged multipart aliases without confusing delivery, part index or binding generation', () => {
+  store.activateFeishu('one', 10)
+  const message = gui('outbound').message, inbound = feishu('one', 'om_native', 11).message
+  const first = store.nextFeishu('one')!
+  expect(store.recordFeishuDeliveryPart(first.id, 0, 'om_native')).toBe(false)
+  expect(store.recordFeishuDeliveryPart(first.id, 0, 'om_primary')).toBe(true)
+  expect(store.recordFeishuDeliveryPart(first.id, 1, 'om_second')).toBe(true)
+  expect(store.recordFeishuDeliveryPart(first.id, 1, 'om_changed')).toBe(false)
+  expect(store.recordFeishuDeliveryPart(first.id, 2, 'om_second')).toBe(false)
+  expect(store.finishFeishu(first.id, 'om_primary')).toBe(true)
+  expect(store.recordFeishuDeliveryPart(first.id, 1, 'om_second')).toBe(true)
+  gui('other'); const second = store.nextFeishu('one')!
+  expect(store.recordFeishuDeliveryPart(second.id, 0, 'om_second')).toBe(false)
+  expect(store.finishFeishu(second.id, 'om_second')).toBe(false)
+  store = new StudioStore(db, assertActive)
+  expect(store.findMessageByFeishuRemoteId('om_native')?.id).toBe(inbound.id)
+  for (const alias of ['om_primary', 'om_second']) {
+    expect(store.findMessageByFeishuRemoteId(alias)?.id).toBe(message.id)
+    expect(store.feishuMessage('one', alias)?.id).toBe(message.id); expect(store.feishuThread('one', alias)?.id).toBe(message.id)
+  }
+  expect(() => feishu('one', 'om_second', 12)).toThrow('outbound delivery')
+  store.activateFeishu('two', 20); expect(store.findMessageByFeishuRemoteId('om_second')).toBeUndefined()
+  expect(store.recordFeishuDeliveryPart(first.id, 2, 'late')).toBe(false)
+})
+
 it('recovers a reopened database without replaying claimed sends, live turns, or volatile approvals', () => {
   const directory = mkdtempSync(join(tmpdir(), 'agent-studio-store-'))
   const path = join(directory, 'studio.sqlite')
@@ -476,6 +575,9 @@ it('recovers a reopened database without replaying claimed sends, live turns, or
     const restoredQueue = store.nextFeishu('one')!
     expect(restoredQueue).toMatchObject({ kind: 'message', text: 'queued' })
     store.finishFeishu(restoredQueue.id, 'remote-queued')
+    const interrupted = store.nextFeishu('one')!
+    expect(interrupted).toMatchObject({ parentId: 'remote-queued', text: '本轮处理已中断，请核查状态或重试。' })
+    store.finishFeishu(interrupted.id, 'remote-interrupted')
     const expiryUpdate = store.nextFeishu('one')!
     expect(expiryUpdate).toMatchObject({ kind: 'pending-update', cardMessageId: 'remote-question', pending: { state: 'expired' } })
     store.finishFeishu(expiryUpdate.id, 'remote-question')

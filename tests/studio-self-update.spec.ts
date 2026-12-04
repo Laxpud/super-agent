@@ -21,7 +21,7 @@ import { lockStudioHostDirectory } from '../src/managed-worker/state-lock.ts'
 import { computeReleaseManifest, RELEASE_ASSETS } from '../src/studio/build-info.ts'
 import { openStudioHealthSocket, probeStudioHealth, studioHealthSocket } from '../src/studio/health.ts'
 import { registerStudioHttp, type StudioHttpOperations } from '../src/studio/http.ts'
-import { PREPARE_SELF_UPDATE, SELF_UPDATE_CHOICES, STUDIO_HEADER, STUDIO_HEALTH, STUDIO_EVENTS, type StudioSelfUpdateRecord } from '../src/studio/protocol.ts'
+import { PREPARE_SELF_UPDATE, SELF_UPDATE_CHOICES, SELF_UPDATE_PENDING_ID, STUDIO_HEADER, STUDIO_HEALTH, STUDIO_EVENTS, type StudioSelfUpdateRecord } from '../src/studio/protocol.ts'
 import { StudioSelfUpdate } from '../src/studio/self-update.ts'
 import { handoffStudioUpdate, runStudioUpdateController, type StudioControllerPlan } from '../src/studio/self-update-controller.ts'
 import { atomicJson, copyRelease, lockStudioInstallRoot, releaseTarget, switchRelease } from '../src/studio/self-update-files.ts'
@@ -131,7 +131,7 @@ function chatTool(f: ReturnType<typeof fixture>, room: 'assistant' | 'source' | 
   if (!project) f.domain.studio.setAssistantSession(id)
   type Invoke = (args?: object, overrides?: object) => Promise<{ text: string }>
   let drive: (invoke: Invoke) => Promise<void>, idle: Promise<void>, failure: unknown, forge: boolean
-  let execute: (args: object, exec: object) => ReturnType<Invoke>
+  let execute: ((args: object, exec: object) => ReturnType<Invoke>) | undefined
   const session = { id, header: {}, firstLiveSeq: 0, inheritedEventCount: 0, get seq() { return log.length }, eventAt: (seq: number) => log[seq] }
   const emit = (type: string, data: object, surfaceOp?: string) => {
     const event = { type, data, surfaceOp, seq: session.seq }; log.push(event); events.emit('session/event', session, event)
@@ -144,6 +144,7 @@ function chatTool(f: ReturnType<typeof fixture>, room: 'assistant' | 'source' | 
       const invoke: Invoke = (args = {}, overrides = {}) => {
         const callId = `call-${log.length}`
         emit('tool/call', { turn, callId, name: PREPARE_SELF_UPDATE })
+        if (!execute) throw new Error('Update tool is not registered')
         return execute(args, { agent, callId, signal, ...overrides })
       }
       idle = drive(invoke).catch(error => { failure = error }).finally(() => emit('turn/end', { turn, reason: { kind: 'completed' } }))
@@ -154,8 +155,8 @@ function chatTool(f: ReturnType<typeof fixture>, room: 'assistant' | 'source' | 
   const ready = vi.fn(() => true)
   const service = new StudioService(host, f.domain, f.repoPath, { assistant: null, leader: null }, () => true, signal, () => 'disabled', noop,
     undefined, { updates: f.updates, draining: () => false, sealed: () => false, available: () => true, configOk: () => true })
-  new StudioAssistant(host, f.domain, service.sessions, new WorkerModelPolicy(host, [], {}), ready, f.repoPath).install(agent, role)
-  return { project, ready, service, run: async (text: string, fn: typeof drive, mode?: 'forged' | 'resubmitted') => {
+  new StudioAssistant(host, f.domain, service.sessions, new WorkerModelPolicy(host, [], {}), ready, f.repoPath, f.config.repoPath).install(agent, role)
+  return { project, ready, service, registered: !!execute, run: async (text: string, fn: typeof drive, mode?: 'forged' | 'resubmitted', replyTo?: string) => {
     forge = mode === 'forged'; drive = vi.fn(fn); failure = undefined
     let messageId: string
     if (mode === 'resubmitted') {
@@ -163,7 +164,7 @@ function chatTool(f: ReturnType<typeof fixture>, room: 'assistant' | 'source' | 
       service.bindFeishuLookup({ scope: 'offline', verifiedMessage: async id => ({ scope: 'offline', id, text, sourceTimeMs: Date.now() + 1 }) })
       const submitted = await service.operations.resubmitFeishuMessage({ messageId: 'om_missing' }, signal)
       messageId = submitted.messageId!
-    } else messageId = (await service.operations.send({ conversationId: project?.id ?? 'assistant', text, requestId: randomUUID() }, signal)).id
+    } else messageId = (await service.operations.send({ conversationId: project?.id ?? 'assistant', text, requestId: randomUUID(), ...(replyTo && { replyTo }) }, signal)).id
     await until(() => !service.sessions.busy)
     expect(drive).toHaveBeenCalledOnce()
     if (failure) throw failure
@@ -187,25 +188,32 @@ it('routes only the exact emergency command directly; natural language stays in 
 
 it.each(['assistant', 'source'] as const)('starts one isolated precheck and waits for a separate approval: %s', async room => {
   const f = fixture(), tool = chatTool(f, room), prepare = vi.spyOn(f.updates, 'prepareUpdate')
-  const messageId = await tool.run('帮我自举更新一下', async invoke => {
+  const conversationId = tool.project?.id ?? 'assistant'
+  const root = room === 'assistant' ? f.domain.studio.addUser({ conversationId, requestId: 'root', text: 'Topic root', channel: 'gui' }).message : undefined
+  const messageId = await tool.run('请执行自举更新，完成后告诉我如何回滚', async invoke => {
     const { text } = await invoke()
     expect(text).toContain(f.updates.status().record!.updateId)
     expect(text).toContain('确认卡片，批准后才会切换版本并重启')
     await expect(invoke()).rejects.toMatchObject({ code: 'TASK_SOURCE_STALE' })
-  })
+  }, undefined, root?.id)
   expect(prepare).toHaveBeenCalledExactlyOnceWith({ requestId: messageId, expectedCurrentFingerprint: f.build.artifactFingerprint,
-    ...(tool.project && { projectId: tool.project.id, expectedEpoch: tool.project.managementEpoch }) }, signal)
+    ...(tool.project && { projectId: tool.project.id, expectedEpoch: tool.project.managementEpoch }) }, signal, messageId)
   await f.updates.drain()
   const record = f.updates.status().record!
   expect(record.phase).toBe('awaiting_confirmation')
-  expect(f.domain.studio.pendingItem(record.pendingId!)).toMatchObject({ state: 'pending', kind: 'confirmation', mobile: 'card' })
+  const timeline = () => tool.service.operations.timeline({ conversationId, ...(root && { topicId: root.id }) }, signal)
+  const anchor = { id: record.pendingId, messageId, conversationId, topicId: root?.id ?? messageId }
+  expect((await timeline()).pending).toContainEqual(expect.objectContaining({ ...anchor, state: 'pending' }))
+  const channel = room === 'assistant' ? 'gui' : 'feishu'
+  f.updates.answer(record.pendingId!, cancel, channel)
+  expect((await timeline()).pending).toContainEqual(expect.objectContaining({ ...anchor, state: 'resolved', answeredBy: channel, answer: cancel }))
   expect(releaseTarget(f.installRoot)).toBe(f.packageRoot)
   expect(f.handoff).not.toHaveBeenCalled()
 })
 
 it('denies questions, forged arguments, foreign executions, nested calls, stale requests and task replies', async () => {
   const f = fixture(), tool = chatTool(f)
-  for (const text of ['现在可以自举更新了吗', '怎么实现的？']) await tool.run(text, async invoke => {
+  for (const text of ['现在可以自举更新了吗？', '怎么实现的？', '怎么自举更新？', '能否自动回滚？']) await tool.run(text, async invoke => {
     await expect(invoke()).rejects.toMatchObject({ code: 'STUDIO_UPDATE_NOT_REQUESTED' })
   })
   await tool.run('请更新 Agent Studio', async invoke => {
@@ -224,8 +232,8 @@ it('denies questions, forged arguments, foreign executions, nested calls, stale 
 })
 
 it('reports unbound Leaders, unconfigured updates, unavailable reload and competing requests', async () => {
-  for (const [f, room, code, detail] of [[fixture(), 'other', 'STUDIO_UPDATE_WORKSPACE_MISMATCH', 'not bound'],
-    [fixture({ repoPath: '' }), 'assistant', 'STUDIO_SELF_UPDATE_DISABLED', '未配置受管自更新'],
+  expect(chatTool(fixture(), 'other').registered).toBe(false)
+  for (const [f, room, code, detail] of [[fixture({ repoPath: '' }), 'assistant', 'STUDIO_SELF_UPDATE_DISABLED', '未配置受管自更新'],
     [fixture({ reloadCommand: undefined }), 'assistant', 'STUDIO_UPDATE_RELOAD_UNAVAILABLE', '未启用受管自动重启'],
     [fixture(), 'assistant', 'STUDIO_UPDATE_BUSY', '已有正在进行的']] as const) {
     if (code === 'STUDIO_UPDATE_BUSY') await f.awaiting()
@@ -237,7 +245,7 @@ it('reports unbound Leaders, unconfigured updates, unavailable reload and compet
 })
 
 function expectNotice(domain: ManagedWorkerStore, updateId: string, text: string) {
-  const notices = domain.studio.messages('assistant').items.filter(item => item.role === 'assistant' && item.text.includes(updateId))
+  const notices = domain.studio.messages('assistant').items.filter(item => item.role === 'assistant' && !SELF_UPDATE_PENDING_ID.test(item.id) && item.text.includes(updateId))
   expect(notices).toHaveLength(1)
   expect(notices[0]!.text).toContain(text)
 }
@@ -316,6 +324,8 @@ it.each(['gui', 'feishu'] as const)('creates only a confirmation and settles a W
   expect(f.domain.studio.pending().items).toEqual([expect.objectContaining({ id, kind: 'confirmation', state: 'pending', options: [approve, cancel] })])
   expect(f.handoff).not.toHaveBeenCalled()
   expect(releaseTarget(f.installRoot)).toBe(f.packageRoot)
+  const timeline = () => f.service.operations.timeline({ conversationId: 'assistant' }, signal)
+  expect((await timeline()).pending).toContainEqual(expect.objectContaining({ id, messageId: id, state: 'pending' }))
   port.finish(port.next('offline')!.id, 'om_card')
   const gui = () => f.service.operations.answer({ id, value: approve }, signal)
   const mobile = () => port.answer({ scope: 'offline', messageId: 'om_card', pendingId: id, value: approve })
@@ -332,7 +342,7 @@ it.each(['gui', 'feishu'] as const)('creates only a confirmation and settles a W
   expect(mobile()).toBe(false)
   await f.updates.drain()
   expect(f.handoff).toHaveBeenCalledTimes(1)
-  expect(f.domain.studio.pendingItem(id)).toMatchObject({ state: 'resolved', answeredBy: winner })
+  expect((await timeline()).pending).toContainEqual(expect.objectContaining({ id, messageId: id, state: 'resolved', answeredBy: winner, answer: approve }))
 })
 
 it('rejects manual Feishu recovery of a reserved update approval and expires the original confirmation', async () => {
@@ -353,7 +363,8 @@ it('rejects manual Feishu recovery of a reserved update approval and expires the
   expect(() => f.service.operations.answer({ id: pendingId!, value: approve }, signal)).toThrow(err('STUDIO_UPDATE_CONFIRMATION_INVALID'))
   expect(port.answer({ scope: 'offline', messageId: 'om_card', pendingId: pendingId!, value: approve })).toBe(false)
   expect(f.updates.status(updateId).record?.phase).toBe('expired')
-  expect(f.domain.studio.pendingItem(pendingId!)?.state).toBe('expired')
+  expect((await f.service.operations.timeline({ conversationId: 'assistant' }, signal)).pending)
+    .toContainEqual(expect.objectContaining({ id: pendingId, messageId: pendingId, state: 'expired' }))
   expect(f.handoff).not.toHaveBeenCalled()
 })
 
@@ -568,7 +579,9 @@ process.kill(process.pid, 'SIGKILL')
 it.each(['baseline', 'candidate', 'unknown'] as const)('converges old-run intermediate phases on startup (%s) without replay or permanent busy', async actual => {
   const f = fixture(), ledger = f.domain.enableSelfUpdateLedger()
   const candidate = mkdir(join(f.installRoot, 'releases', 'next')), candidateFingerprint = release(candidate, 'next')
-  const phases = ['prechecking', 'draining', 'stopping', 'switching', 'reloading'] as const
+  const baselinePhases = { prechecking: 'failed_precheck', draining: 'failed_drain', stopping: 'failed_drain', switching: 'recovery_required',
+    reloading: 'recovery_required', starting: 'rolled_back' } as const
+  const phases = Object.keys(baselinePhases) as Array<keyof typeof baselinePhases>
   const previous = phases.map(phase => {
     const updateId = randomUUID()
     mkdir(join(f.stateDir, 'updates', updateId))
@@ -593,9 +606,9 @@ it.each(['baseline', 'candidate', 'unknown'] as const)('converges old-run interm
   for (const [index, updateId] of previous.entries()) {
     const record = startup.status(updateId).record!
     expect(record.phase).toBe(actual === 'unknown' || (actual === 'candidate' && index === 0) ? 'recovery_required'
-      : actual === 'candidate' ? 'succeeded' : index === 0 ? 'failed_precheck' : 'rolled_back')
+      : actual === 'candidate' ? 'succeeded' : baselinePhases[phases[index]!])
     expectNotice(domain, updateId, record.phase === 'succeeded' ? '重启就绪' : record.phase === 'rolled_back' ? '已自动回滚'
-      : record.phase === 'failed_precheck' ? '预检未通过' : '需要人工核查')
+      : record.phase === 'failed_precheck' ? '预检未通过' : record.phase === 'failed_drain' ? '未能确认切换，当前仍运行原版本' : '需要人工核查')
     expect(JSON.parse(readFileSync(snapshotPath(f.stateDir, updateId, 'state.json'), 'utf8')).phase).toBe(record.phase)
   }
   expect(startup.prepareUpdate({ requestId: 'new-after-restart', expectedCurrentFingerprint: build.artifactFingerprint }, signal).phase).toBe('prechecking')
@@ -753,6 +766,7 @@ setInterval(() => {}, 1000)
       old: { pid: oldPid, started: oldToken }, runId: f.domain.runId, healthTimeoutMs: 1_400, record, command: { executable: process.execPath,
         args: ['--experimental-transform-types', script, 'new', current, candidate, f.stateDir, history, oldExit, scenario, candidateFingerprint,
           record.baselineFingerprint, loopback] } }
+    f.domain.enableSelfUpdateLedger().start(record, updateId, updateId)
     const planFile = join(dir, 'controller.json')
     atomicJson(dir, 'controller.json', plan)
     const run = runStudioUpdateController(planFile)
@@ -806,6 +820,13 @@ setInterval(() => {}, 1000)
         expect(failed?.held).toBe(true)
         expect(restored?.held).toBe(true)
         expect(JSON.parse(readFileSync(join(f.stateDir, 'runtime/host-lock.json'), 'utf8')).pid).toBe(restored?.pid)
+        process.kill(restored!.pid, 'SIGTERM'); await until(() => !started(restored!.pid))
+        const restarted = new ManagedWorkerStore(f.path, f.stateDir)
+        try {
+          const updates = new StudioSelfUpdate(restarted, f.runtime, { stateDir: f.stateDir, config: f.config, build: { ...f.build, packageRoot: fallback } })
+          expect(updates.status(updateId).record).toMatchObject({ phase: 'rolled_back', failedPhase: 'starting', failureCode: 'CANDIDATE_EXITED' })
+          expectNotice(restarted, updateId, '未通过启动校验，已自动回滚')
+        } finally { restarted.close() }
       }
     }
   }, 8_000)

@@ -8,7 +8,7 @@ import { isFeishuCheck } from './owner-text.ts'
 import { StudioError } from './pending.ts'
 import type { StudioFeishuCardResponse, StudioFeishuSdk } from './feishu-sdk.ts'
 import { ASSISTANT_CONVERSATION, GUARD_PENDING_PREFIX, GUARD_PENDING_TEXT_HINT, STUDIO_TEXT_LIMIT, type FeishuState, type StudioPending } from './protocol.ts'
-import type { StudioFeishuDelivery, StudioFeishuInput } from './store.ts'
+import type { FeishuReactionKey, StudioFeishuDelivery, StudioFeishuInput, StudioStore } from './store.ts'
 export type { StudioFeishuDelivery, StudioFeishuInput } from './store.ts'
 
 export const FEISHU_PROCESSING_EMOJI = 'OnIt'
@@ -45,7 +45,16 @@ const cardEvent = z.object({
   }) }),
 })
 
+type FeishuLedger = Pick<StudioStore, 'feishuBindingGeneration' | 'findMessageByFeishuRemoteId' | 'upsertFeishuReaction'
+  | 'listActiveFeishuReactions' | 'listPendingDeleteFeishuReactions' | 'markFeishuReactionPendingDelete'
+  | 'recordFeishuReactionAttempt' | 'removeFeishuReaction' | 'recordFeishuDeliveryPart' | 'message'>
+
+type ReactionSession = { generation: number; signal: AbortSignal; cleanup: Promise<void> }
+const DELETE_RETRY_MS = [250, 1_000] as const
+
 export interface StudioFeishuPort {
+  /** 试运行和已封存的宿主不能启动新的飞书写入。 */
+  ledger(): FeishuLedger | undefined
   /** 启用已验证的绑定，返回持久化的毫秒时间分界；重连不得改变同一绑定的分界。 */
   activate(scope: string, now: number): number
   /** 登记源消息并处理话题归属；只有直接关联到原卡片的文字回复可回答待办。 */
@@ -58,7 +67,7 @@ export interface StudioFeishuPort {
   processing(scope: string, remoteId: string): boolean
   onChange(listener: () => void): () => void
   reactionPermission(missing: boolean): void
-  /** 只有回执成功绑定到这一项投递才返回 true；缺少、重复或跨代 ID 均不得作为贴表情的坐标。 */
+  /** 全部送达才绑定主回执；部分送达按未确认结算，独立保存的已确认分片仍可寻址。 */
   finish(id: string, remoteId?: string): boolean
 }
 
@@ -190,12 +199,14 @@ export class StudioFeishuConversation {
     return input
   }
 
+  private reactionSession?: ReactionSession
+  private permissionGeneration?: number
   private reactionPermissionMissing = false
-  private readonly reactions = new Map<string, { reactionId?: string; ending: boolean }>()
+  private readonly adding = new Set<string>()
   private readonly reactionRequests = new Set<Promise<void>>()
 
-  private permissionMissing(): void {
-    if (this.reactionPermissionMissing) return
+  private permissionMissing(generation: number): void {
+    if (this.permissionGeneration !== generation || this.reactionPermissionMissing) return
     this.reactionPermissionMissing = true
     this.port.reactionPermission(true)
     this.warn('Studio Feishu processing reactions are disabled: missing reaction permission')
@@ -203,38 +214,72 @@ export class StudioFeishuConversation {
 
   private track(operation: Promise<void>): void {
     this.reactionRequests.add(operation)
-    void operation.catch(() => {}).finally(() => this.reactionRequests.delete(operation))
+    void operation.catch(() => this.warn('Studio Feishu reaction state was not confirmed')).finally(() => this.reactionRequests.delete(operation))
   }
 
-  private removeReaction(id: string, reactionId: string): void {
-    this.reactions.delete(id)
-    if (this.reactionPermissionMissing) return
-    this.track(this.sdk.deleteReaction(id, reactionId, AbortSignal.timeout(15_000)).then(result => {
-      if (result.permissionDenied) this.permissionMissing()
-    }))
+  /** 清理走独立串行队列；失败坐标留在 SQLite，三次均未确认则只在下次连接就绪时再尝试。 */
+  private queueDelete(session: ReactionSession, key: FeishuReactionKey): void {
+    const run = session.cleanup.then(async () => {
+      for (let attempt = 0; ; attempt++) {
+        const ledger = this.port.ledger()
+        if (session.signal.aborted || this.reactionPermissionMissing || !this.ready() || !ledger
+          || ledger.feishuBindingGeneration(this.scope) !== key.bindingGeneration) return
+        const result = await this.sdk.deleteReaction(key.remoteMessageId, key.reactionId, session.signal)
+          .catch(() => ({ ok: false, permissionDenied: false, notFound: false }))
+        if (result.ok || result.notFound) { ledger.removeFeishuReaction(key); return }
+        if (!ledger.recordFeishuReactionAttempt(key)) return
+        if (result.permissionDenied) { this.permissionMissing(key.bindingGeneration); return }
+        const wait = DELETE_RETRY_MS[attempt]
+        if (wait === undefined || session.signal.aborted) return
+        await delay(wait, undefined, { signal: session.signal }).catch(() => {})
+      }
+    })
+    session.cleanup = run.catch(() => {})
+    this.track(run)
   }
 
-  /** REST 写入独立于长连接；断开时仍等待在途回执，再用它的精确 reaction_id 清除。 */
+  /** 先保存终态清理意图，再发起 REST 删除。断线不代表轮次结束，离线时只记账。 */
+  private settleReaction(ledger: FeishuLedger, key: FeishuReactionKey & { studioMessageId: string }): void {
+    const status = ledger.message(ASSISTANT_CONVERSATION, key.studioMessageId)?.status
+    if (status === 'queued' || status === 'running' || !ledger.markFeishuReactionPendingDelete(key)) return
+    const session = this.reactionSession
+    if (session?.generation === key.bindingGeneration && !session.signal.aborted) this.queueDelete(session, key)
+  }
+
   private markProcessing(id: string, signal: AbortSignal): void {
-    if (signal.aborted || this.reactionPermissionMissing || this.reactions.has(id) || !this.port.processing(this.scope, id)) return
-    const entry = { ending: false, reactionId: undefined as string | undefined }
-    this.reactions.set(id, entry)
+    const session = this.reactionSession, ledger = this.port.ledger()
+    if (signal.aborted || !session || !ledger || this.reactionPermissionMissing || !this.port.processing(this.scope, id)) return
+    const generation = session.generation, coordinate = JSON.stringify([generation, id])
+    if (this.adding.has(coordinate) || ledger.listActiveFeishuReactions(generation).some(row => row.remoteMessageId === id)) return
+    const studioMessageId = ledger.findMessageByFeishuRemoteId(id, this.scope)?.id
+    if (!studioMessageId || ledger.feishuBindingGeneration(this.scope) !== generation) return
+    this.adding.add(coordinate)
     this.track((async () => {
       try {
+        // 贴表情的回执可能晚于终态或断线，仍按发起时的绑定代持久化，绝不因断线撤掉仍在处理的表情。
         const result = await this.sdk.addReaction(id, FEISHU_PROCESSING_EMOJI, AbortSignal.timeout(15_000))
-        if (!result.ok) { if (result.permissionDenied) this.permissionMissing(); return }
-        entry.reactionId = result.reactionId
-        if (entry.ending || signal.aborted || !this.port.processing(this.scope, id)) this.removeReaction(id, result.reactionId)
-      } finally { if (!entry.reactionId) this.reactions.delete(id) }
+        if (!result.ok) { if (result.permissionDenied) this.permissionMissing(generation); return }
+        const row = { bindingGeneration: generation, remoteMessageId: id, reactionId: result.reactionId, studioMessageId, emoji: FEISHU_PROCESSING_EMOJI }
+        if (ledger.upsertFeishuReaction(row)) this.settleReaction(ledger, row)
+      } finally { this.adding.delete(coordinate) }
     })())
   }
 
-  private refreshReactions(disconnected = false): void {
-    for (const [id, entry] of this.reactions) {
-      if (!disconnected && this.port.processing(this.scope, id)) continue
-      entry.ending = true
-      if (entry.reactionId) this.removeReaction(id, entry.reactionId)
+  /** 连接首次可写时恢复本代遗留清理；普通状态更新只推进新终态，不会重启已用完预算的重试循环。 */
+  private refreshReactions(signal: AbortSignal): void {
+    if (signal.aborted) return
+    const ledger = this.port.ledger(), generation = ledger?.feishuBindingGeneration(this.scope)
+    if (!ledger || generation === undefined) { this.reactionSession = undefined; return }
+    if (this.permissionGeneration !== generation) {
+      this.permissionGeneration = generation
+      this.reactionPermissionMissing = false
+      this.port.reactionPermission(false)
     }
+    if (this.reactionSession?.signal !== signal || this.reactionSession.generation !== generation) {
+      const session = this.reactionSession = { generation, signal, cleanup: Promise.resolve() }
+      for (const key of ledger.listPendingDeleteFeishuReactions(generation)) this.queueDelete(session, key)
+    }
+    for (const key of ledger.listActiveFeishuReactions(generation)) this.settleReaction(ledger, key)
   }
 
   /** 每次重连先验证机器人身份。断开或停止后，不接收新输入，等本次工作全部退出。 */
@@ -273,9 +318,9 @@ export class StudioFeishuConversation {
                 const bindingTime = this.port.activate(this.scope, Date.now())
                 if (!Number.isSafeInteger(bindingTime) || bindingTime < 0) throw new Error('Invalid Feishu binding time')
                 cutover = bindingTime
-                this.reactionPermissionMissing = false; this.port.reactionPermission(false)
                 this.status = 'online'
-                unsubscribe = this.port.onChange(() => this.refreshReactions())
+                this.refreshReactions(active)
+                unsubscribe = this.port.onChange(() => this.refreshReactions(active))
                 delivery = this.deliver(active, connection).catch(() => {
                   if (!active.aborted) this.warn('Studio Feishu could not confirm the delivery queue')
                   connection.abort()
@@ -302,9 +347,8 @@ export class StudioFeishuConversation {
           connection.abort()
           if (this.status !== 'identity-mismatch') this.status = 'offline'
           unsubscribe?.()
-          this.refreshReactions(true)
+          this.reactionSession = undefined
           await Promise.all([delivery, ...inputs])
-          while (this.reactionRequests.size) await Promise.allSettled(this.reactionRequests)
         }
         if (signal.aborted) break
         // 只重连，不重发未确认写入；短时间故障使用有上限的退避。
@@ -313,6 +357,8 @@ export class StudioFeishuConversation {
         await delay(backoff, undefined, { signal }).catch(() => {})
       }
     } finally {
+      // 普通重连不等待 REST；宿主真正退出时才排空回执，以免关闭数据库后再写。
+      while (this.reactionRequests.size) await Promise.allSettled(this.reactionRequests)
       this.running = false
       if (this.status !== 'identity-mismatch') this.status = 'offline'
     }
@@ -367,10 +413,7 @@ export class StudioFeishuConversation {
       try {
         if (!signal.aborted && this.ready()) receipt = await this.send(delivery, signal)
       } catch { /* 远端写入可能已生效；保留未确认状态，不换地址、降级或重发。 */ }
-      if (receipt) {
-        const bound = this.port.finish(delivery.id, receipt)
-        if (bound && delivery.channel === 'gui') this.markProcessing(receipt, signal)
-      }
+      if (receipt) this.port.finish(delivery.id, receipt)
       else {
         this.port.finish(delivery.id)
         if (!signal.aborted) this.warn('Studio Feishu delivery was not confirmed; check Studio')
@@ -389,12 +432,15 @@ export class StudioFeishuConversation {
       let first: string | undefined, index = 0
       for (const card of messageCards(delivery.text, delivery.channel === 'gui')) {
         if (signal.aborted || !this.ready()) return
-        const partKey = `${key}-${index++}`
+        const partKey = `${key}-${index}`
         const receipt = parentId === undefined ? await this.sdk.sendCard(ownerOpenId, chatId, card, partKey, signal)
           : await this.sdk.replyCard(chatId, parentId, card, partKey, signal, delivery.inThread)
-        // 一项投递只有一个账本坐标。全部分片均确认后绑定首张；部分成功仍按未确认处理，不重发。
-        if (!receipt) return
-        first ??= receipt
+        // 每片单独确权后才发送下一片。后片失败时整个投递不重发，但首片仍可挂回复和处理中表情。
+        if (!receipt || !this.port.ledger()?.recordFeishuDeliveryPart(id, index, receipt)) return
+        if (index++ === 0) {
+          first = receipt
+          if (delivery.channel === 'gui') this.markProcessing(receipt, signal)
+        }
       }
       return first
     }

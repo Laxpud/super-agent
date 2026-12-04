@@ -106,7 +106,7 @@ export const Config: s<Record<string, unknown>, StudioHostConfig> = s.transform(
 
 interface CommandInput { agent: Agent; commandId: string; rawInput: string; signal: AbortSignal }
 interface CommandResult { kind: 'success' | 'error'; text: string }
-interface StudioScope { role: StudioRole; dispose(): void }
+interface StudioScope { role: StudioRole; selfUpdate: boolean; dispose(): void }
 const presets: Record<StudioRole, string> = { assistant: ASSISTANT_PRESET, leader: LEADER_PRESET, worker: WORKER_PRESET }
 const roleForPreset = (preset: string | null) => (Object.keys(presets) as StudioRole[]).find(role => presets[role] === preset)
 const studioTools = new Set([WORKER_DELEGATE, WORKER_READ, LIST_PROJECTS, PREPARE_SELF_UPDATE, PROPOSE_PROJECT, FORWARD_PROJECT, STUDIO_LIST_DIRECTORY])
@@ -272,7 +272,7 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
   })
   studio = service
   const sessions = service.sessions
-  const assistant = new StudioAssistant(ctx, store, sessions, models, ready, cwd)
+  const assistant = new StudioAssistant(ctx, store, sessions, models, ready, cwd, config.selfUpdate?.repoPath)
   const intake = new StudioProjectIntake(store, sessions)
   const projects = new StudioProjectControl(store, sessions, ready)
   if (binding && feishuSdk) channel = new StudioFeishuConversation(feishuSdk, binding, service.feishu, channelReady,
@@ -306,7 +306,8 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
     const role = inferred(agent)
     const prior = scopes.get(agent)
     if (!role || record?.readonlyLegacy || (record && record.role !== role)) return
-    if (prior?.role === role) return
+    const selfUpdate = assistant.canPresentSelfUpdate(agent, role)
+    if (prior?.role === role && prior.selfUpdate === selfUpdate) return
     prior?.dispose()
     scopes.delete(agent)
     if (role !== 'worker') ctx.permissionPresets.set?.(agent.session, 'read-only')
@@ -318,7 +319,7 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
     try {
       dispose.push(assistant.install(agent, role))
       if (role === 'assistant') dispose.push(intake.install(agent))
-      scopes.set(agent, { role, dispose() { for (const cleanup of dispose.reverse()) cleanup() } })
+      scopes.set(agent, { role, selfUpdate, dispose() { for (const cleanup of dispose.reverse()) cleanup() } })
     } catch (error) { for (const cleanup of dispose.reverse()) cleanup(); throw error }
   }
 
@@ -364,7 +365,7 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
       }
       if (!role || exec.parent !== undefined || !ready(agent, role) || !sessions.canAsk(agent)) return denied
       if (exec.name === WORKER_READ || (role === 'assistant' && exec.name === LIST_PROJECTS)) return undefined
-      if (!sessions.isExistingTaskReply(agent) && (exec.name === WORKER_DELEGATE || exec.name === PREPARE_SELF_UPDATE || (role === 'assistant' && (exec.name === PROPOSE_PROJECT || exec.name === FORWARD_PROJECT)))) return undefined
+      if (!sessions.isExistingTaskReply(agent) && (exec.name === WORKER_DELEGATE || (exec.name === PREPARE_SELF_UPDATE && assistant.canPresentSelfUpdate(agent, role)) || (role === 'assistant' && (exec.name === PROPOSE_PROJECT || exec.name === FORWARD_PROJECT)))) return undefined
       return denied
     } catch { return 'Studio tool denied: could not verify role or authorization' }
   }))
@@ -405,6 +406,8 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
   ctx.on('agent/pre-step', async (step, next) => {
     const { agent } = step
     const role = scopes.get(agent)?.role
+    // 项目可能保留原 Session 却重新绑定工作区；每步解析工具之前核对该 Leader 的自更新资格。
+    if (role === 'leader') configure(agent)
     if (!role) {
       if (inferred(agent) || isStudioInternalSession(agent.id) || store.studioSession(agent.id)) return { kind: 'reject' }
       return next()

@@ -213,7 +213,7 @@ export class StudioService {
     if (!status?.enabled) throw new StudioError('STUDIO_SELF_UPDATE_DISABLED', '当前 Host 未配置受管自更新。', 409)
     if (!status.managedReload) throw new StudioError('STUDIO_UPDATE_RELOAD_UNAVAILABLE', '当前 Host 未启用受管自动重启。', 409)
     try {
-      const record = this.updates().prepareUpdate({ requestId, ...project, expectedCurrentFingerprint: status.current.artifactFingerprint }, this.stopping)
+      const record = this.updates().prepareUpdate({ requestId, ...project, expectedCurrentFingerprint: status.current.artifactFingerprint }, this.stopping, requestId)
       if (record.phase !== 'prechecking') return `本请求已登记（更新 ID：${record.updateId}，当前状态：${record.phase}），未重复发起更新。`
       return `已开始 Agent Studio 自举更新预检（更新 ID：${record.updateId}）。预检通过后会发送确认卡片，批准后才会切换版本并重启。`
     } catch (error) {
@@ -594,7 +594,7 @@ export class StudioService {
     const classified = classifyOwnerInput(input.text, conversationId, item)
     if (recovered) this.assertRecoverableFeishu(classified, item)
     if (classified.kind === 'feishu-check') return Promise.resolve()
-    const parent = anchors.map(id => this.store.feishuMessage(input.scope, id)).find(value => value !== undefined)
+    const parent = anchors.map(id => this.store.findMessageByFeishuRemoteId(id, input.scope)).find(value => value !== undefined)
       ?? (input.threadId ? this.store.feishuThread(input.scope, input.threadId) : undefined)
     if (item?.kind === 'question' && item.conversationId !== conversationId) {
       // 兼容既有的问题卡片；项目消息不加入 Assistant 的时间线。
@@ -630,6 +630,7 @@ export class StudioService {
   }
 
   readonly feishu: StudioFeishuPort = {
+    ledger: () => !this.runtime?.sealed() && !this.runtime?.probation?.() ? this.store : undefined,
     activate: (scope, at) => {
       if (!this.runtime?.draining() && !this.runtime?.probation?.()) return this.store.activateFeishu(scope, at)
       const cutover = this.store.feishuCutover(scope)

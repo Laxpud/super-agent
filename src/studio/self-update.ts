@@ -113,7 +113,8 @@ export class StudioSelfUpdate {
       return `Agent Studio ${label}预检未通过，未切换版本。\n- 更新 ID：${final.updateId}\n- 失败原因：${final.failureCode ?? '未知'}${exit}`
     }
     if (final.phase === 'failed_drain') {
-      return `Agent Studio ${label}在排空阶段中止，已保持原版本运行。\n- 更新 ID：${final.updateId}\n- 失败原因：${final.failureCode ?? '未知'}`
+      const detail = final.failureCode === 'CONTROLLER_EXITED' ? '在排空阶段中断，未能确认切换，当前仍运行原版本' : '在排空阶段中止，已保持原版本运行'
+      return `Agent Studio ${label}${detail}。\n- 更新 ID：${final.updateId}\n- 失败原因：${final.failureCode ?? '未知'}`
     }
     if (final.phase === 'recovery_required') {
       return `Agent Studio ${label}状态未确认，需要人工核查或回滚。\n- 更新 ID：${final.updateId}\n- 失败原因：${final.failureCode ?? '未知'}`
@@ -146,8 +147,12 @@ export class StudioSelfUpdate {
         else if (buildId === record.candidateBuildId && artifactFingerprint === record.candidateFingerprint) {
           phase = 'succeeded'; failureCode = undefined; failedPhase = undefined
         } else if (buildId === record.baselineBuildId && artifactFingerprint === record.baselineFingerprint) {
-          phase = record.phase === 'prechecking' ? 'failed_precheck' : record.phase === 'failed_drain' ? 'failed_drain' : 'rolled_back'
-          failureCode = record.failureCode ?? 'CONTROLLER_EXITED'
+          // stopping / switching 记录在对应动作之前；仅当前指针是 baseline 并不能证明曾试跑候选。
+          if (record.phase === 'prechecking') phase = 'failed_precheck'
+          else if (['draining', 'stopping', 'failed_drain'].includes(record.phase)) phase = 'failed_drain'
+          else if (record.phase === 'starting' || record.phase === 'rolled_back' || record.failedPhase === 'starting'
+            || pointer === join(this.#config.installRoot!, 'releases', `${record.updateId}-baseline`)) phase = 'rolled_back'
+          failureCode = record.failureCode ?? (phase === 'recovery_required' ? 'RECOVERY_UNCONFIRMED' : 'CONTROLLER_EXITED')
         }
       } catch { /* 无法证明当前指针和已加载代码一致，不宣告应用或回退成功。 */ }
       const final = updateRecordView({ ...record, phase, failedPhase, failureCode, updatedAt: Date.now() })
@@ -285,12 +290,13 @@ export class StudioSelfUpdate {
     return record
   }
 
-  #confirm(entry: UpdateEntry, fields: Partial<StudioSelfUpdateRecord> & { candidateFingerprint: string }): StudioSelfUpdateRecord {
+  #confirm(entry: UpdateEntry, fields: Partial<StudioSelfUpdateRecord> & { candidateFingerprint: string },
+    origin?: Pick<StudioPending, 'conversationId' | 'messageId' | 'topicId'>): StudioSelfUpdateRecord {
     const rollback = entry.record.kind === 'rollback'
     const id = `${rollback ? 'self-update-rollback' : 'self-update'}:${entry.record.updateId}`
     const now = Date.now(), expiresAt = now + confirmationWindow
     const record = this.#transition(entry, 'awaiting_confirmation', { ...fields, expiresAt, pendingId: id }, {
-      id, kind: 'confirmation', conversationId: ASSISTANT_CONVERSATION, requester: 'Agent Studio',
+      id, kind: 'confirmation', ...(origin ?? { conversationId: ASSISTANT_CONVERSATION, messageId: id }), requester: 'Agent Studio',
       title: rollback ? '确认回滚 Agent Studio' : '确认更新 Agent Studio',
       detail: `当前发布指纹：${entry.record.baselineFingerprint}\n目标发布指纹：${fields.candidateFingerprint}\n批准将排空并重启本 profile。确认有效至 ${new Date(expiresAt).toISOString()}。\n待办 ID：${id}`,
       acceptsText: true, options: [...SELF_UPDATE_CHOICES], mobile: 'card', state: 'pending', createdAt: now,
@@ -314,9 +320,13 @@ export class StudioSelfUpdate {
     }
   }
 
-  prepareUpdate(input: StudioPrepareSelfUpdate, signal: AbortSignal): StudioSelfUpdateRecord {
+  prepareUpdate(input: StudioPrepareSelfUpdate, signal: AbortSignal, chatMessageId?: string): StudioSelfUpdateRecord {
     signal.throwIfAborted()
-    const key = this.#hash(['update', input.projectId, input.expectedEpoch, input.expectedCurrentFingerprint])
+    // HTTP 请求 ID 不是来源证明。仅聊天内部入口传第三参，会话和话题再从宿主消息账本读取。
+    const message = chatMessageId && this.store.studio.message(input.projectId ?? ASSISTANT_CONVERSATION, chatMessageId)
+    if (chatMessageId !== undefined && (!message || message.role !== 'user' || message.id !== input.requestId)) throw invalidPending()
+    const origin = message ? { conversationId: message.conversationId, messageId: message.id, topicId: message.topicId ?? message.id } : undefined
+    const key = this.#hash(['update', input.projectId, input.expectedEpoch, input.expectedCurrentFingerprint, ...(origin ? [origin] : [])])
     const prior = this.#existing(input.requestId, key)
     if (prior) return prior
     this.#checkCurrent(input.expectedCurrentFingerprint)
@@ -337,7 +347,7 @@ export class StudioSelfUpdate {
         const candidateFingerprint = copyRelease(workspace, join(dir, 'candidate'), record.candidateBuildId)
         this.#checkCurrent(input.expectedCurrentFingerprint)
         this.#project(input.projectId, input.expectedEpoch)
-        this.#confirm(entry, { ...result, candidateFingerprint })
+        this.#confirm(entry, { ...result, candidateFingerprint }, origin)
       } catch {
         try { appendFileSync(join(dir, 'precheck.log'), 'Studio precheck or staging did not complete. No release was selected.\n') }
         finally {

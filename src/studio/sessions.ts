@@ -4,7 +4,7 @@ import type { Agent, AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import { freezeMessage, MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
-import { ASSISTANT_PRESET, createStudioSession, type OwnerRequest } from '../managed-worker/assistant.ts'
+import { ASSISTANT_PRESET, createStudioSession, withStudioOwnerContext, type OwnerRequest } from '../managed-worker/assistant.ts'
 import { LEADER_PRESET, leaderEpochCurrent } from '../managed-worker/project.ts'
 import type { ProjectChange } from '../managed-worker/project-store.ts'
 import { verifyWorkspaceIdentity, WorkspacePathError, type WorkspaceBinding } from '../managed-worker/workspace.ts'
@@ -40,12 +40,11 @@ interface NativeTurn {
   session: Session
   turn?: number
   source?: StudioSource
-  stream?: { id: string; step: number; pending: Map<number, string>; published: Map<number, string>; dispatch: boolean; unnamedTools: Set<number>; closed?: boolean }
+  stream?: { id: string; step: number; pending: Map<number, string>; dispatch: boolean; unnamedTools: Map<number, string>; closed?: boolean }
   phase?: StudioActivity['phase']
   ended?: boolean
   lastMessageSeq?: number
-  published?: boolean
-  deferred: { text: string; source: StudioSource }[]
+  attempts: Set<string>
   finalLeaderText?: string
   receipts: { text: string; source: StudioSource }[]
   related?: { taskId: string }
@@ -195,9 +194,10 @@ export class StudioSessions {
       const current = this.store.message(message.conversationId, message.id)?.status
       if (current !== 'running' && current !== 'queued') return
       const ended = this.stopping.aborted || controlled ? 'interrupted' : 'failed'
-      this.store.finishMessage(message.id, ended, text)
+      if (ended === 'failed') this.store.failTurn(message.id, text)
+      else if (current === 'running') this.store.interruptTurn(message.id, true)
+      else this.store.finishMessage(message.id, ended, text)
       this.store.finishForward(message.id, text, ended)
-      if (ended === 'failed') this.store.addReply(message.id, text)
       this.wake()
     } catch { /* 结果不明确时不重放原输入，也不凭异常补造成功记录。 */ }
   }
@@ -537,7 +537,7 @@ export class StudioSessions {
     const { agent, handle, fresh, parallel } = await this.agentFor(message, model, signal, router, leader)
     const session = agent.session
     const room = message.conversationId
-    const turn: NativeTurn = { agent, message, session, ...(router && { router }), ...(leader && { leader }), signal, deferred: [], receipts: [], done: Promise.withResolvers<TurnEnd>(),
+    const turn: NativeTurn = { agent, message, session, ...(router && { router }), ...(leader && { leader }), signal, attempts: new Set(), receipts: [], done: Promise.withResolvers<TurnEnd>(),
       freshSession: fresh || (!assistant && this.lastSession.get(room) !== agent.id) }
     const cleanup: Array<() => void> = []
     try {
@@ -568,7 +568,7 @@ export class StudioSessions {
       signal.addEventListener('abort', stop, { once: true })
       cleanup.push(() => signal.removeEventListener('abort', stop))
       signal.throwIfAborted()
-      agent.followup(ownerInput)
+      withStudioOwnerContext(agent, message.id, () => agent.followup(ownerInput))
       // A driver failure before turn/start/turn/end still needs to release this conversation queue.
       agent.whenIdle().then(() => turn.done.resolve({ kind: 'error' }), () => turn.done.resolve({ kind: 'error' }))
       const end = await turn.done.promise
@@ -577,18 +577,17 @@ export class StudioSessions {
       try { await this.ctx.sessionPersistence.flush() }
       catch (error) {
         if (!interrupted && !signal.aborted) throw error
-        turn.deferred.length = 0; turn.receipts.length = 0; delete turn.source
+        turn.receipts.length = 0; delete turn.source
       }
-      const outputs = [...turn.deferred, ...turn.receipts].sort((a, b) => a.source.eventSeq - b.source.eventSeq)
       // 读写检查之间没有 await，确保旧 Leader、超时轮次和已撤权发布都不会进入对话与飞书出箱。
       if (signal.aborted || !this.authority(agent, room, router, leader) || (router && this.store.routeControlled(message.id))) {
-        this.store.interruptTurn(message.id, (interrupted || signal.aborted) && !outputs.length && !turn.scheduled)
+        this.store.interruptTurn(message.id, (interrupted || signal.aborted) && !turn.scheduled)
         this.store.finishForward(message.id, 'Leader 轮次已中断；未自动重跑。', 'interrupted')
         this.wake()
         return
       }
       if (turn.source) this.store.recordMessageSource(message.id, turn.source)
-      if (!turn.scheduled) for (const { text, source } of outputs) this.store.addReply(message.id, text, source)
+      if (!turn.scheduled) for (const { text, source } of turn.receipts) this.store.addReply(message.id, text, source)
       if (turn.scheduled || end.kind === 'completed' || (end.kind === 'blocked' && turn.receipts.length > 0)) {
         // A pre-step operation can handle the owner input without starting a model step.
         this.store.finishMessage(message.id, 'completed')
@@ -599,15 +598,14 @@ export class StudioSessions {
           else this.store.finishForward(message.id, 'Leader 未提交可交付的回复。', 'failed')
         }
       } else if (interrupted) {
-        this.store.interruptTurn(message.id, !outputs.length)
+        this.store.interruptTurn(message.id, true)
         this.store.finishForward(message.id, 'Leader 轮次已中断；未自动重跑。', 'interrupted')
       } else {
         const code = end.error?.code
         const tag = code && /^[A-Z_]{1,64}$/.test(code) ? ` (${code})` : ''
         const text = `The Studio turn did not complete${tag}.`
-        this.store.finishMessage(message.id, 'failed', text)
+        this.store.failTurn(message.id, text)
         this.store.finishForward(message.id, text, 'failed')
-        if (!outputs.length && !turn.published) this.store.addReply(message.id, text)
       }
       this.wake()
     } finally {
@@ -638,17 +636,17 @@ export class StudioSessions {
     const turn = this.turns.get(agent.id)
     if (!turn || turn.agent !== agent || turn.ended || !turn.source || turn.scheduled || turn.signal.aborted) return
     if (frame.type === 'start') {
-      if (frame.turn !== turn.turn || turn.stream?.id === frame.attemptId) return
-      // 请求重试可以重播同一步的前缀。仅继承已经可见的块，新 attempt 不得接着发布旧的待观察文本。
-      const published = turn.stream && turn.stream.step === frame.step ? turn.stream.published : new Map<number, string>()
-      turn.stream = { id: frame.attemptId, step: frame.step, pending: new Map(), published, dispatch: false, unnamedTools: new Set() }
+      if (frame.turn !== turn.turn || turn.attempts.has(frame.attemptId) || (turn.stream && frame.step < turn.stream.step)) return
+      // 新 attempt 丢弃旧缓冲；已发布的同位置分段由 SQLite 跨 attempt 去重。
+      turn.attempts.add(frame.attemptId)
+      turn.stream = { id: frame.attemptId, step: frame.step, pending: new Map(), dispatch: false, unnamedTools: new Map() }
       return
     }
     const stream = turn.stream
     if (!stream || stream.id !== frame.attemptId || stream.closed) return
     if (frame.type === 'end') { stream.closed = true; stream.pending.clear(); return }
     const { chunk } = frame
-    if (chunk.type === 'block-end' && chunk.block.type === 'text' && chunk.block.text.trim() && stream.published.get(chunk.index) !== chunk.block.text) {
+    if (chunk.type === 'block-end' && chunk.block.type === 'text' && chunk.block.text.trim()) {
       stream.pending.set(chunk.index, chunk.block.text)
     }
     const block = chunk.type === 'block-start' ? chunk.blockType : undefined
@@ -659,19 +657,21 @@ export class StudioSessions {
       const { id: messageId, conversationId, topicId } = turn.message
       this.activity?.({ kind: 'activity', messageId, conversationId, topicId, phase })
     }
-    // block-start 没有工具名。等首个带名称的帧再决定能否发布，避免派工说明抢在宿主登记回执前发出。
-    if (chunk.type === 'block-start' && block === 'tool-call') stream.unnamedTools.add(chunk.index)
+    // 工具名可能只到了前缀；没排除派工之前，不能把这个工具当作可发布进度的边界。
+    if (chunk.type === 'block-start' && block === 'tool-call') stream.unnamedTools.set(chunk.index, '')
     const name = chunk.type === 'tool-call-delta' ? chunk.name : chunk.type === 'block-end' && chunk.block.type === 'tool-call' ? chunk.block.name : undefined
     if (name && 'index' in chunk) {
-      stream.dispatch ||= name === WORKER_DELEGATE || name === FORWARD_PROJECT
-      stream.unnamedTools.delete(chunk.index)
+      const prefix = stream.unnamedTools.get(chunk.index) ?? ''
+      const assembled = chunk.type === 'block-end' || name.startsWith(prefix) ? name : prefix + name
+      stream.dispatch ||= assembled === WORKER_DELEGATE || assembled === FORWARD_PROJECT
+      if (chunk.type !== 'block-end' && [WORKER_DELEGATE, FORWARD_PROJECT].some(tool => tool.startsWith(assembled))) stream.unnamedTools.set(chunk.index, assembled)
+      else stream.unnamedTools.delete(chunk.index)
     }
     if ((block === 'reasoning' || name) && stream.pending.size && !stream.dispatch && !stream.unnamedTools.size && this.canPublish(turn)) {
-      for (const [index, text] of stream.pending) {
-        this.store.addReply(turn.message.id, compact(text, STUDIO_TEXT_LIMIT))
-        stream.published.set(index, text); stream.pending.delete(index)
-      }
-      turn.published = true
+      // reasoning 打开时后续工具尚不可知。若后来才出现派工，保留已交付进度，不再补发该步其余文字。
+      this.store.publishSegments(turn.message.id, `step:${stream.step}`, [...stream.pending].map(([index, text]) =>
+        ({ index, text: compact(text, STUDIO_TEXT_LIMIT), kind: 'progress' })))
+      stream.pending.clear()
       this.wake()
     }
   }
@@ -687,27 +687,23 @@ export class StudioSessions {
       if (!this.canPublish(active) || (active.lastMessageSeq !== undefined && event.seq <= active.lastMessageSeq)) return
       active.lastMessageSeq = event.seq
       const { content } = event.data.message
-      // 一个 attempt 的提交早于其 end 帧。逐次消费已发布块，后续 step 的同文回复仍是独立消息。
-      const published = active.stream && active.stream.step === event.data.step ? [...active.stream.published.values()] : []
-      const text = visible(content.filter(block => {
-        if (block.type !== 'text') return false
-        const index = published.indexOf(block.text)
-        if (index < 0) return true
-        published.splice(index, 1); return false
-      }))
-      if (text.trim()) {
-        const output = compact(text, STUDIO_TEXT_LIMIT)
-        if (content.some(block => block.type === 'tool-call' && (block.name === WORKER_DELEGATE || block.name === FORWARD_PROJECT))) {
-          active.deferred.push({ text: output, source })
-        } else {
-          this.store.addReply(active.message.id, output, source)
-          active.published = true
-          this.wake()
-        }
-      }
+      const dispatch = active.stream?.step === event.data.step && active.stream?.dispatch
+        || content.some(block => block.type === 'tool-call' && (block.name === WORKER_DELEGATE || block.name === FORWARD_PROJECT))
+      const hasTool = content.some(block => block.type === 'tool-call')
+      const lastText = content.findLastIndex(block => block.type === 'text' && block.text.trim() !== '')
+      const finishesReply = !dispatch && !hasTool && lastText >= 0 && !content.slice(lastText + 1).some(block => block.type === 'reasoning')
       if (active.leader) {
-        if (text.trim() && !content.some(block => block.type === 'tool-call')) active.finalLeaderText = compact(text, 1_500)
+        const text = visible(content)
+        if (finishesReply) active.finalLeaderText = compact(text, 1_500)
         else delete active.finalLeaderText
+      }
+      if (dispatch) return
+      // 已提交事件与流帧共用位置键。正文后又进思考或工具的分段不是最终答复。
+      const segments = content.flatMap((block, index) => block.type === 'text' && block.text.trim() ? [{ index,
+        text: compact(block.text, STUDIO_TEXT_LIMIT), kind: finishesReply && index === lastText ? 'final' as const : 'progress' as const }] : [])
+      if (segments.length) {
+        this.store.publishSegments(active.message.id, event.data.step === undefined ? `seq:${event.seq}` : `step:${event.data.step}`, segments, source)
+        this.wake()
       }
       return
     }

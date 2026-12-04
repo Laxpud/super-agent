@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { studioRecordRole, studioRecords, studioSession } from './domain.ts'
 import {
-  ASSISTANT_CONVERSATION, GUARD_PENDING_PREFIX, GUARD_PENDING_TEXT_HINT, STUDIO_PAGE_SIZE, STUDIO_TEXT_LIMIT,
+  ASSISTANT_CONVERSATION, SELF_UPDATE_PENDING_ID, GUARD_PENDING_PREFIX, GUARD_PENDING_TEXT_HINT, STUDIO_PAGE_SIZE, STUDIO_TEXT_LIMIT,
   type StudioArtifact, type StudioForwardStatus, type StudioForwardSummary, type StudioMessage, type StudioModel, type StudioPage, type StudioPending,
   type StudioSend, type StudioSessionRecord, type StudioSettings, type StudioSource,
 } from './protocol.ts'
@@ -28,6 +28,12 @@ export interface StudioFeishuDelivery {
   inThread?: boolean
   cardMessageId?: string
 }
+
+export interface FeishuReactionKey { bindingGeneration: number; remoteMessageId: string; reactionId: string }
+export interface StudioFeishuReaction extends FeishuReactionKey {
+  studioMessageId: string; emoji: string; state: 'active' | 'pending_delete'; attempts: number; updatedAt: number
+}
+export type NewFeishuReaction = Omit<StudioFeishuReaction, 'state' | 'attempts' | 'updatedAt'>
 
 /** Identifies expected conflicts without exposing raw SQLite errors to the caller's transport. */
 export class StudioStoreError extends Error {
@@ -140,6 +146,29 @@ export const STUDIO_SCHEMA = `
     WHERE state = 'sent' AND kind <> 'pending-update';
 `
 
+// V2 关系图不变；旧 Host 不读取这些辅助索引，仍可打开并写入同一账本。
+const SEGMENT_SCHEMA = `CREATE TABLE IF NOT EXISTS agent_studio_reply_segment (
+  request_id TEXT NOT NULL REFERENCES agent_studio_message(id), step_key TEXT NOT NULL, segment_index INTEGER NOT NULL,
+  message_id TEXT NOT NULL UNIQUE REFERENCES agent_studio_message(id), kind TEXT NOT NULL CHECK(kind IN ('progress','final')),
+  source_session_id TEXT, source_event_seq INTEGER, PRIMARY KEY(request_id, step_key, segment_index)
+) STRICT;`
+
+const FEISHU_AUX_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS agent_studio_feishu_reaction (
+    binding_generation INTEGER NOT NULL, studio_message_id TEXT NOT NULL REFERENCES agent_studio_message(id),
+    remote_message_id TEXT NOT NULL, reaction_id TEXT NOT NULL, emoji TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('active', 'pending_delete')), attempts INTEGER NOT NULL CHECK(attempts >= 0),
+    updated_at INTEGER NOT NULL, PRIMARY KEY(binding_generation, remote_message_id, reaction_id)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS agent_studio_reaction_state ON agent_studio_feishu_reaction(binding_generation, state, updated_at);
+  CREATE TABLE IF NOT EXISTS agent_studio_feishu_delivery_part (
+    delivery_id TEXT NOT NULL REFERENCES agent_studio_feishu_outbox(id), studio_message_id TEXT NOT NULL REFERENCES agent_studio_message(id),
+    part_index INTEGER NOT NULL CHECK(part_index >= 0), remote_id TEXT NOT NULL, PRIMARY KEY(delivery_id, part_index)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS agent_studio_part_remote ON agent_studio_feishu_delivery_part(remote_id);
+`
+
+interface ReplySegment { index: number; text: string; kind: 'progress' | 'final' }
 export const TASK_WRITE_PENDING_PREFIX = 'task-write:'
 
 /** V2 的转发关系绑定到原始用户消息、目标项目消息及具体管理版本。 */
@@ -188,8 +217,8 @@ interface MessageRow {
   reply_count: number
   status: StudioMessage['status'] | null
   error: string | null
-  source_session_id: string | null
-  source_event_seq: number | null
+  resolved_session_id: string | null
+  resolved_event_seq: number | null
   artifacts: string | null
   feishu_delivery: DeliveryState | null
   feishu_generation: number | null
@@ -230,16 +259,18 @@ interface DeliveryRow {
   kind: StudioFeishuDelivery['kind']
   state: DeliveryState
   message_id: string | null
+  remote_id: string | null
   pending_id: string | null
   parent_message_id: string | null
 }
 interface CandidateRow extends DeliveryRow { parent_remote: string | null; card_remote: string | null }
 
 // Count topic descendants, not links from automatic responses on the main timeline.
-const MESSAGES = `SELECT m.*,
+const MESSAGES = `SELECT m.*, COALESCE(m.source_session_id, seg.source_session_id) AS resolved_session_id,
+  COALESCE(m.source_event_seq, seg.source_event_seq) AS resolved_event_seq,
   (SELECT COUNT(*) FROM agent_studio_message child WHERE child.conversation_id = m.conversation_id AND child.topic_id = m.id) AS reply_count,
   (SELECT state FROM agent_studio_feishu_outbox WHERE message_id = m.id) AS feishu_delivery
-  FROM agent_studio_message m`
+  FROM agent_studio_message m LEFT JOIN agent_studio_reply_segment seg ON seg.message_id = m.id`
 
 function decodeMessage(row: MessageRow): StudioMessage {
   const delivery = row.feishu_delivery
@@ -251,8 +282,8 @@ function decodeMessage(row: MessageRow): StudioMessage {
     ...(row.quote_id !== null && row.quote_text !== null && { quote: { messageId: row.quote_id, text: row.quote_text } }),
     ...(row.status && { status: row.status }),
     ...(row.error !== null && { error: row.error }),
-    ...(row.source_session_id !== null && row.source_event_seq !== null && {
-      source: { sessionId: row.source_session_id, eventSeq: row.source_event_seq },
+    ...(row.resolved_session_id !== null && row.resolved_event_seq !== null && {
+      source: { sessionId: row.resolved_session_id, eventSeq: row.resolved_event_seq },
     }),
     ...(row.artifacts !== null && { artifacts: JSON.parse(row.artifacts) as StudioArtifact[] }),
     ...(delivery !== null && { feishuDelivery: delivery === 'queued' || delivery === 'claimed' ? 'pending' : delivery }),
@@ -308,7 +339,10 @@ function confirmationNotice(item: StudioPending): string {
 export class StudioStore {
   constructor(private readonly db: DatabaseSync, private readonly assertActive: () => void, private readonly unifiedSessions = false,
     private readonly assertReadable = assertActive, private readonly changed?: () => void) {
-    if (!unifiedSessions) this.write(() => db.exec(STUDIO_SCHEMA))
+    this.write(() => {
+      if (!unifiedSessions) db.exec(STUDIO_SCHEMA)
+      db.exec(SEGMENT_SCHEMA + FEISHU_AUX_SCHEMA)
+    }, false)
   }
 
   private write<T>(operation: () => T, notify = true): T {
@@ -397,7 +431,7 @@ export class StudioStore {
       }
       if (feishu) {
         if (!binding || createdAt <= binding.cutover) throw new Error('Studio Feishu message is not newer than the active binding')
-        if (this.sentRemote(binding.generation, feishu.id)) throw new Error('Studio Feishu message ID already belongs to an outbound delivery')
+        if (this.sentRemote(binding.generation, feishu.id) || this.deliveryPart(binding.generation, feishu.id)) throw new Error('Studio Feishu message ID already belongs to an outbound delivery')
         if (feishu.threadId !== undefined) requireId(feishu.threadId, 'Feishu thread ID')
       }
 
@@ -576,13 +610,66 @@ export class StudioStore {
     })
   }
 
-  /** 只结算仍在运行的轮次；中断状态、一次性回复和出箱同事务写入。已回复或由所有者改向/停止的不再提醒。 */
+  /** 只结算仍在运行的轮次；中断状态、一次性回复和出箱同事务写入。已发终态/控制回复或由所有者改向/停止的不再提醒。 */
   interruptTurn(id: string, notify: boolean): void {
     this.write(() => {
       if (!this.db.prepare(`UPDATE agent_studio_message SET status = 'interrupted', error = 'The Studio turn was interrupted.'
         WHERE id = ? AND status = 'running'`).run(id).changes) return
-      if (notify && !this.routeControlled(id) && !this.db.prepare("SELECT 1 FROM agent_studio_message WHERE reply_to = ? AND role != 'user'").get(id)) {
-        this.addReplyInTx(id, '本轮处理已中断，请核查状态或重试。')
+      if (notify) this.notifyInterruptionInTx(id)
+    })
+  }
+
+  private hasTerminalReply(id: string): boolean {
+    // 未登记分段的旧版回复、宿主控制回执和确认通知都保留原有抑制行为。
+    return !!this.db.prepare(`SELECT 1 FROM agent_studio_message m WHERE m.reply_to = ? AND m.role <> 'user'
+      AND NOT EXISTS (SELECT 1 FROM agent_studio_reply_segment s WHERE s.message_id = m.id AND s.kind = 'progress') LIMIT 1`).get(id)
+  }
+
+  private notifyInterruptionInTx(id: string): void {
+    if (this.routeControlled(id) || this.hasTerminalReply(id)) return
+    // 直接项目对话只发这一条宿主中断通知，不镜像模型正文；转发输入另有原入口回执，不额外广播。
+    const direct = this.db.prepare("SELECT 1 FROM agent_studio_message WHERE id = ? AND channel <> 'studio'").get(id)
+    this.addReplyInTx(id, '本轮处理已中断，请核查状态或重试。', undefined, undefined, !!direct)
+  }
+
+  /** 已有进度不能充当失败结果；状态与失败通知同事务提交，重放不会重新通知。 */
+  failTurn(id: string, text: string): void {
+    this.write(() => {
+      if (this.db.prepare(`UPDATE agent_studio_message SET status = 'failed', error = ?
+        WHERE id = ? AND status IN ('queued', 'running')`).run(text, id).changes && !this.routeControlled(id) && !this.hasTerminalReply(id)) {
+        this.addReplyInTx(id, text)
+      }
+    })
+  }
+
+  /** 以步号（无步号则用原生事件序号）和块下标认领正文，而非依赖重试可能改写的文本。
+   * 同一原生事件可对应多个回复，因此逐段来源放在辅助表，不改 V2 主消息的唯一约束。 */
+  publishSegments(requestId: string, stepKey: string, segments: readonly ReplySegment[], source?: StudioSource): void {
+    if (!segments.length) return
+    this.write(() => {
+      if (source) this.validateSource(source)
+      const parent = this.db.prepare('SELECT status FROM agent_studio_message WHERE id = ?').get(requestId)
+      if (parent?.status !== 'running' || this.routeControlled(requestId)) return
+      // 升级前的 V2 事件可能已经整条投递；重放不能再补一份分段版。
+      if (source && this.messageBySource(source)) return
+      const read = this.db.prepare(`SELECT s.message_id, s.kind, m.text FROM agent_studio_reply_segment s
+        JOIN agent_studio_message m ON m.id = s.message_id WHERE s.request_id = ? AND s.step_key = ? AND s.segment_index = ?`)
+      for (const { index, text, kind } of segments) {
+        requireTime(index, 'segment index')
+        let key = stepKey, prior = read.get(requestId, key, index)
+        if (source && kind === 'final' && prior?.kind === 'progress' && prior.text !== text) {
+          // 重试可能把「进度 → 思考」改成同一下标的单块最终答案；保留已投递进度，另认领本步唯一的终态修正。
+          key += ':final'; prior = read.get(requestId, key, index)
+        }
+        if (prior) {
+          // 已交付块不可撤回。重试改写同一位置时既不重发，也不给旧文本挂上不实的原生来源。
+          if (source && prior.text === text) this.db.prepare(`UPDATE agent_studio_reply_segment SET kind = ?, source_session_id = ?, source_event_seq = ?
+            WHERE message_id = ? AND source_event_seq IS NULL`).run(kind, source.sessionId, source.eventSeq, prior.message_id!)
+          continue
+        }
+        const reply = this.addReplyInTx(requestId, text)
+        this.db.prepare(`INSERT INTO agent_studio_reply_segment VALUES (?, ?, ?, ?, ?, ?, ?)`)
+          .run(requestId, key, index, reply.id, kind, source?.sessionId ?? null, source?.eventSeq ?? null)
       }
     })
   }
@@ -645,8 +732,13 @@ export class StudioStore {
   /** Recover only known facts: live turns stopped, old native prompts cannot grant consent, and claimed sends may have happened. */
   recover(): void {
     this.write(() => {
-      this.db.exec(`UPDATE agent_studio_message SET status = 'interrupted' WHERE status IN ('queued', 'running');
-        DELETE FROM agent_studio_parallel_turn;
+      const interrupted = this.db.prepare(`UPDATE agent_studio_message SET status = 'interrupted' WHERE status IN ('queued', 'running')
+        RETURNING id, channel`).all()
+      for (const row of interrupted) {
+        // 转发到项目的系统输入仍由下面的原路通知处理；直接对话沿用运行中断的同一判定。
+        if (row.channel !== 'studio') this.notifyInterruptionInTx(String(row.id))
+      }
+      this.db.exec(`DELETE FROM agent_studio_parallel_turn;
         UPDATE agent_studio_feishu_outbox SET state = 'unconfirmed' WHERE state = 'claimed'`)
       if (this.unifiedSessions) {
         const arms = this.db.prepare(`${FORWARD_SELECT} WHERE f.status IN ('registered', 'running') OR (f.status = 'delegated'
@@ -723,10 +815,12 @@ export class StudioStore {
         item.answer ?? null, item.answeredBy ?? null)
     if (item.kind === 'confirmation' && item.messageId) {
       const request = this.messageRow(item.messageId, item.conversationId)
-      if (request?.role === 'user') this.db.prepare(`INSERT INTO agent_studio_message
+      // 设置页没有用户消息，用待办本身作 Assistant 主时间线的稳定锚点；飞书只投一张确认卡。
+      const standalone = item.id === item.messageId && item.conversationId === ASSISTANT_CONVERSATION && SELF_UPDATE_PENDING_ID.test(item.id)
+      if (request?.role === 'user' || standalone) this.db.prepare(`INSERT INTO agent_studio_message
         (id, conversation_id, role, channel, text, created_at, topic_id, reply_to) VALUES (?, ?, ?, 'studio', ?, ?, ?, ?)`)
         .run(item.id, item.conversationId, item.conversationId === ASSISTANT_CONVERSATION ? 'assistant' : 'leader',
-          confirmationNotice(item), item.createdAt, request.topic_id, request.id)
+          confirmationNotice(item), item.createdAt, request?.topic_id ?? null, request?.id ?? null)
     }
     const binding = this.binding()
     if (binding && item.createdAt >= binding.cutover) {
@@ -864,11 +958,75 @@ export class StudioStore {
 
   feishuCutover(scope: string): number | undefined { this.assertReadable(); return this.binding(scope)?.cutover }
 
-  feishuMessage(scope: string, remoteId: string): StudioMessage | undefined {
+  feishuBindingGeneration(scope: string): number | undefined { this.assertReadable(); return this.binding(scope)?.generation }
+
+  /** 每个真实贴出的 reaction 都需保存。相同回执幂等，不能用重送的 active 覆盖已经登记的清理意图。 */
+  upsertFeishuReaction(input: NewFeishuReaction): boolean {
+    return this.write(() => {
+      const { bindingGeneration, studioMessageId, remoteMessageId, reactionId, emoji } = input
+      requireId(reactionId, 'reaction ID'); requireId(emoji, 'reaction emoji')
+      if (this.binding()?.generation !== bindingGeneration || this.feishuMessageRow(bindingGeneration, remoteMessageId)?.id !== studioMessageId) return false
+      this.db.prepare(`INSERT INTO agent_studio_feishu_reaction VALUES (?, ?, ?, ?, ?, 'active', 0, ?)
+        ON CONFLICT(binding_generation, remote_message_id, reaction_id) DO NOTHING`)
+        .run(bindingGeneration, studioMessageId, remoteMessageId, reactionId, emoji, Date.now())
+      return !!this.db.prepare(`SELECT 1 FROM agent_studio_feishu_reaction WHERE binding_generation = ? AND remote_message_id = ?
+        AND reaction_id = ? AND studio_message_id = ? AND emoji = ?`).get(bindingGeneration, remoteMessageId, reactionId, studioMessageId, emoji)
+    }, false)
+  }
+
+  markFeishuReactionPendingDelete(key: FeishuReactionKey): boolean {
+    return this.write(() => !!this.db.prepare(`UPDATE agent_studio_feishu_reaction SET state = 'pending_delete', updated_at = ?
+      WHERE binding_generation = ? AND remote_message_id = ? AND reaction_id = ? AND state = 'active'`)
+      .run(Date.now(), key.bindingGeneration, key.remoteMessageId, key.reactionId).changes, false)
+  }
+
+  recordFeishuReactionAttempt(key: FeishuReactionKey): boolean {
+    return this.write(() => !!this.db.prepare(`UPDATE agent_studio_feishu_reaction SET attempts = attempts + 1, updated_at = ?
+      WHERE binding_generation = ? AND remote_message_id = ? AND reaction_id = ? AND state = 'pending_delete'`)
+      .run(Date.now(), key.bindingGeneration, key.remoteMessageId, key.reactionId).changes, false)
+  }
+
+  removeFeishuReaction(key: FeishuReactionKey): boolean {
+    return this.write(() => !!this.db.prepare(`DELETE FROM agent_studio_feishu_reaction WHERE binding_generation = ?
+      AND remote_message_id = ? AND reaction_id = ? AND state = 'pending_delete'`).run(key.bindingGeneration, key.remoteMessageId, key.reactionId).changes, false)
+  }
+
+  private listFeishuReactions(generation: number, state: StudioFeishuReaction['state']): StudioFeishuReaction[] {
     this.assertReadable()
-    const binding = this.binding(scope)
-    const row = binding && this.feishuMessageRow(binding.generation, remoteId)
+    return this.db.prepare(`SELECT binding_generation AS bindingGeneration, studio_message_id AS studioMessageId,
+      remote_message_id AS remoteMessageId, reaction_id AS reactionId, emoji, state, attempts, updated_at AS updatedAt
+      FROM agent_studio_feishu_reaction WHERE binding_generation = ? AND state = ? ORDER BY updated_at, rowid`)
+      .all(generation, state) as unknown as StudioFeishuReaction[]
+  }
+
+  listActiveFeishuReactions(generation: number): StudioFeishuReaction[] { return this.listFeishuReactions(generation, 'active') }
+  listPendingDeleteFeishuReactions(generation: number): StudioFeishuReaction[] { return this.listFeishuReactions(generation, 'pending_delete') }
+
+  /** 收到每片的确切回执即登记，索引从 0 开始；Studio 消息和绑定代由出箱认领决定，而非调用方指定。 */
+  recordFeishuDeliveryPart(deliveryId: string, partIndex: number, remoteId: string): boolean {
+    return this.write(() => {
+      requireTime(partIndex, 'delivery part index'); requireId(remoteId, 'Feishu remote ID')
+      const row = this.db.prepare('SELECT * FROM agent_studio_feishu_outbox WHERE id = ?').get(deliveryId) as unknown as DeliveryRow | undefined
+      if (!row?.message_id || this.binding()?.generation !== row.generation) return false
+      const prior = this.db.prepare(`SELECT remote_id FROM agent_studio_feishu_delivery_part WHERE delivery_id = ? AND part_index = ?`).get(deliveryId, partIndex)
+      if (prior) return prior.remote_id === remoteId
+      if (row.state !== 'claimed' && (row.state !== 'sent' || (partIndex === 0 && row.remote_id !== remoteId))) return false
+      const main = this.sentRemote(row.generation, remoteId)
+      if ((main && (main.id !== deliveryId || partIndex !== 0)) || this.inboundId(row.generation, remoteId) || this.deliveryPart(row.generation, remoteId)) return false
+      this.db.prepare('INSERT INTO agent_studio_feishu_delivery_part VALUES (?, ?, ?, ?)').run(deliveryId, row.message_id, partIndex, remoteId)
+      return true
+    }, false)
+  }
+
+  /** 查当前绑定代的入站、出箱主回执及已确认分片；未绑定、旧代及未确认坐标均不可作回复锚点。 */
+  findMessageByFeishuRemoteId(remoteId: string, scope?: string): StudioMessage | undefined {
+    this.assertReadable()
+    const binding = this.binding(scope), row = binding && this.feishuMessageRow(binding.generation, remoteId)
     return row && decodeMessage(row)
+  }
+
+  feishuMessage(scope: string, remoteId: string): StudioMessage | undefined {
+    return this.findMessageByFeishuRemoteId(remoteId, scope)
   }
 
   feishuThread(scope: string, threadId: string): StudioMessage | undefined {
@@ -892,11 +1050,13 @@ export class StudioStore {
       const binding = this.binding(scope)
       if (!binding) return undefined
       const candidate = this.db.prepare(`SELECT d.*,
-          COALESCE(CASE WHEN parent.feishu_generation = d.generation THEN parent.feishu_id END, parent_send.remote_id, parent_card.remote_id) AS parent_remote,
+          COALESCE(CASE WHEN parent.feishu_generation = d.generation THEN parent.feishu_id END,
+            parent_send.remote_id, first_part.remote_id, parent_card.remote_id) AS parent_remote,
           card.remote_id AS card_remote
         FROM agent_studio_feishu_outbox d
         LEFT JOIN agent_studio_message parent ON parent.id = d.parent_message_id
         LEFT JOIN agent_studio_feishu_outbox parent_send ON parent_send.message_id = parent.id AND parent_send.generation = d.generation
+        LEFT JOIN agent_studio_feishu_delivery_part first_part ON first_part.delivery_id = parent_send.id AND first_part.part_index = 0
         LEFT JOIN agent_studio_feishu_outbox parent_card ON parent_card.pending_id = parent.id AND parent_card.generation = d.generation AND parent_card.kind = 'pending'
         LEFT JOIN agent_studio_feishu_outbox card ON d.kind = 'pending-update' AND card.pending_id = d.pending_id
           AND card.kind = 'pending' AND card.generation = d.generation
@@ -940,9 +1100,12 @@ export class StudioStore {
       let verified = false
       if (remoteId && remoteId.isWellFormed() && !remoteId.includes('\0') && binding?.generation === delivery.generation) {
         const existing = this.sentRemote(delivery.generation, remoteId)
+        const part = this.deliveryPart(delivery.generation, remoteId)
+        const first = this.db.prepare('SELECT remote_id FROM agent_studio_feishu_delivery_part WHERE delivery_id = ? AND part_index = 0').get(id)
         verified = delivery.kind === 'pending-update'
           ? existing?.kind === 'pending' && existing.pending_id === delivery.pending_id
-          : !existing && !this.inboundId(delivery.generation, remoteId)
+          : !existing && !this.inboundId(delivery.generation, remoteId) && (!first || first.remote_id === remoteId)
+            && (!part || (part.delivery_id === id && part.part_index === 0))
       }
       this.db.prepare('UPDATE agent_studio_feishu_outbox SET state = ?, remote_id = ? WHERE id = ?')
         .run(verified ? 'sent' : 'unconfirmed', verified ? remoteId! : null, id)
@@ -996,8 +1159,14 @@ export class StudioStore {
       .get(generation, remoteId)?.id as string | undefined
   }
 
+  private deliveryPart(generation: number, remoteId: string) {
+    return this.db.prepare(`SELECT p.delivery_id, p.part_index, p.studio_message_id FROM agent_studio_feishu_delivery_part p
+      JOIN agent_studio_feishu_outbox d ON d.id = p.delivery_id WHERE p.remote_id = ? AND d.generation = ?`)
+      .get(remoteId, generation) as { delivery_id: string; part_index: number; studio_message_id: string } | undefined
+  }
+
   private feishuMessageRow(generation: number, remoteId: string): MessageRow | undefined {
-    const id = this.inboundId(generation, remoteId) ?? this.sentRemote(generation, remoteId)?.message_id
+    const id = this.inboundId(generation, remoteId) ?? this.sentRemote(generation, remoteId)?.message_id ?? this.deliveryPart(generation, remoteId)?.studio_message_id
     return id ? this.messageRow(id) : undefined
   }
 

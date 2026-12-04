@@ -10,7 +10,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { ASSISTANT_PRESET, ownerRequest, WORKER_PRESET } from '../src/managed-worker/assistant.ts'
+import { ASSISTANT_PRESET, ownerRequest, withStudioOwnerContext, WORKER_PRESET } from '../src/managed-worker/assistant.ts'
 import { apply, Config } from '../src/managed-worker/index.ts'
 import { classifyProviderFailure, WorkerModelPolicy } from '../src/managed-worker/text-worker-model-policy.ts'
 import { StudioConfigurationControl, studioConfiguration } from '../src/studio/configuration.ts'
@@ -39,6 +39,27 @@ describe('Studio owner request provenance', () => {
   it('binds a native call or an unlogged bridge call to the sole current owner input', () => {
     expect(request([start, user, call])).toEqual(expected)
     expect(request([start, user])).toEqual(expected)
+  })
+  it('rejects replay and late unlogged calls across turns but admits a long turn with proven request context', async () => {
+    const events: object[] = [start, user, ...Array.from({ length: 400 }, () => ({ type: 'request/header', data: {} }))]
+    const session = { header: {}, get seq() { return events.length }, inheritedEventCount: 0, firstLiveSeq: 0, eventAt: (n: number) => events[n] }
+    const agent = { session, inbox: { nextStep: [], nextTurn: [] } } as unknown as Agent
+    const invoke = (id: string) => ownerRequest(agent, id, WORKER_DELEGATE)
+    const release = Promise.withResolvers<void>()
+    let late!: Promise<ReturnType<typeof invoke>>
+    withStudioOwnerContext(agent, 'request', () => {
+      expect(invoke('bridge')).toEqual(expected)
+      expect(invoke('bridge')).toBeUndefined()
+      late = release.promise.then(() => invoke('late-first-call'))
+    })
+    const second = { id: 'second', source: { kind: 'user', rpcId: 'second-request' }, content: [{ type: 'text', text: 'Second input' }] }
+    events.push(end, { type: 'turn/start', data: { turn: 2 } }, { ...user, data: second })
+    release.resolve(); expect(await late).toBeUndefined()
+    expect(invoke('bridge')).toBeUndefined(); expect(invoke('unattributed')).toBeUndefined()
+    withStudioOwnerContext(agent, 'second-request', () => {
+      expect(invoke('late-first-call')).toBeUndefined(); expect(invoke('bridge')).toBeUndefined()
+      expect(invoke('fresh')).toEqual({ sourceMessageId: second.id, sourceRequestId: second.source.rpcId, requestText: 'Second input' })
+    })
   })
   it('never falls back for mismatched, reordered, duplicate, completed or cross-turn native calls', () => {
     for (const events of [[start, user, { ...call, data: { ...call.data, name: 'other' } }],

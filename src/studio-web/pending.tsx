@@ -1,5 +1,5 @@
 /** 待处理事项只对仍有效的明确选项或文本开放回答。 */
-import { useId, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { GUARD_PENDING_PREFIX, type StudioPending } from '../studio/protocol.ts'
 import { StudioApiError } from './api.ts'
 import { createQuery, nextPage, useQuery } from './query.ts'
@@ -83,10 +83,11 @@ export function PendingCard({ item: snapshot, refresh, onAnswered, inMessage = f
 }
 
 export function Pending({ cursors = [] }: { cursors?: number[] }) {
-  const { t, call, open } = useStudio()
+  const { t, call, open, observe } = useStudio()
   const before = cursors.at(-1)
   const query = useMemo(() => createQuery(signal => call('pending', { before }, signal), before === undefined ? 4000 : undefined), [call, before])
   const result = useQuery(query)
+  useEffect(() => observe(event => { if (event.kind === 'update') query.reload() }), [observe, query])
   const next = nextPage(cursors, result.data?.next)
   const [answered, setAnswered] = useState(false)
   return <section className="as-detail">
