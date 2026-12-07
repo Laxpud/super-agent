@@ -1,5 +1,14 @@
 # 定制进展与下一步
 
+## 2026-12-07 · 对话界面飞书风微调与双端确认卡语义对齐记录
+
+围绕真实日常使用反馈完成 Web 对话界面交互微调、飞书风气泡视觉对齐与双端确认卡状态语义修复（未操作真实 DSH profile，未推送远端）：
+
+- **Web 输入框与按键偏好：**[input-prefs.ts](../../src/studio-web/input-prefs.ts)、[conversation.tsx](../../src/studio-web/conversation.tsx) 与 [settings.tsx](../../src/studio-web/settings.tsx) 默认采用 `Enter` 发送、`Shift + Enter` 换行（含 DSH 同款 IME 组合态 + 10 ms 保护窗、`Ctrl/Cmd + Enter` 兼容发送与自动增高上限 `22vh`），在输入栏发送按钮旁与「Studio 设置 → 对话 → 界面偏好」提供双向同步的 `Enter` / `Shift + Enter` 切换并持久化于浏览器 `localStorage`。
+- **Web 飞书风气泡与镜像来源配色：**[conversation.tsx](../../src/studio-web/conversation.tsx) 与 [styles.ts](../../src/studio-web/styles.ts) 按真实飞书浅/深色截图精准取色，Web 发出为飞书蓝（`#D2E3FF` / `#123062`），飞书发出与项目内转发（「转发自 Assistant」）为中性灰（`#F2F3F5` / `#2B2D30`），AI 回复为白底/抬升深底卡片配 1px 细边框（去掉 3px 左侧粗彩条）；全左对齐 + 32px 圆形头像 + 气泡外元信息 + 自适应宽度（代码块、宽表、产物、内嵌待办可按需展开）+ 5 分钟同角色同渠道连续消息分组（隐藏重复头像与作者、左侧相邻圆角 `10px → 4px`）+ 飞书风单行引用条与气泡下回复计数 + 桌面端悬停/键盘聚焦浮动操作栏。
+- **双端确认卡片状态语义对齐：**[feishu.ts](../../src/studio/feishu.ts) 与 [pending.tsx](../../src/studio-web/pending.tsx) 统一区分待确认（蓝，`info_outlined`）、已批准 / 已答复（绿，`done_outlined`）、已拒绝 / 已取消 / Guard 处理（中性灰，`close_outlined`，不再显示绿钩）与已失效（中性灰，`time_outlined`），并同步修复超长确认纯文本回退的 Guard 状态文案。
+- **实测验证：**`LC_ALL=C pnpm check` 退出 `0`（`tsc --noEmit` 通过、Vitest **72/72 个测试文件、1,536/1,536 项测试**全部通过，较 V1.1 收口净增 14 项回归用例、`tsdown` 全目标构建成功）；离线隔离 Host smoke（[studio-runtime.smoke.mjs](../../tests/fixtures/studio-runtime.smoke.mjs)，DSH `0.2.2-rc.5`）**12/12 项通过**；未操作真实 profile，真机浏览器与飞书卡片实拍效果待自举更新后复核。
+
 ## 2026-12-07 · V1.1 现场核验通过与正式收口记录
 
 V1.1 全部离线自动化验证、隔离宿主 smoke 与真实 `super-agent` profile 现场核验已正式通过并收口：
