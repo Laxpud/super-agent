@@ -2,6 +2,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { FeishuState, StudioModel, StudioSettings } from '../studio/protocol.ts'
 import { HostSettings } from './configuration.tsx'
+import { setSendKeyMode, useSendKeyMode } from './input-prefs.ts'
 import { createQuery, useQuery, type QuerySnapshot } from './query.ts'
 import { CONFIGURATION_SECTIONS, type ModelCatalog, type SettingsSection } from './settings-fields.tsx'
 import { Button, FailureNotice, PageHeading, QueryStatus, useStudio } from './ui.tsx'
@@ -140,6 +141,22 @@ function DialogueModels({ models, reload, locked, dirtyChange, busyChange }: {
     </form>
 }
 
+function InputPreferences() {
+  const { t } = useStudio()
+  const mode = useSendKeyMode(), id = useId()
+  return <section className="as-card as-fields">
+    <h3>{t('interfacePreferences')}</h3>
+    <fieldset className="as-setting-panel as-send-choices" aria-describedby={`${id}-hint`}>
+      <legend>{t('sendShortcut')}</legend>
+      {(['enter', 'shift-enter'] as const).map(value => <label key={value}>
+        <input type="radio" name={id} checked={mode === value} onChange={() => setSendKeyMode(value)} />
+        {t(`sendKey.${value}`)} · {t(`newlineKey.${value}`)}
+      </label>)}
+    </fieldset>
+    <p id={`${id}-hint`} className="as-muted">{t('sendKeyHint')}</p>
+  </section>
+}
+
 /** 设置各页共享模型目录，标签切换不丢草稿；宿主重载和即时模型保存不得并行。 */
 export function Settings({ section = 'models', dirtyChange, busyChange }: {
   section?: SettingsSection; dirtyChange: (dirty: boolean) => void; busyChange: (busy: boolean) => void
@@ -172,6 +189,7 @@ export function Settings({ section = 'models', dirtyChange, busyChange }: {
       </div>
     </nav>
     <div className="as-config-view" hidden={section !== 'models'}>
+      <InputPreferences />
       <DialogueModels models={models} reload={catalog.reload} locked={hostBusy || updatesBusy} dirtyChange={setModelDirty} busyChange={setModelBusy} />
       <section className="as-card as-fields">
         <div className="as-meta"><h3>{t('feishuConnection')}</h3>

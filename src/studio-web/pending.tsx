@@ -1,9 +1,19 @@
 /** 待处理事项只对仍有效的明确选项或文本开放回答。 */
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { GUARD_PENDING_PREFIX, type StudioPending } from '../studio/protocol.ts'
+import { GUARD_PENDING_CHOICES, GUARD_PENDING_PREFIX, type StudioPending } from '../studio/protocol.ts'
 import { StudioApiError } from './api.ts'
 import { createQuery, nextPage, useQuery } from './query.ts'
 import { Button, chatTitle, FailureNotice, PageHeading, Pager, QueryStatus, Time, useStudio } from './ui.tsx'
+
+/** resolved 只表示已处理；只有实际批准或答复的徽标使用成功色。 */
+function pendingBadge(item: StudioPending, guard: boolean) {
+  if (item.state === 'expired') return { state: 'expired', tone: 'neutral' } as const
+  if (item.state === 'pending') return { state: item.kind === 'confirmation' ? 'awaitingConfirmation' : 'pending', tone: 'info' } as const
+  if (guard) return { state: item.answer === GUARD_PENDING_CHOICES[0] ? 'taskCancelled' : 'waitCleared', tone: 'neutral' } as const
+  if (item.kind !== 'confirmation') return { state: 'answered', tone: 'success' } as const
+  if (item.answer !== undefined && item.answer === item.options[0]) return { state: 'approved', tone: 'success' } as const
+  return { state: item.answer?.startsWith('取消') ? 'cancelled' : 'rejected', tone: 'neutral' } as const
+}
 
 export function PendingCard({ item: snapshot, refresh, onAnswered, inMessage = false }: {
   item: StudioPending; refresh: () => void; onAnswered?: () => void; inMessage?: boolean
@@ -19,6 +29,7 @@ export function PendingCard({ item: snapshot, refresh, onAnswered, inMessage = f
   const inputId = useId()
   const blocked = item.kind === 'blocked'
   const guard = item.id.startsWith(GUARD_PENDING_PREFIX)
+  const badge = pendingBadge(item, guard)
   const answer = async (value: string) => {
     if (running.current || item.state !== 'pending' || !value.trim()) return
     running.current = true
@@ -48,7 +59,8 @@ export function PendingCard({ item: snapshot, refresh, onAnswered, inMessage = f
   const Container = inMessage ? 'section' : 'article'
   return <Container className={inMessage ? 'as-fields as-pending-item' : 'as-card as-pending-item'} data-pending-id={item.id}>
     <div className="as-meta">
-      <span className="as-pill">{t(`pendingKind.${item.kind}`)}</span><span className="as-pill">{t(`pendingState.${item.state}`)}</span>
+      <span className="as-pill">{t(`pendingKind.${item.kind}`)}</span>
+      <span className="as-pill as-pending-badge" data-state={badge.state} data-tone={badge.tone}>{t(`pendingState.${badge.state}`)}</span>
       {!inMessage && <Time value={item.createdAt} />}
     </div>
     <h3>{item.title}</h3>

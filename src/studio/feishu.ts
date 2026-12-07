@@ -101,27 +101,40 @@ function excerpt(text: string, limit: number): string {
   return characters.length <= limit ? text : `${characters.slice(0, limit).join('')}…`
 }
 
+/** 按实际答复选择标题、图标与说明。Guard 的首选项是取消任务，不代表批准执行。 */
+function pendingCardStatus(pending: StudioPending, hasChoices: boolean) {
+  const guard = pending.id.startsWith(GUARD_PENDING_PREFIX)
+  if (pending.state === 'pending') {
+    const waiting = { template: 'blue', token: 'info_outlined' }
+    if (pending.kind === 'confirmation') return { ...waiting, subtitle: '待你确认',
+      note: guard ? `${GUARD_PENDING_TEXT_HINT}\n待办 ID：${pending.id}` : '可直接回复这条消息说「批准」或「拒绝」，或在私聊用文字明确说明事项和决定。' }
+    if (pending.mobile === 'topic' && pending.kind === 'question' && pending.acceptsText) {
+      return { ...waiting, subtitle: '待你处理', note: '请在话题里直接回复这张卡片，Studio 才能将文字登记到此问题。' }
+    }
+    return hasChoices ? { ...waiting, subtitle: '待你处理', note: '请选择明确的答复。' }
+      : { ...waiting, subtitle: '仍待确认', note: '仍待确认：需要按该任务原有的控制流程处理。' }
+  }
+  if (pending.state === 'expired') return { template: 'grey', token: 'time_outlined', subtitle: '已失效', note: '此事项已失效，不能再处理。' }
+  const { answer, options } = pending
+  const reply = answer ? `答复：${excerpt(answer, 800)}` : ''
+  if (guard) return { template: 'grey', token: 'close_outlined', subtitle: !answer ? '已处理' : answer === options[0] ? '已取消任务' : '已解除等待', note: reply }
+  if (pending.kind !== 'confirmation') return { template: 'green', token: 'done_outlined', subtitle: '已答复', note: reply }
+  if (answer && answer === options[0]) return { template: 'green', token: 'done_outlined', subtitle: '已批准', note: '已记录批准，动作结果另行回报。' }
+  const cancelled = answer?.startsWith('取消') || options[1]?.startsWith('取消')
+  return { template: 'grey', token: 'close_outlined', subtitle: cancelled ? '已取消' : '已拒绝', note: '已记录拒绝。' }
+}
+
 /** 卡片只使用事项摘要；自由文本不作为 Markdown，交互控件保留全部原始选项或完全不展示。 */
 function renderPending(pending: StudioPending, appId: string): object {
   const choices = pending.state === 'pending' && pending.mobile === 'card'
     && pending.options.length <= MAX_CARD_CHOICES && pending.options.every(choice => callbackChoice.safeParse(choice).success)
     ? pending.options : []
-  const textReply = pending.state === 'pending' && pending.mobile === 'topic' && pending.kind === 'question' && pending.acceptsText
-  const textDecision = pending.state === 'pending' && pending.kind === 'confirmation'
-  const guard = pending.id.startsWith(GUARD_PENDING_PREFIX)
   const context = pending.conversationId === ASSISTANT_CONVERSATION ? 'Assistant 对话' : `项目对话：${excerpt(pending.conversationId, 120)}`
   const who = `发起人：${excerpt(pending.requester, 120)}`
   const where = pending.taskId ? `${context}\n任务：${excerpt(pending.taskId, 120)}` : context
-  const status = pending.state === 'expired' ? '已失效' : pending.state === 'resolved' ? '已处理'
-    : textDecision ? '待你确认' : choices.length || textReply ? '待你处理' : '仍待确认'
-  const resolution = pending.state === 'resolved'
-    ? `${status}${pending.answeredBy ? ` · 来自 ${pending.answeredBy === 'gui' ? 'GUI' : '飞书'}` : ''}`
-      + (pending.kind === 'confirmation' && !guard ? `\n${pending.answer === pending.options[0] ? '已记录批准，动作结果另行回报。' : '已记录拒绝。'}`
-        : pending.answer ? `\n答复：${excerpt(pending.answer, 800)}` : '')
-    : pending.state === 'expired' ? '此事项已失效，不能再处理。'
-      : textDecision ? guard ? `${GUARD_PENDING_TEXT_HINT}\n待办 ID：${pending.id}` : '可直接回复这条消息说「批准」或「拒绝」，或在私聊用文字明确说明事项和决定。'
-        : textReply ? '请在话题里直接回复这张卡片，Studio 才能将文字登记到此问题。'
-          : choices.length ? '请选择明确的答复。' : '仍待确认：需要按该任务原有的控制流程处理。'
+  const { subtitle, template, token, note } = pendingCardStatus(pending, choices.length > 0)
+  const source = pending.answeredBy ? ` · 来自 ${pending.answeredBy === 'gui' ? 'GUI' : '飞书'}` : ''
+  const resolution = pending.state === 'resolved' ? [subtitle + source, note].filter(Boolean).join('\n') : note
   // 将范围分段显示，不把原先用于限制卡片按钮的简短摘要当作完整确认信息。
   const detailChars = Array.from(pending.kind === 'confirmation' ? pending.detail : excerpt(pending.detail, 2_000))
   const details: string[] = []
@@ -129,9 +142,8 @@ function renderPending(pending: StudioPending, appId: string): object {
   return {
     schema: '2.0', config: { update_multi: true, enable_forward: false },
     header: {
-      title: plain(excerpt(pending.title || '待我处理', 100)), subtitle: plain(status),
-      template: pending.state === 'resolved' ? 'green' : pending.state === 'expired' ? 'grey' : 'blue',
-      icon: { tag: 'standard_icon', token: 'todo_colorful' },
+      title: plain(excerpt(pending.title || '待我处理', 100)), subtitle: plain(subtitle),
+      template, icon: { tag: 'standard_icon', token },
     },
     body: { direction: 'vertical', vertical_spacing: 'medium', elements: [
       { tag: 'column_set', background_style: 'grey-50', columns: [
@@ -150,10 +162,9 @@ function renderPending(pending: StudioPending, appId: string): object {
 
 /** 正文超过卡片容量时直接发完整文字，不能让批准只覆盖一份截断的摘要。 */
 function confirmationText(item: StudioPending): string {
-  const status = item.state === 'pending' ? '待你确认' : item.state === 'expired' ? '确认已失效'
-    : item.answer === item.options[0] ? '已记录批准，动作结果另行回报' : '已记录拒绝'
-  return `${status} · ${item.requester}\n${item.title}（${item.id}）${item.taskId ? `\n任务：${item.taskId}` : ''}`
-    + (item.state === 'pending' ? `\n\n${item.detail}\n\n可直接回复这条消息说「批准」或「拒绝」。` : '')
+  const { subtitle, note } = pendingCardStatus(item, false)
+  return `${subtitle} · ${item.requester}\n${item.title}（${item.id}）${item.taskId ? `\n任务：${item.taskId}` : ''}`
+    + (item.state === 'pending' ? `\n\n${item.detail}` : '') + (note ? `\n\n${note}` : '')
 }
 
 /** 为一个已配置的所有者私聊管理长连接；输入和投递结果均由宿主账本登记。 */

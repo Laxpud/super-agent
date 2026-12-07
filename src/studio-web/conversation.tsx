@@ -1,6 +1,7 @@
 /** 主时间线、独立话题和跨分页的原消息入口。 */
 import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { ASSISTANT_CONVERSATION, STUDIO_TEXT_LIMIT, type StudioActivity, type StudioMessage, type StudioPending, type StudioResult } from '../studio/protocol.ts'
+import { setSendKeyMode, useSendKeyMode } from './input-prefs.ts'
 import { Markdown } from './markdown.tsx'
 import { PendingCard } from './pending.tsx'
 import { addressKey, reference, snippet, type Address } from './drafts.ts'
@@ -37,12 +38,21 @@ function useMessageActions() {
   }
 }
 
-function QuoteJump({ conversationId, id, text, drafting = false }: {
-  conversationId: string; id: string; text: string; drafting?: boolean
+/** 摘录快照不含作者。本页找不到原消息时只按 ID 读取，不翻页，也不从摘录猜测作者。 */
+function QuotedAuthor({ conversationId, id }: { conversationId: string; id: string }) {
+  const { call, t } = useStudio()
+  const query = useMemo(() => createQuery(signal => call('message', { conversationId, id }, signal)), [call, conversationId, id])
+  const { data } = useQuery(query)
+  return data ? t(`role.${data.role}`) : t('original')
+}
+
+function QuoteJump({ conversationId, id, text, role, drafting = false }: {
+  conversationId: string; id: string; text: string; role?: StudioMessage['role']; drafting?: boolean
 }) {
   const { t, open } = useStudio()
   return <button type="button" className="as-quote" onClick={() => open({ kind: 'original', conversationId, messageId: id })}>
-    <strong>{t(drafting ? 'quoting' : 'openOriginal')}</strong><span>{snippet(text) || t('noOutput')}</span>
+    <span className="as-visually-hidden">{t('openOriginal')}. </span>
+    {drafting ? t('quoting') : role ? t(`role.${role}`) : <QuotedAuthor conversationId={conversationId} id={id} />}: {snippet(text) || t('noOutput')}
   </button>
 }
 
@@ -54,45 +64,55 @@ function Avatar({ role }: { role: StudioMessage['role'] }) {
   </svg>
 }
 
-function Message({ message, inTopic = false, focused = false, readOnly = false, children }: {
-  message: StudioMessage; inTopic?: boolean; focused?: boolean; readOnly?: boolean; children?: ReactNode
+type MessageGroup = 'single' | 'start' | 'middle' | 'end'
+function Message({ message, group = 'single', quoteRole, inTopic = false, focused = false, readOnly = false, children }: {
+  message: StudioMessage; group?: MessageGroup; quoteRole?: StudioMessage['role']; inTopic?: boolean; focused?: boolean; readOnly?: boolean; children?: ReactNode
 }) {
   const { t, open } = useStudio()
   const { reply, quote } = useMessageActions()
   const original = useRef<HTMLElement>(null)
   useEffect(() => { if (focused) original.current?.focus() }, [focused, message.id])
-  return <article ref={original} className="as-message" data-role={message.role} data-message-id={message.id}
-    data-focused={focused || undefined} tabIndex={focused ? -1 : undefined}>
-    <header className="as-meta">
-      <Avatar role={message.role} />
-      <strong>{t(`role.${message.role}`)}</strong>{message.channel === 'feishu' && <span className="as-pill">{t('channel.feishu')}</span>}
-      <Time value={message.createdAt} />
-    </header>
-    {message.quote && <QuoteJump conversationId={message.conversationId} id={message.quote.messageId} text={message.quote.text} />}
-    {children ?? (message.text && (message.role === 'user' ? <div className="as-message-text">{message.text}</div> : <Markdown text={message.text} t={t} />))}
-    {(message.status || message.feishuDelivery) && <div className="as-meta">
-      {message.status && <span className="as-pill" data-tone={message.status === 'failed' ? 'error'
-        : message.status === 'interrupted' ? 'warn' : undefined}>{t(`status.${message.status}`)}</span>}
-      {message.feishuDelivery && <span className="as-pill" data-tone={message.feishuDelivery === 'unconfirmed' ? 'warn' : undefined}>
-        {t(`delivery.${message.feishuDelivery}`)}</span>}
-    </div>}
-    {message.error && <p className="as-error">{message.error}</p>}
-    {!!message.artifacts?.length && <div className="as-artifacts">
-      {message.artifacts.map((artifact, index) => <details key={index} className="as-artifact">
-        <summary>{artifact.title}</summary>
-        <div className="as-artifact-body" tabIndex={0} role="region" aria-label={artifact.title}><Markdown text={artifact.text} t={t} /></div>
-        <SourceButton source={artifact.source} />
-      </details>)}
-    </div>}
-    <footer className="as-actions">
-      {!readOnly && <><Button onClick={() => quote(message)}>{t('quote')}</Button>
-        <Button onClick={() => reply(message)}>{t('reply')}</Button></>}
-      {!inTopic && !message.topicId && message.replyCount > 0 && <Button onClick={() => open({ kind: 'chat',
+  const first = group === 'single' || group === 'start'
+  const author = t(`role.${message.role}`)
+  return <article ref={original} className="as-message" aria-label={author} data-role={message.role} data-message-id={message.id}
+    data-group={group} data-channel={message.channel} data-focused={focused || undefined} tabIndex={focused ? -1 : undefined}>
+    {first && <Avatar role={message.role} />}
+    <div className="as-message-column">
+      {first && <header className="as-meta as-byline">
+        <strong>{author}</strong>
+        {message.role === 'user' && message.channel !== 'gui' && <span className="as-channel">{t(`channel.${message.channel}`)}</span>}
+        <Time value={message.createdAt} />
+      </header>}
+      <div className="as-bubble-wrap">
+        <div className="as-bubble">
+          {message.quote && <QuoteJump conversationId={message.conversationId} id={message.quote.messageId} text={message.quote.text} role={quoteRole} />}
+          {children ?? (message.text && (message.role === 'user' ? <div className="as-message-text">{message.text}</div> : <Markdown text={message.text} t={t} />))}
+          {message.error && <p className="as-error">{message.error}</p>}
+          {!!message.artifacts?.length && <div className="as-artifacts">
+            {message.artifacts.map((artifact, index) => <details key={index} className="as-artifact">
+              <summary>{artifact.title}</summary>
+              <div className="as-artifact-body" tabIndex={0} role="region" aria-label={artifact.title}><Markdown text={artifact.text} t={t} /></div>
+              <SourceButton source={artifact.source} />
+            </details>)}
+          </div>}
+        </div>
+        {(!readOnly || message.source) && <div className="as-message-tools"><div className="as-actions" role="group" aria-label={t('messageActions')}>
+          {!readOnly && <><Button onClick={() => quote(message)}>{t('quote')}</Button>
+            <Button onClick={() => reply(message)}>{t('reply')}</Button></>}
+          {message.source && <SourceButton source={message.source} />}
+        </div></div>}
+      </div>
+      {(message.status || message.feishuDelivery) && <div className="as-meta">
+        {message.status && <span className="as-pill" data-tone={message.status === 'failed' ? 'error'
+          : message.status === 'interrupted' ? 'warn' : undefined}>{t(`status.${message.status}`)}</span>}
+        {message.feishuDelivery && <span className="as-pill" data-tone={message.feishuDelivery === 'unconfirmed' ? 'warn' : undefined}>
+          {t(`delivery.${message.feishuDelivery}`)}</span>}
+      </div>}
+      {!inTopic && !message.topicId && message.replyCount > 0 && <Button className="as-replies" onClick={() => open({ kind: 'chat',
         conversationId: message.conversationId, topicId: message.id })}>
         {message.replyCount === 1 ? t('openTopicOne') : t('openTopic', { count: message.replyCount })}
       </Button>}
-      {message.source && <SourceButton source={message.source} />}
-    </footer>
+    </div>
   </article>
 }
 
@@ -101,6 +121,14 @@ function Composer({ address, refresh }: { address: Address; refresh: () => void 
   const draft = useSyncExternalStore(drafts.subscribe, () => drafts.get(address), () => drafts.get(address))
   const inputId = useId()
   const input = useRef<HTMLTextAreaElement>(null)
+  const mode = useSendKeyMode(), switchLabel = t('changeSendKey', { mode: t(`sendKey.${mode}`) })
+  const composingRef = useRef(false), compositionEndAtRef = useRef(-Infinity)
+  useLayoutEffect(() => {
+    const node = input.current
+    if (!node) return
+    node.style.height = 'auto'
+    if (draft.text) node.style.height = `${node.scrollHeight + node.offsetHeight - node.clientHeight}px`
+  }, [draft.text])
   useEffect(() => { if (drafts.consumeFocus(address)) input.current?.focus() }, [address, draft.version, drafts])
   return <form className="as-composer" onSubmit={async event => {
     event.preventDefault()
@@ -116,10 +144,24 @@ function Composer({ address, refresh }: { address: Address; refresh: () => void 
     </div>}
     {draft.failure !== undefined && <FailureNotice failure={draft.failure} summary={t('sendFailed')} />}
     <label htmlFor={inputId} className="as-meta">{t('composer')}</label>
-    <textarea ref={input} id={inputId} placeholder={t('composerPlaceholder')} rows={2} maxLength={STUDIO_TEXT_LIMIT}
-      value={draft.text} onChange={event => drafts.edit(address, { text: event.currentTarget.value })} />
-    <div className="as-actions as-end"><Button type="submit" primary disabled={draft.sending || !draft.text.trim()}>
-      {t(draft.sending ? 'sending' : 'send')}</Button></div>
+    <textarea ref={input} id={inputId} placeholder={t('composerPlaceholder')} rows={1} maxLength={STUDIO_TEXT_LIMIT}
+      value={draft.text} onChange={event => drafts.edit(address, { text: event.currentTarget.value })}
+      onCompositionStart={() => { composingRef.current = true }}
+      onCompositionEnd={() => { composingRef.current = false; compositionEndAtRef.current = performance.now() }}
+      onKeyDown={event => {
+        // 有些输入法先结束组合，再派发同一次选词的 Enter；这 10 ms 内连默认行为也留给输入法。
+        if (event.defaultPrevented || event.key !== 'Enter' || event.nativeEvent.isComposing || event.keyCode === 229 || composingRef.current
+          || performance.now() - compositionEndAtRef.current < 10 || event.altKey || event.getModifierState('AltGraph')) return
+        const send = event.ctrlKey || event.metaKey ? event.ctrlKey !== event.metaKey && !event.shiftKey : event.shiftKey === (mode === 'shift-enter')
+        if (!send) return
+        event.preventDefault()
+        if (!event.repeat) event.currentTarget.form?.requestSubmit()
+      }} />
+    <div className="as-actions as-end">
+      <Button className="as-send-mode" title={switchLabel} aria-label={switchLabel} onClick={() => setSendKeyMode(mode === 'enter' ? 'shift-enter' : 'enter')}>
+        {t(`sendKey.${mode}`)}</Button>
+      <Button type="submit" primary disabled={draft.sending || !draft.text.trim()}>{t(draft.sending ? 'sending' : 'send')}</Button>
+    </div>
   </form>
 }
 
@@ -144,26 +186,37 @@ function TopicRoot({ conversationId, topicId, readOnly }: Required<Address> & { 
   </section>
 }
 
+function consecutive(a: StudioMessage, b: StudioMessage) {
+  return a.role === b.role && a.channel === b.channel && a.topicId === b.topicId && b.createdAt >= a.createdAt
+    && b.createdAt - a.createdAt <= 5 * 60_000 && new Date(a.createdAt).toDateString() === new Date(b.createdAt).toDateString()
+}
+
 /** 本页锚点保留待办及其决定：优先替换通知正文，否则挂在来源消息下。只有仍待处理的无锚点项留在输入框之前。 */
 function TimelineItems({ items, pending = [], refresh, readOnly, inTopic }: {
   items: StudioMessage[]; pending?: StudioPending[]; refresh: () => void; readOnly: boolean; inTopic: boolean
 }) {
-  const ids = new Set(items.map(message => message.id))
+  const byId = new Map(items.map(message => [message.id, message]))
   const notices = new Map<string, StudioPending>(), attached = new Map<string, StudioPending[]>()
   const remaining: StudioPending[] = []
   for (const item of pending) {
-    if (ids.has(item.id)) notices.set(item.id, item)
-    else if (item.messageId && ids.has(item.messageId)) {
+    if (byId.has(item.id)) notices.set(item.id, item)
+    else if (item.messageId && byId.has(item.messageId)) {
       const group = attached.get(item.messageId) ?? []
       group.push(item)
       attached.set(item.messageId, group)
     } else if (item.state === 'pending') remaining.push(item)
   }
   const card = (item: StudioPending) => <PendingCard key={item.id} item={item} refresh={refresh} />
-  return <>{items.map(message => {
-    const notice = notices.get(message.id)
+  // 只有消息之后实际插入的兄弟卡片才断组，替换消息正文的内嵌卡片不改变相邻关系。
+  const joinsPrevious = items.map((message, index) => {
+    const previous = items[index - 1]
+    return previous && !attached.has(previous.id) && consecutive(previous, message)
+  })
+  return <>{items.map((message, index) => {
+    const notice = notices.get(message.id), next = joinsPrevious[index + 1]
+    const group = joinsPrevious[index] ? next ? 'middle' : 'end' : next ? 'start' : 'single'
     return <Fragment key={message.id}>
-      <Message message={message} readOnly={readOnly} inTopic={inTopic}>
+      <Message message={message} group={group} quoteRole={message.quote && byId.get(message.quote.messageId)?.role} readOnly={readOnly} inTopic={inTopic}>
         {notice && <PendingCard item={notice} refresh={refresh} inMessage />}
       </Message>
       {attached.get(message.id)?.map(card)}
@@ -184,8 +237,12 @@ function Working({ phase, role }: { phase?: StudioActivity['phase'] | 'queued'; 
   const label = phase ?? last
   if (!label) return null
   return <div className="as-working" role="status" aria-hidden={phase ? undefined : true}>
-    <div className="as-message" data-role={role}><div className="as-meta"><Avatar role={role} /><strong>{t(`role.${role}`)}</strong>
-      <span className="as-dot" aria-hidden="true" />{t(`work.${label}`)}</div></div>
+    <div className="as-message" data-role={role}><Avatar role={role} />
+      <div className="as-message-column"><div className="as-meta as-byline"><strong>{t(`role.${role}`)}</strong></div>
+        <div className="as-bubble-wrap"><div className="as-bubble"><div className="as-meta">
+          <span className="as-dot" aria-hidden="true" />{t(`work.${label}`)}</div></div></div>
+      </div>
+    </div>
   </div>
 }
 

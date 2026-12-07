@@ -10,7 +10,7 @@ import { apply } from '../src/studio-web/index.tsx'
 import { STUDIO_WEB_BUILD_ID } from '../src/studio-web/api.ts'
 import { subscribeStudioEvents } from '../src/studio-web/events.ts'
 import { createQuery } from '../src/studio-web/query.ts'
-import { SELF_UPDATE_CHOICES, STUDIO_HEALTH, type StudioSelfUpdateRecord } from '../src/studio/protocol.ts'
+import { GUARD_PENDING_CHOICES, GUARD_PENDING_PREFIX, SELF_UPDATE_CHOICES, STUDIO_HEALTH, type StudioSelfUpdateRecord } from '../src/studio/protocol.ts'
 import { en, NS, zh, type T } from '../src/studio-web/locales.ts'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -52,6 +52,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
   vi.useRealTimers()
+  window.localStorage.removeItem('agent-studio.send-key-mode')
 })
 
 function node<E extends HTMLElement>(selector: string, root: ParentNode = document): E {
@@ -284,6 +285,7 @@ it('opens an older quote directly, keeps topic replies off the main timeline, an
   expect(document.body.textContent).not.toContain('Topic reply')
   expect(document.activeElement).toBe(node('h2'))
   expect(node('.as-timeline').tabIndex).toBe(0)
+  expect(node('.as-message .as-quote').textContent).toContain(`${en['role.user']}: Old excerpt`)
   await click(node('.as-message .as-quote'))
   expect(app.requests.at(-1)).toMatchObject({ op: 'message', input: { conversationId: 'assistant', id: 'old' } })
   expect(node('[data-focused][data-message-id="old"]').textContent).toContain(old.text)
@@ -379,21 +381,25 @@ it.each(['notice', 'source'] as const)('retains a resolved self-update confirmat
   await events.frame(studioUpdate)
   expect(node(atAnchor, panel)).toBe(card)
   expect(panel.querySelectorAll(`[data-pending-id="${id}"]`)).toHaveLength(1)
-  expect(card.textContent).toContain(en['pendingState.resolved'])
+  expect(card.textContent).toContain(en[anchor === 'notice' ? 'pendingState.approved' : 'pendingState.cancelled'])
   expect(card.textContent).toContain(answer)
   expect(card.textContent).toContain(en[`answerFrom.${answeredBy}`])
   expect(Array.from(card.querySelectorAll('button'), el => el.textContent)).toEqual([en.source])
 })
 
-it('keeps all three avatar roles left-aligned, renders only Feishu attribution and preserves literal owner input', async () => {
+it('keeps three avatar roles left-aligned, attributes mirrored owner messages and preserves literal input', async () => {
   const source = { sessionId: record.id, eventSeq: 3 }
   server(({ op }) => op === 'timeline' ? { items: [message('u', '**original**\nnext'),
     message('a', '# Analysis', { role: 'assistant', channel: 'studio', artifacts: [{ title: 'Result', text: '~~old~~', source }] }),
-    message('l', '*plan*', { role: 'leader', channel: 'studio' }), message('f', 'Mobile', { channel: 'feishu' })] } : undefined)
+    message('l', '*plan*', { role: 'leader', channel: 'studio' }), message('f', 'Mobile', { channel: 'feishu' }),
+    message('forward', 'Forwarded request', { channel: 'studio' })] } : undefined)
   await render(slots().main)
   for (const role of ['user', 'assistant', 'leader']) {
     const row = node(`[data-role="${role}"]`)
-    expect(node('.as-avatar', row).getAttribute('aria-hidden')).toBe('true')
+    const avatar = node('.as-avatar', row)
+    expect(avatar.getAttribute('aria-hidden')).toBe('true')
+    expect(getComputedStyle(avatar).width).toBe('32px')
+    expect(getComputedStyle(avatar).borderRadius).toBe('50%')
     expect(getComputedStyle(row).alignSelf).toBe('start')
     expect(getComputedStyle(row).width).toBe('100%')
   }
@@ -401,7 +407,55 @@ it('keeps all three avatar roles left-aligned, renders only Feishu attribution a
   expect(node('[data-message-id="a"] h1').textContent).toBe('Analysis')
   expect(node('[data-message-id="l"] em').textContent).toBe('plan')
   expect(node('.as-artifact del').textContent).toBe('old')
-  expect(Array.from(document.querySelectorAll('.as-message header .as-pill'), pill => pill.textContent)).toEqual([en['channel.feishu']])
+  expect(Array.from(document.querySelectorAll('.as-message header .as-channel'), pill => pill.textContent)).toEqual([en['channel.feishu'], en['channel.studio']])
+  expect(['u', 'f', 'forward'].map(id => node(`[data-message-id="${id}"]`).dataset.channel)).toEqual(['gui', 'feishu', 'studio'])
+  const colors = () => ['--as-web-bubble', '--as-mirror-bubble'].map(key => getComputedStyle(node('.as-studio')).getPropertyValue(key).trim())
+  expect(colors()).toEqual(['#D2E3FF', '#F2F3F5'])
+  document.body.setAttribute('data-ds-dark-theme', '')
+  try { expect(colors()).toEqual(['#123062', '#2B2D30']) } finally { document.body.removeAttribute('data-ds-dark-theme') }
+})
+
+it('groups only adjoining messages in the same topic, local day and five-minute window, without crossing standalone cards', async () => {
+  const midnight = new Date(2026, 10, 25).getTime()
+  const row = (id: string, minutes: number, options: Partial<StudioMessage> = {}) => message(id, id, { createdAt: midnight + minutes * 60_000, ...options })
+  const items = [row('a', -20), row('b', -15), row('c', -10), row('timeout', -4), row('day', 0),
+    row('reverse', -1), row('mobile', -1, { channel: 'feishu' }), row('new-role', -1, { role: 'assistant', channel: 'feishu' }),
+    row('anchor', -1, { topicId: 't', role: 'assistant', channel: 'feishu' }), row('after-card', -1, { topicId: 't', role: 'assistant', channel: 'feishu' }),
+    row('reverse-clock', -2, { topicId: 't', role: 'assistant', channel: 'feishu' })]
+  const pending = [{ ...confirmation, messageId: 'anchor' }]
+  server(({ op }) => op === 'timeline' ? { items, pending } : undefined)
+  await render(slots().main)
+  const rows = Array.from(document.querySelectorAll<HTMLElement>('[data-message-id]'))
+  expect(rows.map(row => row.dataset.group)).toEqual(['start', 'middle', 'end', ...Array(8).fill('single')])
+  expect(node('[data-message-id="anchor"]').nextElementSibling?.getAttribute('data-pending-id')).toBe(confirmation.id)
+  for (const row of rows) {
+    const first = row.dataset.group === 'single' || row.dataset.group === 'start'
+    expect(!!row.querySelector('.as-avatar')).toBe(first)
+    expect(!!row.querySelector('header')).toBe(first)
+    expect(node('.as-bubble', row).querySelector('header, .as-avatar')).toBeNull()
+  }
+})
+
+it('distinguishes confirmation and Guard decisions from answered questions and expired items', async () => {
+  const scenarios = [
+    [confirmation, 'awaitingConfirmation', 'info'], [{ ...confirmation, kind: 'question' }, 'pending', 'info'],
+    [{ ...confirmation, state: 'resolved', answer: 'Approve' }, 'approved', 'success'],
+    [{ ...confirmation, state: 'resolved', answer: 'Decline' }, 'rejected', 'neutral'],
+    [{ ...confirmation, state: 'resolved', options: [...SELF_UPDATE_CHOICES], answer: SELF_UPDATE_CHOICES[1] }, 'cancelled', 'neutral'],
+    ...GUARD_PENDING_CHOICES.map((answer, index) => [{ ...confirmation, id: GUARD_PENDING_PREFIX, state: 'resolved', options: [...GUARD_PENDING_CHOICES], answer },
+      index === 0 ? 'taskCancelled' : 'waitCleared', 'neutral'] as const),
+    [{ ...confirmation, state: 'resolved', kind: 'question', answer: 'Maybe' }, 'answered', 'success'],
+    [{ ...confirmation, state: 'expired' }, 'expired', 'neutral'],
+  ] as const
+  const items = scenarios.map(([item], index) => ({ ...item, id: `${item.id}${index}` }))
+  server(({ op }) => op === 'pending' ? { items } : undefined)
+  await render(slots().main)
+  await click(en.pending)
+  for (const [index, [, state, tone]] of scenarios.entries()) {
+    const badge = node(`[data-pending-id="${items[index]!.id}"] [data-state]`)
+    expect(badge.dataset).toMatchObject({ state, tone })
+    expect(badge.textContent).toBe(en[`pendingState.${state}`])
+  }
 })
 
 it.each([{ items: [null] }, { items: [], pending: [{}] }])('retains the current timeline and retries when its messages or pending cards are unreadable', async invalid => {
@@ -420,6 +474,80 @@ it.each([{ items: [null] }, { items: [], pending: [{}] }])('retains the current 
   expect(timeline.textContent).toContain('Saved earlier')
   await click(en.retry, timeline)
   expect(timeline.querySelector('[role="alert"]')).toBeNull()
+})
+
+async function pressEnter(input: HTMLTextAreaElement, init: KeyboardEventInit = {}, altGraph = false) {
+  const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init })
+  if (altGraph) vi.spyOn(event, 'getModifierState').mockImplementation(key => key === 'AltGraph')
+  await act(async () => { input.dispatchEvent(event) })
+  return event.defaultPrevented
+}
+
+it.each(['enter', 'shift-enter'] as const)('sends only on the chosen %s shortcut or Ctrl/Cmd+Enter and leaves composition to the IME', async mode => {
+  const app = server(({ op, input }) => op === 'send' ? message('sent', String(input.text)) : undefined)
+  const panel = await render(slots().main)
+  const input = compose(), shiftKey = mode === 'shift-enter'
+  if (shiftKey) await click(en['sendKey.enter'], panel)
+  const sends = () => app.requests.filter(req => req.op === 'send')
+  vi.spyOn(input, 'scrollHeight', 'get').mockImplementation(() => input.value.length * 16)
+  await change(input, 'first line')
+  expect(input.style.height).toBe('160px')
+  expect(await pressEnter(input, { shiftKey: !shiftKey })).toBe(false)
+  for (const init of [{ shiftKey, altKey: true }, { ctrlKey: true, shiftKey: true }, { ctrlKey: true, metaKey: true },
+    { shiftKey, isComposing: true }, { shiftKey, keyCode: 229 }]) expect(await pressEnter(input, init)).toBe(false)
+  expect(await pressEnter(input, { shiftKey }, true)).toBe(false)
+  await pressEnter(input, { repeat: true, shiftKey })
+  await act(async () => { input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })) })
+  expect(await pressEnter(input, { shiftKey })).toBe(false)
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(100)
+  await act(async () => { input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })) })
+  clock.mockReturnValue(109)
+  expect(await pressEnter(input, { shiftKey })).toBe(false)
+  expect(sends()).toHaveLength(0)
+  expect(input.value).toBe('first line')
+  clock.mockReturnValue(110)
+  expect(await pressEnter(input, { shiftKey })).toBe(true)
+  expect(sends()).toHaveLength(1)
+  expect(input.value).toBe('')
+  expect(input.style.height).toBe('auto')
+  for (const init of [{ ctrlKey: true }, { metaKey: true }]) {
+    await change(input, 'send shortcut')
+    expect(await pressEnter(input, init)).toBe(true)
+    expect(input.value).toBe('')
+  }
+  expect(sends()).toHaveLength(3)
+})
+
+it('synchronizes the Composer shortcut with settings in both directions and reads the saved choice on remount', async () => {
+  const key = 'agent-studio.send-key-mode'
+  server()
+  const { main } = slots()
+  const chat = await render(main), settings = await render(main)
+  await click(en.settings, settings)
+  const radios = settings.querySelectorAll<HTMLInputElement>('input[type="radio"]')
+  expect(radios[0]!.checked).toBe(true)
+  await click(en['sendKey.enter'], chat)
+  expect(radios[1]!.checked).toBe(true)
+  expect(window.localStorage.getItem(key)).toBe('shift-enter')
+  await click(radios[0]!)
+  expect(node('.as-send-mode', chat).textContent).toBe(en['sendKey.enter'])
+  await click(radios[1]!)
+  act(() => { for (const { root, host } of roots.splice(0)) { root.unmount(); host.remove() } })
+  const fresh = await render(slots().main)
+  expect(node('.as-send-mode', fresh).textContent).toBe(en['sendKey.shift-enter'])
+  await act(async () => { window.localStorage.removeItem(key); window.dispatchEvent(new StorageEvent('storage', { key })) })
+  expect(node('.as-send-mode', fresh).textContent).toBe(en['sendKey.enter'])
+})
+
+it('keeps the selected shortcut usable when browser storage is unavailable', async () => {
+  const read = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('Unavailable') })
+  const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('Unavailable') })
+  server()
+  const panel = await render(slots().main)
+  await click(en['sendKey.enter'], panel)
+  expect(node('.as-send-mode', panel).textContent).toBe(en['sendKey.shift-enter'])
+  read.mockRestore(); write.mockRestore()
+  await click(en['sendKey.shift-enter'], panel)
 })
 
 it('drops a late timeline, keeps drafts isolated from a late send, and retries an unconfirmed write with the same key', async () => {
@@ -504,7 +632,7 @@ it.each([undefined, 42])('refreshes a Feishu decision on the current standalone 
   item = { ...item, state: 'resolved', answer: 'Decline', answeredBy: 'feishu' }
   await events.frame({ ...studioUpdate, conversationId: item.conversationId })
   expect(reads()).toEqual([...previousReads, before])
-  expect(card.textContent).toContain(en['pendingState.resolved'])
+  expect(card.textContent).toContain(en['pendingState.rejected'])
   expect(card.textContent).toContain(en['answerFrom.feishu'])
   expect(Array.from(card.querySelectorAll('button'), el => el.textContent)).toEqual([en.source])
 })

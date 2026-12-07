@@ -1,7 +1,7 @@
 /** 设置文案使用产品概念。宿主错误码只用于选择说明，不直接显示异常原文。 */
 export const configurationEn = {
   configureFeishu: 'Configure Feishu', settingsNavigation: 'Settings categories', settingsConfigurationSections: 'Configuration categories',
-  'section.models': 'Conversation models', 'section.workers': 'Workers', 'section.feishu': 'Feishu', 'section.advanced': 'Advanced', 'section.updates': 'Updates',
+  'section.models': 'Conversation', 'section.workers': 'Workers', 'section.feishu': 'Feishu', 'section.advanced': 'Advanced', 'section.updates': 'Updates',
   updateCurrent: 'Running version and health', updateRefreshStatus: 'Refresh status', updateUnknown: 'Not available',
   updateHostVersion: 'Host version', updateHostBuild: 'Host build ID', updateHostFingerprint: 'Host artifact fingerprint',
   updateBrowserBuild: 'Loaded browser build ID', updateManagedRepository: 'Managed update source', updateManagedReload: 'Managed restart controller',
@@ -127,7 +127,7 @@ export const configurationEn = {
 
 export const configurationZh: Record<keyof typeof configurationEn, string> = {
   configureFeishu: '配置飞书', settingsNavigation: '设置分类', settingsConfigurationSections: '配置分类',
-  'section.models': '对话模型', 'section.workers': 'Worker 派工', 'section.feishu': '飞书', 'section.advanced': '高级', 'section.updates': '更新',
+  'section.models': '对话', 'section.workers': 'Worker 派工', 'section.feishu': '飞书', 'section.advanced': '高级', 'section.updates': '更新',
   updateCurrent: '运行版本与健康状态', updateRefreshStatus: '刷新状态', updateUnknown: '暂无',
   updateHostVersion: '宿主版本', updateHostBuild: '宿主构建 ID', updateHostFingerprint: '宿主产物指纹',
   updateBrowserBuild: '浏览器已加载的构建 ID', updateManagedRepository: '受管更新来源', updateManagedReload: '受管重启控制器',

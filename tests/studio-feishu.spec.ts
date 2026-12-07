@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { feishuSourceScope, type FeishuBindingConfig } from '../src/studio/feishu-binding.ts'
 import { StudioFeishuSdk } from '../src/studio/feishu-sdk.ts'
 import { FEISHU_PROCESSING_EMOJI, StudioFeishuConversation, type StudioFeishuDelivery, type StudioFeishuPort } from '../src/studio/feishu.ts'
-import { ASSISTANT_CONVERSATION, type StudioPending } from '../src/studio/protocol.ts'
+import { ASSISTANT_CONVERSATION, GUARD_PENDING_CHOICES, GUARD_PENDING_PREFIX, SELF_UPDATE_CHOICES, type StudioPending } from '../src/studio/protocol.ts'
 
 interface HttpRequest { url?: string; method?: string; params?: unknown; data?: unknown; proxy?: unknown; maxRedirects?: number }
 interface MockSocket { dispatcher: EventDispatcher; open(): void; disconnect(): void }
@@ -47,6 +47,12 @@ const writes = () => network.request.mock.calls.map(([request]) => request).filt
 const body = (request: HttpRequest) => JSON.parse(request.data as string) as {
   content: string; msg_type?: string; reply_in_thread?: boolean; uuid?: string; receive_id?: string
 }
+function expectPendingStatus(content: string, template: string, subtitle: string, token: string, resolution: string) {
+  const card = JSON.parse(content)
+  expect(card.header).toMatchObject({ template, subtitle: { tag: 'plain_text', content: subtitle }, icon: { tag: 'standard_icon', token } })
+  expect(card.body.elements).toContainEqual({ tag: 'div', text: { tag: 'plain_text', content: resolution } })
+}
+
 const envelope = (type: string, event: object, appId = binding.appId) => ({ schema: '2.0', header: { event_type: type, app_id: appId }, event })
 
 const owner = { sender_type: 'user', sender_id: { open_id: binding.ownerOpenId } }
@@ -504,24 +510,55 @@ describe('Studio Feishu official SDK channel', () => {
       const update = writes()[1]!
       expect(update.method).toBe('patch')
       expect(path(update)).toBe('/open-apis/im/v1/messages/om_card')
-      expect(body(update).content).toContain('已处理')
+      expectPendingStatus(body(update).content, 'green', '已批准', 'done_outlined', '已批准 · 来自 飞书\n已记录批准，动作结果另行回报。')
       expect(body(update).content).not.toContain('"tag":"button"')
       patch.resolve({ code: 0 })
       await vi.waitFor(() => expect(port.finish).toHaveBeenCalledWith('settled-card', 'om_card'))
     } finally { patch.resolve({ code: 0 }) }
   })
 
+  const guard = { id: `${GUARD_PENDING_PREFIX}task-one`, options: [...GUARD_PENDING_CHOICES] }
+  it.each([
+    { pending: { answer: '停止检查' }, subtitle: '已拒绝', note: '已记录拒绝。' },
+    { pending: { answer: '取消' }, subtitle: '已取消', note: '已记录拒绝。' },
+    { pending: { options: [...SELF_UPDATE_CHOICES], answer: '取消更新' }, subtitle: '已取消', note: '已记录拒绝。' },
+    { pending: { options: [...SELF_UPDATE_CHOICES], answer: '拒绝' }, subtitle: '已取消', note: '已记录拒绝。' },
+    { pending: { ...guard, answer: GUARD_PENDING_CHOICES[0] }, subtitle: '已取消任务', note: '答复：取消任务' },
+    { pending: { ...guard, answer: GUARD_PENDING_CHOICES[1] }, subtitle: '已解除等待', note: '答复：仅解除等待（不重放被拒动作）' },
+    { pending: guard, subtitle: '已处理', note: '' },
+  ])('updates the original card to grey / $subtitle for $pending without implying approval', async ({ pending, subtitle, note }) => {
+    const { port } = harness([{ id: 'settled', kind: 'pending-update', cardMessageId: 'om_card',
+      pending: { ...confirmation, state: 'resolved', answeredBy: 'feishu', ...pending } }])
+    ;(await socket()).open()
+    await vi.waitFor(() => expect(port.finish).toHaveBeenCalledExactlyOnceWith('settled', 'om_card'))
+    const content = body(writes()[0]!).content
+    expectPendingStatus(content, 'grey', subtitle, 'close_outlined', `${subtitle} · 来自 飞书${note ? `\n${note}` : ''}`)
+    expect(content).not.toContain('已记录批准')
+  })
+
+  it('marks an answered question as a reply, not an approval', async () => {
+    const { port } = harness([{ id: 'answered', kind: 'pending-update', cardMessageId: 'om_question',
+      pending: { ...confirmation, kind: 'question', state: 'resolved', answer: '只检查文档', answeredBy: 'gui' } }])
+    ;(await socket()).open()
+    await vi.waitFor(() => expect(port.finish).toHaveBeenCalledExactlyOnceWith('answered', 'om_question'))
+    expectPendingStatus(body(writes()[0]!).content, 'green', '已答复', 'done_outlined', '已答复 · 来自 GUI\n答复：只检查文档')
+  })
+
   it('preserves literal authorization text and falls back to the entire scope when a confirmation exceeds the card budget', async () => {
     const literal = '<at id=all>**scope** [local](/private)', detail = `${literal}\n`.repeat(1_100)
     const { port } = harness([{ id: 'literal', kind: 'pending', pending: { ...confirmation, detail: literal } },
-      { id: 'oversized', kind: 'pending', pending: { ...confirmation, detail } }])
+      { id: 'oversized', kind: 'pending', pending: { ...confirmation, detail } },
+      { id: 'oversized-guard', kind: 'pending-update', cardMessageId: 'om_guard', pending: {
+        ...confirmation, ...guard, detail, state: 'resolved', answer: GUARD_PENDING_CHOICES[0] } }])
     ;(await socket()).open()
-    await vi.waitFor(() => expect(port.finish).toHaveBeenCalledTimes(2))
-    const [card, full] = writes().map(body)
+    await vi.waitFor(() => expect(port.finish).toHaveBeenCalledTimes(3))
+    const [card, full, settled] = writes().map(body)
     expect(JSON.parse(card!.content).body.elements).toContainEqual({ tag: 'div', text: { tag: 'plain_text', content: literal } })
     expect(card!.content).not.toContain('"tag":"markdown"')
     expect(full!.msg_type).toBe('text')
     expect(JSON.parse(full!.content).text).toContain(detail)
+    expect(settled!.msg_type).toBe('text')
+    expect(JSON.parse(settled!.content).text).toBe(`已取消任务 · Leader\n继续检查？（${guard.id}）\n任务：task-one\n\n答复：取消任务`)
   })
 
   it('has no choice buttons for expired, unsupported, or exact-card text questions', async () => {
@@ -529,13 +566,15 @@ describe('Studio Feishu official SDK channel', () => {
       { id: 'unsupported', kind: 'pending', pending: { ...confirmation, mobile: 'unsupported' } },
       { id: 'expired', kind: 'pending', pending: { ...confirmation, state: 'expired' } },
       { id: 'question', kind: 'pending', pending: { ...confirmation, kind: 'question', mobile: 'topic', acceptsText: true } },
+      { id: 'blocked', kind: 'pending', pending: { ...confirmation, kind: 'blocked', mobile: 'unsupported' } },
     ])
     ;(await socket()).open()
-    await vi.waitFor(() => expect(port.finish).toHaveBeenCalledTimes(3))
+    await vi.waitFor(() => expect(port.finish).toHaveBeenCalledTimes(4))
     const cards = writes().map(request => body(request).content)
-    expect(cards[0]).toContain('可直接回复这条消息说「批准」或「拒绝」')
-    expect(cards[1]).toContain('已失效')
-    expect(cards[2]).toContain('直接回复这张卡片')
+    expectPendingStatus(cards[0]!, 'blue', '待你确认', 'info_outlined', '可直接回复这条消息说「批准」或「拒绝」，或在私聊用文字明确说明事项和决定。')
+    expectPendingStatus(cards[1]!, 'grey', '已失效', 'time_outlined', '此事项已失效，不能再处理。')
+    expectPendingStatus(cards[2]!, 'blue', '待你处理', 'info_outlined', '请在话题里直接回复这张卡片，Studio 才能将文字登记到此问题。')
+    expectPendingStatus(cards[3]!, 'blue', '仍待确认', 'info_outlined', '仍待确认：需要按该任务原有的控制流程处理。')
     expect(cards.every(card => !card.includes('"tag":"button"'))).toBe(true)
   })
 

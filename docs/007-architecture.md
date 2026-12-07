@@ -435,6 +435,7 @@ Approval drains existing work; the Linux controller holds a `flock` on the owner
 | `src/studio-web/preferences.tsx` | Global and project preferences, explicit creation, version-checked editing and confirmed forgetting |
 | `src/studio-web/records.tsx`, `pending.tsx` | Read-only current and historical Session records, shared confirmation actions and task blocker clearance |
 | `src/studio-web/api.ts`, `drafts.ts`, `query.ts` | Validated same-origin operations and localized business errors, independent conversation drafts, and cancellable reads reconciled with mutation receipts |
+| `src/studio-web/input-prefs.ts` | Persists the browser-local `Enter` / `Shift+Enter` send-key preference in `localStorage` and synchronizes the composer toggle and Settings control |
 | `src/studio-web/settings.tsx` | Conversation-model CAS, shared model catalog and settings navigation that keeps drafts when switching sections |
 | `src/studio-web/configuration.tsx`, `settings-sections.tsx` | Review and read back Host settings, choose Worker defaults by route ID and permission, and confirm data directory changes separately |
 | `src/studio-web/settings-feishu.tsx` | Configures the single optional conversation binding; verifies bot and owner identity and reads back credential and connection states without displaying secrets |
