@@ -1,5 +1,30 @@
 # 定制进展与下一步
 
+## 2026-12-07 · V1.1 现场核验与多轮 ACP 桥接归属修复记录
+
+在真实 `super-agent` profile 完成首轮 V1.1 受控自举更新与现场核验，并对现场暴露的多轮跨 HTTP MCP 桥接归属误杀问题完成修复与回归验证（本次修复尚未部署到真实 profile）：
+
+- **真实 `super-agent` 现场核验已通过项：**
+  1. 受控自举更新切换至 V1.1；
+  2. 飞书 Card 2.0 Markdown 排版与 `OnIt` Reaction；
+  3. Web SSE 工作态与跨端同步；
+  4. Assistant 问句「现在可以自举更新了吗？」不触发预检。
+- **现场发现并修复的问题：**
+  - 在多轮真实 ACP 会话（`antigravity / gemini-4-neon`，由 `dsh-agy-link` 经 loopback HTTP 回调 MCP 工具，无原生 `tool/call` 且不继承 Studio 私有 `AsyncLocalStorage`）发送「请开始自举更新」时，原 `ownerRequest()` 将“存在历史轮次且无私有 ALS”误判为无权，导致 `studio_prepare_self_update`（以及转发、派工、立项等全部 `ownerRequest()` 消费者）失败。
+- **修复与回归要点：**
+  - 重构 [assistant.ts](../../src/managed-worker/assistant.ts) 公共归属校验（并核全 [project-intake.ts](../../src/managed-worker/project-intake.ts) 等全部调用者），取消对历史轮次强制要求私有 ALS 的误杀，同时严格校验调用 Agent / 工具名、无 `parent`、信号未中止、Agent 运行中、无排队输入、唯一活跃轮次与 [sessions.ts](../../src/studio/sessions.ts) 在途请求精确匹配，保留显式 ALS / 不匹配 DSH initiator 拦截、Session 级一次性 `callId` 消费及单信号不可跨 Agent / 请求改绑。
+  - 在 [studio-self-update.spec.ts](../../tests/studio-self-update.spec.ts) 与 [studio-v1-host.spec.ts](../../tests/studio-v1-host.spec.ts) 新增真实两轮 loopback HTTP 回归（已在 `40a1633` 上红绿对照复现）及全套负例。
+- **最新验证：**
+  - `LC_ALL=C pnpm check` 退出 `0`：`tsc --noEmit` 通过、Vitest **72/72 个测试文件、1,522/1,522 项测试**全部通过、`tsdown` 构建成功。
+  - 离线隔离 Host smoke（[studio-runtime.smoke.mjs](../../tests/fixtures/studio-runtime.smoke.mjs)，DSH `0.2.2-rc.5`）**12/12 项通过**；未改动真实 profile。
+
+### V1.1 收尾下一步
+
+离线构建、全量单测与隔离宿主 smoke 均已通过，真实 `super-agent` profile 首轮现场核验主项已落地（详见 [底座收口与双端体验对齐设计计划](requirements/cross-channel-ux-and-hardening.md#42-待执行受控自举更新与真实飞书现场核验步骤)）：
+
+- **已完成现场核验：**基线核对与受控自举更新切换至 V1.1、飞书 Card 2.0 Markdown 排版与 `OnIt` Reaction、Web SSE 工作态与跨端同步、Assistant 问句「现在可以自举更新了吗？」不触发预检。
+- **唯一剩余现场复测项：**经受控自举更新切入本次多轮 ACP 桥接修复版本后，在真实 Assistant 会话复测「请开始/准备自举更新」调用 `studio_prepare_self_update` 触发确认卡片，并在 Web / 飞书处理后核验原对话时间线保留结果与决定渠道。
+
 ## 2026-12-04 · V1.1 收尾加固完成记录
 
 在 2026-12-01 完成阶段 A–C 主体实现后，针对收尾审查中暴露的边界条件完成两轮专项加固（仍未操作任何真实 DSH profile，未推送远端）：
@@ -16,17 +41,6 @@
 - **验证与文档同步：**
   - `LC_ALL=C pnpm check` 退出 `0`：`tsc --noEmit` 通过、Vitest **72/72 个测试文件、1,519/1,519 项测试**全部通过（较阶段 C 完结时的 71 文件 / 1,466 项净增 1 个测试文件、53 项回归用例）、`tsdown` 全目标构建成功。
   - 离线隔离 Host smoke（[studio-runtime.smoke.mjs](../../tests/fixtures/studio-runtime.smoke.mjs)，独立临时 `HOME` / `DSH_HOME`、DSH `0.2.2-rc.5`）**12/12 项全部通过**，未操作任何真实 DSH profile。
-
-### V1.1 收尾下一步
-
-离线构建、全量单测与隔离宿主 smoke 均已通过；V1.1 最终收尾只需在目标受管 profile 完成一次受控自举更新与真实飞书现场核验（详见 [底座收口与双端体验对齐设计计划](requirements/cross-channel-ux-and-hardening.md#42-待执行受控自举更新与真实飞书现场核验步骤)）：
-
-1. **核对现役基线：**执行 `scripts/studio-deploy status --profile <目标 profile> ...` 确认当前版本、指针、SQLite 与飞书健康状态，确认无在途更新或残留阻塞。
-2. **执行受控自举更新：**在真实对话中先验证纯问句（如「现在可以自举更新了吗」）不误触发预检，再通过明确更新指令（`studio_prepare_self_update`）、Assistant `/studio-update` 或设置页发起预检，核对指纹并批准双端确认卡片；确认新宿主启动收敛并主动推送完成通知，刷新 Web 页面核对构建 ID 一致，且确认卡片在原对话时间线保留处理结果与渠道。
-3. **真实飞书与 Web 双端现场核验：**
-   - **Reaction 权限与实机反馈：**核验未开 `im:message.reaction:write_only` 时设置页显示降级提示且主对话零报错；在开放平台开通权限并发布、重新应用设置或重载宿主后，核验飞书来信与 Web 灰底小卡片秒级贴上 `OnIt` 表情并在轮次终态移除。
-   - **Card 2.0 渲染与分片：**在手机端与桌面端核验 Markdown 标题/列表/代码块、本机路径清洗（含带标题/引用/自动链接）、长表格跨卡重复表头分片，以及回复后续分片准确归属原消息。
-   - **灰底小卡片与跨端同步：**从 Web 发问核验飞书显示「你 · 来自 Web」灰底紧凑小卡片及 `replyCard` 挂载 AI 回复；核验 Web SSE 工作态占位行（中途进度到达后保持直至终态移除）、中途独立说明分条提前送达，以及 Web 内嵌卡片 / 独立「待我处理」页与飞书卡片的跨端实时同步。
 
 ## 2026-12-01 · V1.1 底座收口与双端体验对齐完成记录
 
