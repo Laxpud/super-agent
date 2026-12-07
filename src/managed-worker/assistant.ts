@@ -82,33 +82,48 @@ export function withStudioOwnerContext(agent: Agent, requestId: string, submit: 
   ownerContext.run({ agent, requestId }, submit)
 }
 
-// 无日志桥接没有可重读的 tool/call；在 Session 实例存活期内消费一次，并增量排除历史原生调用。
-const previousCalls = new WeakMap<Agent['session'], { end: number; previousTurn: boolean; ids: Set<string> }>()
-function claimBridgeCall(agent: Agent, before: number, callId: string, input: OwnerRequest): boolean {
-  const { session } = agent, scope = ownerContext.getStore()
-  const index = previousCalls.get(session) ?? { end: 0, previousTurn: false, ids: new Set<string>() }
-  const first = Math.max(session.firstLiveSeq, session.inheritedEventCount)
-  if (index.end < first) { index.end = first; index.previousTurn = true }
+type OwnerExecution = Pick<ToolExecution, 'agent' | 'parent' | 'name' | 'callId' | 'signal'>
+interface SessionCalls { end: number; openTurn: boolean; ids: Set<string> }
+const previousCalls = new WeakMap<Agent['session'], SessionCalls>()
+const signalOwners = new WeakMap<AbortSignal, { agent: Agent; requestId: string }>()
+
+/** 消费本次调用；增量索引此前所有原生 ID，包括恢复 Session 时已在日志中、但本插件从未执行过的调用。 */
+function claimOwnerCall(agent: Agent, before: number, exec: OwnerExecution, input: OwnerRequest): boolean {
+  const { session } = agent
+  let index = previousCalls.get(session)
+  if (!index) previousCalls.set(session, index = { end: 0, openTurn: false, ids: new Set() })
   for (; index.end < before; index.end++) {
     const event = session.eventAt(SessionSeq(index.end))
-    if (event?.type === 'tool/call') index.ids.add(event.data.callId)
-    if (!event || event.type === 'turn/start' || event.type === 'turn/end') index.previousTurn = true
+    if (!event) return false
+    if (event.type === 'tool/call') index.ids.add(event.data.callId)
+    if (index.end >= session.firstLiveSeq) {
+      if (event.type === 'turn/start') index.openTurn = true
+      if (event.type === 'turn/end') index.openTurn = false
+    }
   }
-  previousCalls.set(session, index)
-  if (index.ids.has(callId)) return false
-  index.ids.add(callId)
-  // 脱离异步上下文的首次调用仅能证明属于无前序轮次的 Session。后续轮必须有宿主上下文或原生事件。
-  return scope ? scope.agent === agent && scope.requestId === input.sourceRequestId : !index.previousTurn
+  if (index.openTurn || index.ids.has(exec.callId)) return false
+  index.ids.add(exec.callId)
+  const scope = ownerContext.getStore(), bound = signalOwners.get(exec.signal)
+  if (scope && (scope.agent !== agent || scope.requestId !== input.sourceRequestId)) return false
+  if (bound) return bound.agent === agent && bound.requestId === input.sourceRequestId
+  // ACP 每个 HTTP 回调组合断连与当前步骤租约的信号，不等于 followup 的信号。
+  // 只把引用当作反重放约束，不把未见过的信号当作授权，也不要求同轮各次调用共用一个信号。
+  signalOwners.set(exec.signal, { agent, requestId: input.sourceRequestId })
+  return true
 }
 
 /**
  * 从当前未结束的活跃轮次中提取唯一真实的所有者输入，防止历史消息、转述或模型上下文冒充任务授权。
  * 若事件流中存在同 callId 的 `tool/call`（原生 DSH 执行路径），校验其工具名、出现顺序与所属轮次；
- * 外部桥接未写 `tool/call` 时，只接受可归属的首次调用，仍由宿主 `matchesOwnerRequest()` 核对在途请求。
+ * HTTP 桥接没有原生调用事件，也不继承 Studio 的异步上下文；两条路径都由宿主核对在途请求，绝不从工具参数取身份。
  */
-export function ownerRequest(agent: Agent, callId: string, toolName: string): OwnerRequest | undefined {
-  const session = agent.session
-  if (!callId.trim() || session.header.origin === 'subagent' || agent.inbox.nextStep.length || agent.inbox.nextTurn.length) return
+export function ownerRequest(agent: Agent, exec: OwnerExecution, toolName: string, sessions: Pick<StudioSessions, 'matchesOwnerRequest'>): OwnerRequest | undefined {
+  const session = agent.session, { callId } = exec
+  exec.signal.throwIfAborted()
+  if (exec.agent !== agent || exec.parent !== undefined || exec.name !== toolName || agent.status !== 'running' || !callId.trim()
+    || session.header.origin === 'subagent' || agent.inbox.nextStep.length || agent.inbox.nextTurn.length) return
+  const initiator = agent.ctx.agents?.currentInitiator?.()
+  if (initiator !== undefined && initiator !== agent) return
   let nativeCalls = false, callTurn: number | undefined
   let input: OwnerRequest | undefined
   const first = Math.max(session.inheritedEventCount, session.firstLiveSeq)
@@ -116,8 +131,8 @@ export function ownerRequest(agent: Agent, callId: string, toolName: string): Ow
     const event = session.eventAt(SessionSeq(offset))
     if (!event || event.type === 'turn/end') return
     if (event.type === 'turn/start') {
-      if (nativeCalls) return event.data.turn === callTurn ? input : undefined
-      return input && claimBridgeCall(agent, offset, callId, input) ? input : undefined
+      if (!input || (nativeCalls && callTurn !== event.data.turn)) return
+      return claimOwnerCall(agent, offset, exec, input) && sessions.matchesOwnerRequest(agent, input) ? input : undefined
     }
     if (event.type === 'tool/result' && event.data.message.toolCallId === callId) return
     if (event.type === 'tool/call') {
@@ -202,10 +217,8 @@ Even on ACP routes with local tools, change Studio source through the explicit p
         description: 'Prepare an explicitly requested Agent Studio self-update. Returns a precheck receipt; switching versions requires separate owner approval.',
         parameters: z.toJSONSchema(noArgs), output: receipt,
         execute: async (args, exec) => {
-          exec.signal.throwIfAborted()
-          const raw = ownerRequest(agent, exec.callId, PREPARE_SELF_UPDATE)
-          if (!noArgs.safeParse(args).success || exec.agent !== agent || exec.parent !== undefined || !this.ready(agent, role)
-            || !raw || !this.sessions.matchesOwnerRequest(agent, raw) || this.sessions.isExistingTaskReply(agent)) {
+          const raw = ownerRequest(agent, exec, PREPARE_SELF_UPDATE, this.sessions)
+          if (!raw || !noArgs.safeParse(args).success || !this.ready(agent, role) || this.sessions.isExistingTaskReply(agent)) {
             throw new StudioError('EXPECTED_EXACT_OWNER_REQUEST', 'Studio self-update requires the exact current owner request.')
           }
           // 明显的询问只能否决本次模型调用，不能靠关键词发起预检；其他自然语言意图由模型判断。
@@ -228,12 +241,10 @@ Even on ACP routes with local tools, change Studio source through the explicit p
         description: 'Hand the current owner request to the Leader of the named existing project and return a tracking ID.',
         parameters: z.toJSONSchema(forwardArgs), output: receipt,
         execute: async (args, exec) => {
-          exec.signal.throwIfAborted()
-          const raw = ownerRequest(agent, exec.callId, FORWARD_PROJECT)
+          const raw = ownerRequest(agent, exec, FORWARD_PROJECT, this.sessions)
           const fields = forwardArgs.parse(args)
-          if (exec.agent !== agent || exec.parent !== undefined || !this.ready(agent, role)
-            || !raw || (fields.request !== undefined && fields.request !== raw.requestText)
-            || !this.sessions.matchesOwnerRequest(agent, raw) || this.sessions.isExistingTaskReply(agent)) {
+          if (!raw || !this.ready(agent, role) || (fields.request !== undefined && fields.request !== raw.requestText)
+            || this.sessions.isExistingTaskReply(agent)) {
             throw new StudioError('EXPECTED_EXACT_OWNER_REQUEST', 'Studio forwarding requires the exact current owner request.')
           }
           const route = await this.sessions.forwardProject(agent, raw, fields.projectId, exec.signal)
@@ -245,12 +256,10 @@ Even on ACP routes with local tools, change Studio source through the explicit p
       disposers.push(agent.ctx.tools.register({ name: WORKER_DELEGATE, description: 'Register background work using the exact current user request. Registration does not mean delivery.',
         parameters: z.toJSONSchema(delegateArgs), output: receipt,
         execute: async (args, exec) => {
-          exec.signal.throwIfAborted()
-          const raw = ownerRequest(agent, exec.callId, WORKER_DELEGATE)
+          const source = ownerRequest(agent, exec, WORKER_DELEGATE, this.sessions)
           const fields = delegateArgs.parse(args)
-          const source = raw && { ...raw, requestText: fields.request ?? raw.requestText }
-          if (exec.agent !== agent || exec.parent !== undefined || !this.ready(agent, role)
-            || !source || !this.sessions.matchesOwnerRequest(agent, source) || this.sessions.isExistingTaskReply(agent)) {
+          if (!source || !this.ready(agent, role) || (fields.request !== undefined && fields.request !== source.requestText)
+            || this.sessions.isExistingTaskReply(agent)) {
             throw new StudioError('EXPECTED_EXACT_OWNER_REQUEST', 'Studio dispatch requires the exact current owner request.')
           }
           const leader = role === 'leader' ? this.sessions.activeLeader(agent) : undefined

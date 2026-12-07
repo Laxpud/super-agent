@@ -27,10 +27,9 @@ export class StudioProjectIntake {
       execute: async (args, exec) => {
         const signal = AbortSignal.any([exec.signal, AbortSignal.timeout(TIMEOUT_MS)])
         signal.throwIfAborted()
-        const source = ownerRequest(agent, exec.callId, PROPOSE_PROJECT)
+        const source = ownerRequest(agent, exec, PROPOSE_PROJECT, this.sessions)
         const fields = proposal.parse(args)
-        if (exec.agent !== agent || exec.parent !== undefined || !source || !this.sessions.matchesOwnerRequest(agent, source)
-          || this.sessions.isExistingTaskReply(agent) || !source.requestText.includes(fields.intentQuote)
+        if (!source || this.sessions.isExistingTaskReply(agent) || !source.requestText.includes(fields.intentQuote)
           || (fields.workspacePath && !source.requestText.includes(fields.workspacePath))
           || (fields.leaderBotId && !source.requestText.includes(fields.leaderBotId))) throw new Error('Project proposal requires the exact current owner input')
         const workspace = fields.workspacePath === undefined ? null : this.store.projects.workspaceBinding(fields.workspacePath)

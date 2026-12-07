@@ -418,7 +418,7 @@ export class StudioSessions {
 
   matchesOwnerRequest(agent: Agent, input: OwnerRequest): boolean {
     const turn = this.turns.get(agent.id)
-    return !!turn && this.canAsk(agent) && input.sourceRequestId === turn.message.id
+    return !!turn && !turn.ended && this.canAsk(agent) && input.sourceRequestId === turn.message.id
       && input.sourceMessageId === studioOwnerMessageId(turn.message.id) && input.requestText === turn.message.text
   }
 

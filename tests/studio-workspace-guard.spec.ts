@@ -613,13 +613,16 @@ function dispatchFixture() {
     const tools = new Map<string, ToolDefinition>()
     const session = { id, header: {}, inheritedEventCount: 0, firstLiveSeq: 0, events: [] as object[],
       get seq() { return this.events.length }, eventAt(seq: number) { return this.events[seq] } }
+    let running = false
     const push = (type: string, data: object) => {
+      if (type === 'turn/start') running = true
+      if (type === 'turn/end') running = false
       const event = { seq: session.seq, type, surfaceOp: 'append', data }
       session.events.push(event)
       for (const handler of handlers) handler(session, event)
     }
     let idle = Promise.resolve()
-    const agent = { id, session, status: 'idle', inbox: { nextTurn: [], nextStep: [] }, model: { select: noop }, cancel: noop,
+    const agent = { id, session, get status() { return running ? 'running' : 'idle' }, inbox: { nextTurn: [], nextStep: [] }, model: { select: noop }, cancel: noop,
       whenIdle: () => idle, ctx: { systemPrompt: { suppressRuntimeContext: disposer, section: disposer }, tools: {
         register: (tool: ToolDefinition) => { tools.set(tool.name, tool); return noop },
       } }, followup(input: UserMessage) {
@@ -635,7 +638,7 @@ function dispatchFixture() {
         push('tool/call', { callId, name: WORKER_DELEGATE, turn })
         const args = role === 'assistant' ? nextArgs : initial
         const tool = tools.get(WORKER_DELEGATE)!
-        idle = Promise.resolve(tool.execute(args, { agent, name: tool.name, callId, signal: toolSignal,
+        idle = Promise.resolve(tool.execute(args, { agent, name: tool.name, callId, signal: AbortSignal.any([toolSignal]),
           deferContext: noop, concludeTurn: noop } as unknown as Parameters<ToolDefinition['execute']>[1]))
           .then(output => { verdicts.push({ output }) }, error => { verdicts.push({ error }) })
           .then(() => push('turn/end', { turn, reason: { kind: 'completed' } }))

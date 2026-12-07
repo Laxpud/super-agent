@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { Readable } from 'node:stream'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import { ToolCallId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { ASSISTANT_PRESET, ownerRequest, withStudioOwnerContext, WORKER_PRESET } from '../src/managed-worker/assistant.ts'
@@ -32,34 +32,70 @@ describe('Studio owner request provenance', () => {
   const user = { type: 'user/message', surfaceOp: 'append', data: { id: 'owner', source: { kind: 'user', rpcId: 'request' }, content: [{ type: 'text', text: 'Do the work' }] } }
   const call = { type: 'tool/call', data: { turn: 1, name: WORKER_DELEGATE, callId: 'current' } }
   const expected = { sourceMessageId: 'owner', sourceRequestId: 'request', requestText: 'Do the work' }
+  const sessions = { matchesOwnerRequest: () => true }
+  function host(events: object[], origin?: string, nextStep: object[] = [], nextTurn: object[] = [], firstLiveSeq = 0) {
+    const session = { header: { origin }, get seq() { return events.length }, inheritedEventCount: 0, firstLiveSeq, eventAt: (n: number) => events[n] }
+    return { session, status: 'running', inbox: { nextStep, nextTurn }, ctx: {} } as unknown as Agent
+  }
+  const invoke = (agent: Agent, callId: string, signal = new AbortController().signal) =>
+    ownerRequest(agent, { agent, name: WORKER_DELEGATE, callId: ToolCallId(callId), signal }, WORKER_DELEGATE, sessions)
   function request(events: object[], callId = 'current', origin?: string, nextStep: object[] = [], nextTurn: object[] = []) {
-    const session = { header: { origin }, seq: events.length, inheritedEventCount: 0, firstLiveSeq: 0, eventAt: (n: number) => events[n] }
-    return ownerRequest({ session, inbox: { nextStep, nextTurn } } as unknown as Agent, callId, WORKER_DELEGATE)
+    return invoke(host(events, origin, nextStep, nextTurn), callId)
   }
   it('binds a native call or an unlogged bridge call to the sole current owner input', () => {
     expect(request([start, user, call])).toEqual(expected)
     expect(request([start, user])).toEqual(expected)
   })
-  it('rejects replay and late unlogged calls across turns but admits a long turn with proven request context', async () => {
+  it('admits fresh unlogged calls in later turns but not replay, reused signals or a stale owner context', async () => {
     const events: object[] = [start, user, ...Array.from({ length: 400 }, () => ({ type: 'request/header', data: {} }))]
-    const session = { header: {}, get seq() { return events.length }, inheritedEventCount: 0, firstLiveSeq: 0, eventAt: (n: number) => events[n] }
-    const agent = { session, inbox: { nextStep: [], nextTurn: [] } } as unknown as Agent
-    const invoke = (id: string) => ownerRequest(agent, id, WORKER_DELEGATE)
+    const agent = host(events), firstSignal = new AbortController().signal
     const release = Promise.withResolvers<void>()
     let late!: Promise<ReturnType<typeof invoke>>
     withStudioOwnerContext(agent, 'request', () => {
-      expect(invoke('bridge')).toEqual(expected)
-      expect(invoke('bridge')).toBeUndefined()
-      late = release.promise.then(() => invoke('late-first-call'))
+      expect(invoke(agent, 'bridge', firstSignal)).toEqual(expected)
+      expect(invoke(agent, 'bridge')).toBeUndefined()
+      late = release.promise.then(() => invoke(agent, 'late-first-call'))
     })
     const second = { id: 'second', source: { kind: 'user', rpcId: 'second-request' }, content: [{ type: 'text', text: 'Second input' }] }
     events.push(end, { type: 'turn/start', data: { turn: 2 } }, { ...user, data: second })
     release.resolve(); expect(await late).toBeUndefined()
-    expect(invoke('bridge')).toBeUndefined(); expect(invoke('unattributed')).toBeUndefined()
+    expect(invoke(agent, 'bridge')).toBeUndefined()
+    expect(invoke(agent, 'fresh-id-old-signal', firstSignal)).toBeUndefined()
+    const current = { sourceMessageId: second.id, sourceRequestId: second.source.rpcId, requestText: 'Second input' }
+    expect(invoke(agent, 'no-ambient-context')).toEqual(current)
     withStudioOwnerContext(agent, 'second-request', () => {
-      expect(invoke('late-first-call')).toBeUndefined(); expect(invoke('bridge')).toBeUndefined()
-      expect(invoke('fresh')).toEqual({ sourceMessageId: second.id, sourceRequestId: second.source.rpcId, requestText: 'Second input' })
+      expect(invoke(agent, 'late-first-call')).toBeUndefined(); expect(invoke(agent, 'bridge')).toBeUndefined()
+      expect(invoke(agent, 'fresh')).toEqual(current)
     })
+  })
+  it('consumes a native call before its result and excludes unused historical IDs even after a restore', () => {
+    const native = host([start, user, call])
+    expect(invoke(native, 'current')).toEqual(expected)
+    expect(invoke(native, 'current')).toBeUndefined()
+    const old = [start, user, call, end], turn = 2
+    for (const firstLiveSeq of [0, old.length]) {
+      const events = [...old, { ...start, data: { turn } }, user], agent = host(events, undefined, [], [], firstLiveSeq)
+      expect(invoke(agent, 'current')).toBeUndefined()
+      expect(invoke(agent, 'unused')).toEqual(expected)
+      events.push({ ...call, data: { ...call.data, turn } })
+      expect(invoke(agent, 'current')).toBeUndefined()
+    }
+  })
+  it('checks running state, caller, initiator, cancellation and in-flight Studio authority on both paths', () => {
+    for (const events of [[start, user], [start, user, call]]) {
+      const agent = host(events), other = host([]), exec = { agent, name: WORKER_DELEGATE, signal: new AbortController().signal, callId: ToolCallId('current') }
+      expect(ownerRequest(agent, { ...exec, name: 'other' }, WORKER_DELEGATE, sessions)).toBeUndefined()
+      expect(ownerRequest(agent, { ...exec, agent: other }, WORKER_DELEGATE, sessions)).toBeUndefined()
+      expect(ownerRequest(agent, { ...exec, parent: Symbol() as ToolExecution['token'] }, WORKER_DELEGATE, sessions)).toBeUndefined()
+      expect(() => ownerRequest(agent, { ...exec, signal: AbortSignal.abort() }, WORKER_DELEGATE, sessions)).toThrow(/abort/i)
+      const foreignInitiator = { ...agent, ctx: { agents: { currentInitiator: () => other } } } as unknown as Agent
+      expect(invoke(foreignInitiator, 'current')).toBeUndefined()
+      expect(invoke({ ...agent, status: 'idle' }, 'current')).toBeUndefined()
+      withStudioOwnerContext(other, 'request', () => expect(invoke(agent, 'current')).toBeUndefined())
+      const unmatched = host(events), attempt = { ...exec, agent: unmatched }
+      expect(ownerRequest(unmatched, attempt, WORKER_DELEGATE, { matchesOwnerRequest: () => false })).toBeUndefined()
+      expect(ownerRequest(unmatched, attempt, WORKER_DELEGATE, sessions)).toBeUndefined()
+    }
   })
   it('never falls back for mismatched, reordered, duplicate, completed or cross-turn native calls', () => {
     for (const events of [[start, user, { ...call, data: { ...call.data, name: 'other' } }],
@@ -68,7 +104,7 @@ describe('Studio owner request provenance', () => {
       [start, user, call, end, { ...start, data: { turn: 2 } }, user]]) expect(request(events)).toBeUndefined()
   })
   it('refuses ambiguous bridge authority, empty IDs, subagents and pending inbox input', () => {
-    for (const events of [[start], [user], [start, user, end], [start, user, user], [start, { ...user, surfaceOp: 'replace' }],
+    for (const events of [[start], [user], [start, user, end], [start, { ...start, data: { turn: 2 } }, user], [start, user, user], [start, { ...user, surfaceOp: 'replace' }],
       [start, { ...user, data: { ...user.data, source: { kind: 'user', rpcId: ' ' } } }]]) expect(request(events)).toBeUndefined()
     for (const id of ['', ' \t']) expect(request([start, user], id)).toBeUndefined()
     expect(request([start, user], 'current', 'subagent')).toBeUndefined()
@@ -322,7 +358,7 @@ it('keeps an unbound Worker read-only and denies local tools even with a workspa
           events: [] as unknown[], get seq() { return this.events.length }, eventAt(seq: number) { return this.events[seq] } }
         const nativeTools = new Map<string, (params: object, exec: object) => Promise<unknown>>()
         let idle: Promise<unknown> = Promise.resolve()
-        const agent = { id, session, status: 'idle', inbox: { nextTurn: [], nextStep: [] }, model: { select: noop }, cancel: noop,
+        const agent = { id, session, get status() { return session.seq ? 'running' : 'idle' }, inbox: { nextTurn: [], nextStep: [] }, model: { select: noop }, cancel: noop,
           whenIdle: () => idle, ctx: { systemPrompt: { suppressRuntimeContext: disposer, section: disposer }, tools: {
             restrict: disposer, register: (tool: { name: string; execute(params: object, exec: object): Promise<unknown> }) => {
               nativeTools.set(tool.name, tool.execute)

@@ -136,18 +136,21 @@ function chatTool(f: ReturnType<typeof fixture>, room: 'assistant' | 'source' | 
   const emit = (type: string, data: object, surfaceOp?: string) => {
     const event = { type, data, surfaceOp, seq: session.seq }; log.push(event); events.emit('session/event', session, event)
   }
-  const agent = { id, session, status: 'idle', inbox: { nextStep: [], nextTurn: [] }, model: { select: noop }, whenIdle: () => idle,
+  let lease: AbortController | undefined, turnNumber = 0
+  const agent = { id, session, get status() { return lease ? 'running' : 'idle' }, inbox: { nextStep: [], nextTurn: [] }, model: { select: noop }, whenIdle: () => idle,
     ctx: { tools: { register(tool: { name: string; execute: typeof execute }) { if (tool.name === PREPARE_SELF_UPDATE) execute = tool.execute; return noop } },
       systemPrompt: { suppressRuntimeContext: () => noop, section: () => noop } }, followup(input: UserMessage) {
-      const turn = log.length + 1
+      const turn = ++turnNumber, control = lease = new AbortController()
       emit('turn/start', { turn }); emit('user/message', forge ? { ...input, id: 'old-owner-message' } : input, 'append')
       const invoke: Invoke = (args = {}, overrides = {}) => {
         const callId = `call-${log.length}`
         emit('tool/call', { turn, callId, name: PREPARE_SELF_UPDATE })
         if (!execute) throw new Error('Update tool is not registered')
-        return execute(args, { agent, callId, signal, ...overrides })
+        return execute(args, { agent, name: PREPARE_SELF_UPDATE, callId, signal: control.signal, ...overrides })
       }
-      idle = drive(invoke).catch(error => { failure = error }).finally(() => emit('turn/end', { turn, reason: { kind: 'completed' } }))
+      idle = drive(invoke).catch(error => { failure = error }).finally(() => {
+        control.abort(); lease = undefined; emit('turn/end', { turn, reason: { kind: 'completed' } })
+      })
     } } as unknown as Agent
   const host = { on: (name: string, fn: () => void) => { events.on(name, fn); return () => events.off(name, fn) },
     get: () => ({ currentSelection: () => ({ provider: 'fixture', model: 'test' }) }), agents: { withoutInitiator: (fn: () => unknown) => fn(), get: () => agent },
@@ -156,7 +159,11 @@ function chatTool(f: ReturnType<typeof fixture>, room: 'assistant' | 'source' | 
   const service = new StudioService(host, f.domain, f.repoPath, { assistant: null, leader: null }, () => true, signal, () => 'disabled', noop,
     undefined, { updates: f.updates, draining: () => false, sealed: () => false, available: () => true, configOk: () => true })
   new StudioAssistant(host, f.domain, service.sessions, new WorkerModelPolicy(host, [], {}), ready, f.repoPath, f.config.repoPath).install(agent, role)
-  return { project, ready, service, registered: !!execute, run: async (text: string, fn: typeof drive, mode?: 'forged' | 'resubmitted', replyTo?: string) => {
+  const bridgeCall = (args: object, connection: AbortSignal) => {
+    if (!lease || !execute) throw new Error('No admitted step')
+    return execute(args, { name: PREPARE_SELF_UPDATE, agent, callId: `agy-mcp-${randomUUID()}`, signal: AbortSignal.any([connection, lease.signal]) })
+  }
+  return { project, ready, service, bridgeCall, registered: !!execute, run: async (text: string, fn: typeof drive, mode?: 'forged' | 'resubmitted', replyTo?: string) => {
     forge = mode === 'forged'; drive = vi.fn(fn); failure = undefined
     let messageId: string
     if (mode === 'resubmitted') {
@@ -184,6 +191,48 @@ it('routes only the exact emergency command directly; natural language stays in 
   await f.updates.drain()
   expect(f.updates.status().record?.phase).toBe('awaiting_confirmation')
   expect(f.handoff).not.toHaveBeenCalled()
+})
+
+it('prepares an update on the second turn of one Session through a loopback callback without a native tool/call', async () => {
+  const f = fixture(), tool = chatTool(f)
+  // 在 followup 之前监听。服务端回调不能继承发送端的 Studio 异步上下文；只从本地步骤绑定取得执行身份。
+  const server = createServer(async (req, res) => {
+    const connection = new AbortController()
+    res.once('close', () => { if (!res.writableEnded) connection.abort() })
+    try {
+      expect(req.method).toBe('POST'); expect(req.url).toBe('/call')
+      let body = ''; for await (const chunk of req) body += chunk
+      const call = JSON.parse(body)
+      expect(call).toEqual({ dshName: PREPARE_SELF_UPDATE, arguments: {} })
+      res.end(JSON.stringify(await tool.bridgeCall(call.arguments, connection.signal)))
+    } catch (error) { res.writeHead(422); res.end(String(error)) }
+  })
+  await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
+  cleanups.push(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())))
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('Missing loopback port')
+  const questionId = await tool.run('现在可以自举更新了吗？', async () => {})
+  expect(f.updates.status().record).toBeNull(); expect(f.domain.studio.pendingCount()).toBe(0)
+  expect(f.precheck).not.toHaveBeenCalled()
+
+  const messageId = await tool.run('请开始自举更新', async () => {
+    const res = await fetch(`http://127.0.0.1:${address.port}/call`, { method: 'POST', signal: AbortSignal.timeout(3_000),
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ dshName: PREPARE_SELF_UPDATE, arguments: {} }) })
+    const receipt = await res.text()
+    expect(res.status, receipt).toBe(200)
+    expect(JSON.parse(receipt).text).toContain('确认卡片，批准后才会切换版本并重启')
+  })
+  await f.updates.drain()
+  const timeline = await tool.service.operations.timeline({ conversationId: 'assistant' }, signal)
+  expect(messageId).not.toBe(questionId)
+  const sessionId = f.domain.studio.message('assistant', questionId)?.source?.sessionId
+  expect(sessionId).toEqual(expect.any(String))
+  expect(f.domain.studio.message('assistant', messageId)?.source?.sessionId).toBe(sessionId)
+  expect(f.precheck).toHaveBeenCalledOnce()
+  const record = f.updates.status().record!
+  expect(record.phase).toBe('awaiting_confirmation')
+  expect(timeline.pending).toEqual([expect.objectContaining({ id: record.pendingId, conversationId: 'assistant', topicId: messageId, messageId, state: 'pending' })])
+  expect(f.handoff).not.toHaveBeenCalled(); expect(releaseTarget(f.installRoot)).toBe(f.packageRoot)
 })
 
 it.each(['assistant', 'source'] as const)('starts one isolated precheck and waits for a separate approval: %s', async room => {

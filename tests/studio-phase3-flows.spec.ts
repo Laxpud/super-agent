@@ -78,11 +78,14 @@ function fixture() {
     let turnNumber = 0
     let idle = Promise.resolve()
     let abort: AbortController | undefined
+    let running = false
     const emit = (type: string, data: object, surfaceOp?: string) => {
+      if (type === 'turn/start') running = true
+      if (type === 'turn/end') running = false
       const event = { type, data, seq: session.seq, surfaceOp }
       session.events.push(event); events.emit('session/event', session, event)
     }
-    const agent = { id, session, status: 'idle', inbox: { nextStep: [], nextTurn: [] }, model: { select: noop }, whenIdle: () => idle,
+    const agent = { id, session, get status() { return running ? 'running' : 'idle' }, inbox: { nextStep: [], nextTurn: [] }, model: { select: noop }, whenIdle: () => idle,
       cancel: () => abort?.abort(), ctx: { tools: { register: (tool: { name: string; execute: (typeof tools extends Map<string, infer T> ? T : never) }) => {
         tools.set(tool.name, tool.execute); return () => tools.delete(tool.name)
       } }, systemPrompt: { suppressRuntimeContext: dispose, section(section: { text: () => string }) { prompt = section.text; return noop } } },
@@ -118,10 +121,10 @@ function fixture() {
       message(content: object[]) { emit('assistant/message', { turn, step: 1, message: { content } }) },
       say(text: string, withTool: boolean | string = false) {
       emit('assistant/message', { turn, message: { content: [{ type: 'text', text }, ...(withTool ? [{ type: 'tool-call', name: withTool === true ? 'studio_read_task' : withTool }] : [])] } })
-    }, async tool(name: string, args: object) {
+    }, async tool(name: string, args: object, executionSignal = local) {
       const callId = `${agent.id}-${turn}-${++calls}`
       emit('tool/call', { name, callId, turn })
-      return tools.get(name)!(args, { agent, name, callId, signal } as ToolExecution)
+      return tools.get(name)!(args, { agent, name, callId, signal: executionSignal } as ToolExecution)
     } }
   }
 
@@ -660,7 +663,8 @@ describe('Studio Phase 3 owner flows', () => {
         expect((await f.status(message.id, id)).messageStatus).toBe('interrupted')
         expect(f.service.sessions.activeLeader(f.turn('leader', text)!.agent)).toBeUndefined()
         expect(f.service.sessions.canAsk(f.turn('leader', text)!.agent)).toBe(false)
-        await expect(f.turn('leader', text)!.tool(WORKER_DELEGATE, {})).rejects.toMatchObject(expectError('EXPECTED_EXACT_OWNER_REQUEST'))
+        // 即使迟到的调用仍持有未中止的信号，已撤销的 Leader 也不能再派工。
+        await expect(f.turn('leader', text)!.tool(WORKER_DELEGATE, {}, new AbortController().signal)).rejects.toMatchObject(expectError('EXPECTED_EXACT_OWNER_REQUEST'))
         if (name === 'rebind') expect(project.workspacePath).toBe(f.nextWorkspace)
         if (name === 'unbind') expect(project.workspacePath).toBeNull()
         if (name === 'replace' || name === 'archive') expect(f.domain.projects.currentLeader(old.leaderSessionId!)).toBeUndefined()
