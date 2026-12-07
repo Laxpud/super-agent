@@ -1,29 +1,21 @@
 # 定制进展与下一步
 
-## 2026-12-07 · V1.1 现场核验与多轮 ACP 桥接归属修复记录
+## 2026-12-07 · V1.1 现场核验通过与正式收口记录
 
-在真实 `super-agent` profile 完成首轮 V1.1 受控自举更新与现场核验，并对现场暴露的多轮跨 HTTP MCP 桥接归属误杀问题完成修复与回归验证（本次修复尚未部署到真实 profile）：
+V1.1 全部离线自动化验证、隔离宿主 smoke 与真实 `super-agent` profile 现场核验已正式通过并收口：
 
-- **真实 `super-agent` 现场核验已通过项：**
-  1. 受控自举更新切换至 V1.1；
-  2. 飞书 Card 2.0 Markdown 排版与 `OnIt` Reaction；
-  3. Web SSE 工作态与跨端同步；
-  4. Assistant 问句「现在可以自举更新了吗？」不触发预检。
 - **现场发现并修复的问题：**
-  - 在多轮真实 ACP 会话（`antigravity / gemini-4-neon`，由 `dsh-agy-link` 经 loopback HTTP 回调 MCP 工具，无原生 `tool/call` 且不继承 Studio 私有 `AsyncLocalStorage`）发送「请开始自举更新」时，原 `ownerRequest()` 将“存在历史轮次且无私有 ALS”误判为无权，导致 `studio_prepare_self_update`（以及转发、派工、立项等全部 `ownerRequest()` 消费者）失败。
+  - 首轮现场核验中，在多轮真实 ACP 会话（`antigravity / gemini-4-neon`，由 `dsh-agy-link` 经 loopback HTTP 回调 MCP 工具，无原生 `tool/call` 且不继承 Studio 私有 `AsyncLocalStorage`）发送「请开始自举更新」时，原 `ownerRequest()` 将“存在历史轮次且无私有 ALS”误判为无权，导致 `studio_prepare_self_update`（以及转发、派工、立项等全部 `ownerRequest()` 消费者）失败。
 - **修复与回归要点：**
   - 重构 [assistant.ts](../../src/managed-worker/assistant.ts) 公共归属校验（并核全 [project-intake.ts](../../src/managed-worker/project-intake.ts) 等全部调用者），取消对历史轮次强制要求私有 ALS 的误杀，同时严格校验调用 Agent / 工具名、无 `parent`、信号未中止、Agent 运行中、无排队输入、唯一活跃轮次与 [sessions.ts](../../src/studio/sessions.ts) 在途请求精确匹配，保留显式 ALS / 不匹配 DSH initiator 拦截、Session 级一次性 `callId` 消费及单信号不可跨 Agent / 请求改绑。
   - 在 [studio-self-update.spec.ts](../../tests/studio-self-update.spec.ts) 与 [studio-v1-host.spec.ts](../../tests/studio-v1-host.spec.ts) 新增真实两轮 loopback HTTP 回归（已在 `40a1633` 上红绿对照复现）及全套负例。
-- **最新验证：**
-  - `LC_ALL=C pnpm check` 退出 `0`：`tsc --noEmit` 通过、Vitest **72/72 个测试文件、1,522/1,522 项测试**全部通过、`tsdown` 构建成功。
-  - 离线隔离 Host smoke（[studio-runtime.smoke.mjs](../../tests/fixtures/studio-runtime.smoke.mjs)，DSH `0.2.2-rc.5`）**12/12 项通过**；未改动真实 profile。
+- **离线验证与真实 `super-agent` 现场核验（全部通过）：**
+  - **离线验证：**`LC_ALL=C pnpm check` 退出 `0`（`tsc --noEmit` 通过、Vitest **72/72 个测试文件、1,522/1,522 项测试**全部通过、`tsdown` 构建成功）；离线隔离 Host smoke（[studio-runtime.smoke.mjs](../../tests/fixtures/studio-runtime.smoke.mjs)，DSH `0.2.2-rc.5`）**12/12 项通过**。
+  - **真实 `super-agent` 现场核验（5/5 项全部通过）：**① 受控自举更新平滑切换至 V1.1 及修复版本；② 飞书 Card 2.0 Markdown 排版与 `OnIt` Reaction；③ Web SSE 工作态与双端实时同步；④ Assistant 问句「现在可以自举更新了吗？」不触发预检；⑤ 切入多轮 ACP 桥接修复版本后，真实多轮 Assistant 会话经模型工具 `studio_prepare_self_update` 触发自举更新预检，且确认卡片在 Web / 飞书处理后于原对话时间线保留最终结果与决定渠道。
 
-### V1.1 收尾下一步
+### 下一步（V2 规划）
 
-离线构建、全量单测与隔离宿主 smoke 均已通过，真实 `super-agent` profile 首轮现场核验主项已落地（详见 [底座收口与双端体验对齐设计计划](requirements/cross-channel-ux-and-hardening.md#42-待执行受控自举更新与真实飞书现场核验步骤)）：
-
-- **已完成现场核验：**基线核对与受控自举更新切换至 V1.1、飞书 Card 2.0 Markdown 排版与 `OnIt` Reaction、Web SSE 工作态与跨端同步、Assistant 问句「现在可以自举更新了吗？」不触发预检。
-- **唯一剩余现场复测项：**经受控自举更新切入本次多轮 ACP 桥接修复版本后，在真实 Assistant 会话复测「请开始/准备自举更新」调用 `studio_prepare_self_update` 触发确认卡片，并在 Web / 飞书处理后核验原对话时间线保留结果与决定渠道。
+V1.1 底座收口、双端体验对齐与真实 `super-agent` 现场核验已全部验收收口（完整记录见 [底座收口与双端体验对齐设计计划](requirements/cross-channel-ux-and-hardening.md#42-已完成真实-super-agent-现场核验记录2026-12-07)）。下一阶段按 [终态蓝图与演进路线](requirements/roadmap-and-blueprint.md#3-v2-规划日常增效与智能守卫) 进入 V2 规划：文件材料输入与受管产物交付、模型语义 Guard 与有限纠错复核、精细模型调度与 Advisor 协作，以及多任务共享资源并发修改保护。
 
 ## 2026-12-04 · V1.1 收尾加固完成记录
 
@@ -55,7 +47,7 @@
   - `4c4cbe1`：[sessions.ts](../../src/studio/sessions.ts) 解除整轮缓冲并订阅 `agent/assistant-stream`，支持原生多步消息与 ACP 单步多块（`text` 切入 `reasoning` / 非派工 `tool-call`）中途即时落库并唤醒出箱，同时保留派工抑制与防重契约；新增同源鉴权 SSE 端点 `GET /agent-studio/events`（[http.ts](../../src/studio/http.ts)、[events.ts](../../src/studio-web/events.ts)）与 GUI 动态工作态占位行；[feishu-sdk.ts](../../src/studio/feishu-sdk.ts) 与 [feishu.ts](../../src/studio/feishu.ts) 新增跨端 `OnIt` 处理中 Reaction（覆盖飞书入站与 GUI 灰底小卡片）及权限缺失优雅降级提示。
 - **验证与边界：**
   - `pnpm check` 退出 `0`：`tsc --noEmit` 通过、Vitest **71/71 个测试文件、1,466/1,466 项测试**全部通过、`tsdown` 构建成功；离线隔离 Host smoke（[studio-runtime.smoke.mjs](../../tests/fixtures/studio-runtime.smoke.mjs)）**12/12 项全部通过**（含 SSE 鉴权与 ACP 单步多块提前发布验证）。
-  - **现场边界：**飞书 Card 2.0 视觉渲染、Reaction 实机权限与真实手机端收发仍需在完成受控自举更新后于真实飞书私聊做一次现场核验（详见上方「V1.1 收尾下一步」）。
+  - **现场边界：**飞书 Card 2.0 视觉渲染、Reaction 实机权限与真实手机端收发仍需在完成受控自举更新后于真实飞书私聊做一次现场核验（已于 2026-12-07 在真实 `super-agent` 完成全部现场核验并正式收口，详见上方记录）。
 
 ## 2026-11-28 · 阶段 4（自举无缝更新与 V1 验收）完成记录
 
