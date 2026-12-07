@@ -415,6 +415,95 @@ it('keeps three avatar roles left-aligned, attributes mirrored owner messages an
   try { expect(colors()).toEqual(['#123062', '#2B2D30']) } finally { document.body.removeAttribute('data-ds-dark-theme') }
 })
 
+it('fits text and confirmation cards within the reading width and only relaxes the cap for scrollable content', async () => {
+  const uuid = 'a13b7eef-5ce8-484b-b0e0-065f819eaba2', source = { sessionId: record.id, eventSeq: 3 }
+  const markdown = (id: string, text: string) => message(id, text, { role: 'assistant' })
+  const items = [message('short', 'OK'), message('uuid', `${uuid}\n${uuid}`), markdown('card', 'Notice'),
+    markdown('short-code', '```js\n42\n```'), markdown('long-code', `\`\`\`\n${'x'.repeat(1000)}\n\`\`\``),
+    markdown('small-table', '| a | b |\n| --- | --- |\n| 1 | 2 |'),
+    markdown('wide-table', `${'| column '.repeat(30)}|\n${'| --- '.repeat(30)}|`),
+    message('artifact', '', { artifacts: [{ title: 'Result', text: 'OK', source }] })]
+  server(({ op }) => op === 'timeline' ? { items, pending: [{ ...confirmation, id: 'card', detail: uuid }] } : undefined)
+  const panel = await render(slots().main)
+  expect(node('[data-message-id="card"] .as-bubble .as-pending-item', panel).textContent).toContain(uuid)
+  for (const dark of [false, true]) {
+    document.body.toggleAttribute('data-ds-dark-theme', dark)
+    try {
+      for (const [index, item] of items.entries()) {
+        const row = node(`[data-message-id="${item.id}"]`, panel)
+        for (const selector of ['.as-bubble-wrap', '.as-bubble']) {
+          const css = getComputedStyle(node(selector, row))
+          expect(css.width, item.id).toBe('fit-content')
+          expect(css.maxWidth, item.id).toBe(index < 3 ? 'min(680px, 100%)' : '100%')
+        }
+      }
+    } finally { document.body.removeAttribute('data-ds-dark-theme') }
+  }
+  expect(getComputedStyle(node('[data-message-id="uuid"] .as-message-text', panel)).overflowWrap).toBe('anywhere')
+  expect(getComputedStyle(node('.as-code-block pre', panel)).overflow).toBe('auto')
+  expect(getComputedStyle(node('.as-table-scroll', panel)).overflowX).toBe('auto')
+})
+
+it('places message actions below the bubble before its status and labels Feishu mirror states in both languages', async () => {
+  const delivery = ['pending', 'sent', 'unconfirmed'] as const
+  const items = [message('plain', 'No badges'), ...delivery.map(feishuDelivery => message(feishuDelivery, 'Mirror', {
+    feishuDelivery, ...(feishuDelivery === 'sent' && { status: 'completed', source: { sessionId: record.id, eventSeq: 3 } }),
+  }))]
+  server(({ op }) => op === 'timeline' ? { items } : undefined)
+  const panel = await render(slots().main)
+  const foot = (id: string, status: boolean) => node(`article[data-message-id="${id}"] .as-bubble-wrap + .as-message-foot[data-has-status="${status}"]`, panel)
+  const plain = foot('plain', false)
+  expect(plain.querySelector('.as-message-status')).toBeNull()
+  expect(node('.as-message-tools', plain).querySelectorAll('button')).toHaveLength(2)
+  const sent = foot('sent', true), tools = node('.as-message-tools', sent)
+  expect(Array.from(tools.querySelectorAll('button'), el => el.textContent)).toEqual([en.quote, en.reply, en.source])
+  expect(tools.nextElementSibling).toBe(node('.as-message-status', sent))
+  expect(node('.as-message-status .as-pill', sent).textContent).toBe('Completed')
+  expect(delivery.map(id => node('.as-message-status .as-pill:last-child', foot(id, true)).textContent))
+    .toEqual(['Waiting to sync to Feishu', 'Synced to Feishu', 'Feishu sync unconfirmed'])
+  expect(delivery.map(id => zh[`delivery.${id}`])).toEqual(['等待同步至飞书', '已同步至飞书', '未确认同步至飞书'])
+})
+
+it('reveals the appropriate footer dimension on focus and eases the grouped gap unless motion is reduced', async () => {
+  server(({ op }) => op === 'timeline' ? { items: [message('a', 'No badges'), message('b', 'Has a badge', { status: 'completed' })] } : undefined)
+  const panel = await render(slots().main), sheet = node<HTMLStyleElement>('style', panel).sheet!
+  // jsdom 不评估设备媒体查询；把选中的真实规则放进同一面板，检查焦点前后的级联，不模拟像素布局。
+  const enableMedia = (condition: string) => {
+    const media = Array.from(sheet.cssRules).find((rule): rule is CSSMediaRule => 'conditionText' in rule && rule.conditionText === condition)!
+    const active = panel.appendChild(document.createElement('style'))
+    active.textContent = Array.from(media.cssRules, rule => rule.cssText).join('\n')
+  }
+  const plain = node('[data-message-id="a"] .as-message-foot', panel), next = node('[data-message-id="b"]', panel)
+  const tools = node('.as-message-tools', next)
+  // 没有悬停能力时直接使用展开态，键盘和触屏都能访问按钮。
+  expect(getComputedStyle(plain).gridTemplateRows).toBe('1fr')
+  expect(getComputedStyle(tools).gridTemplateColumns).toBe('minmax(0, 1fr)')
+  enableMedia('(hover: hover)')
+  expect(getComputedStyle(plain).gridTemplateRows).toBe('0fr')
+  expect(getComputedStyle(plain).marginTop).toBe('0px')
+  expect(getComputedStyle(next).marginTop).toBe('-8px')
+  expect(getComputedStyle(tools).gridTemplateColumns).toBe('minmax(0, 0fr)')
+  expect(getComputedStyle(tools).marginInlineEnd).toBe('0px')
+  expect(getComputedStyle(plain).transition).toContain('grid-template-rows')
+  expect(getComputedStyle(tools).transition).toContain('grid-template-columns')
+  expect(getComputedStyle(next).transition).toContain('margin-top')
+  const quote = button(en.quote, plain)
+  quote.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
+  // jsdom 缓存祖先的伪类匹配；事件已改变状态后显式使缓存失效，再检查实际样式。
+  panel.toggleAttribute('data-recalc')
+  expect(getComputedStyle(plain).gridTemplateRows).toBe('1fr')
+  expect(getComputedStyle(plain).marginTop).toBe('4px')
+  expect(getComputedStyle(next).marginTop).toBe('-2px')
+  quote.dispatchEvent(new MouseEvent('mouseout', { bubbles: true }))
+  button(en.quote, tools).focus()
+  panel.toggleAttribute('data-recalc')
+  expect(getComputedStyle(tools).gridTemplateColumns).toBe('minmax(0, 1fr)')
+  expect(getComputedStyle(tools).marginInlineEnd).toBe('6px')
+  expect(getComputedStyle(next).marginTop).toBe('-8px')
+  enableMedia('(prefers-reduced-motion: reduce)')
+  for (const el of [plain, next, tools]) expect(getComputedStyle(el).transition).toBe('none')
+})
+
 it('groups only adjoining messages in the same topic, local day and five-minute window, without crossing standalone cards', async () => {
   const midnight = new Date(2026, 10, 25).getTime()
   const row = (id: string, minutes: number, options: Partial<StudioMessage> = {}) => message(id, id, { createdAt: midnight + minutes * 60_000, ...options })

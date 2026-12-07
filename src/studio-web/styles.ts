@@ -85,15 +85,17 @@ body[data-ds-dark-theme] .as-studio {
   background: var(--dsw-alias-bg-layer-1); display: grid; gap: 8px; overflow-wrap: anywhere;
 }
 .as-studio .as-message {
+  --as-foot-motion: 200ms cubic-bezier(.2, .8, .2, 1);
   flex: none; width: 100%; min-width: 0; align-self: start; display: grid;
   grid-template-columns: 32px minmax(0, 1fr); align-items: start; column-gap: 9px; overflow-wrap: anywhere;
 }
-.as-studio .as-message-column { grid-column: 2; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: 4px; }
+.as-studio .as-message-column { grid-column: 2; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; container-type: inline-size; }
+.as-studio .as-byline { margin-bottom: 4px; }
 .as-studio .as-channel { padding: 0 5px; border-radius: 4px; background: var(--as-mirror-bubble); }
-.as-studio .as-bubble-wrap { position: relative; width: fit-content; max-width: min(680px, 100%); }
-.as-studio :is(.as-bubble-wrap, .as-bubble):has(.as-code-block, .as-table-scroll, .as-artifacts, .as-pending-item) { width: 100%; max-width: 100%; }
+.as-studio :is(.as-bubble-wrap, .as-bubble) { width: fit-content; min-width: 0; max-width: min(680px, 100%); }
+.as-studio :is(.as-bubble-wrap, .as-bubble):has(.as-code-block, .as-table-scroll, .as-artifacts) { max-width: 100%; }
 .as-studio .as-bubble {
-  width: fit-content; max-width: 100%; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 8px 12px; color: var(--as-bubble-ink);
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 8px 12px; color: var(--as-bubble-ink);
   border-radius: 10px; background: var(--as-agent-bubble); border: 1px solid var(--as-agent-border);
 }
 .as-studio .as-message[data-role='user'] .as-bubble { background: var(--as-mirror-bubble); border: 0; }
@@ -102,26 +104,45 @@ body[data-ds-dark-theme] .as-studio {
 .as-studio [data-group='start'] .as-bubble { border-radius: 10px 10px 10px 4px; }
 .as-studio [data-group='middle'] .as-bubble { border-radius: 4px 10px 10px 4px; }
 .as-studio [data-group='end'] .as-bubble { border-radius: 4px 10px 10px 10px; }
-.as-studio .as-replies { padding: 2px 4px; min-height: 24px; border: 0; background: transparent; font-size: 13px; color: var(--dsw-alias-state-business-primary, #245bdb); }
-.as-studio .as-message-tools { display: flex; }
-.as-studio .as-message-tools .as-actions { gap: 2px; }
-.as-studio .as-message-tools .as-button { font-size: 12px; padding: 3px 6px; min-height: 24px; border: 0; }
+.as-studio .as-replies { margin-top: 4px; padding: 2px 4px; min-height: 24px; border: 0; background: transparent; font-size: 13px; color: var(--dsw-alias-state-business-primary, #245bdb); }
+.as-studio .as-bubble :is(.as-fields, .as-artifacts) { grid-template-columns: minmax(0, 1fr); }
+.as-studio .as-message-foot { display: grid; grid-template-rows: 1fr; max-width: 100%; min-width: 0; margin-top: 4px; }
+.as-studio .as-message-foot-row { display: flex; align-items: center; flex-wrap: wrap; row-gap: 2px; min-height: 0; min-width: 0; }
+.as-studio .as-message-foot[data-has-status='false'] .as-message-foot-row { overflow: clip; }
+.as-studio .as-message-tools { max-width: 100%; min-width: 0; }
+.as-studio .as-message-tools .as-actions { gap: 3px; }
+.as-studio .as-message-tools .as-button {
+  min-height: 22px; font-size: 12px; padding: 1px 7px; border-radius: 6px; color: var(--dsw-alias-label-secondary); background: transparent;
+}
+.as-studio .as-message-tools .as-button:focus-visible { outline-offset: -2px; }
+/* 只裁剪正在收起的轨道，不用轨道宽度重排按钮；窄屏仍按消息列宽换行。 */
+.as-studio .as-message-foot[data-has-status='true'] .as-message-tools {
+  display: grid; grid-template-columns: minmax(0, 1fr); overflow: clip; margin-inline-end: 6px;
+}
+.as-studio .as-message-foot[data-has-status='true'] .as-actions { width: max-content; max-width: calc(100cqi - 6px); }
+/* 触屏默认展开。只有支持悬停且整条消息没有焦点时才收起，按钮始终保留在 Tab 顺序中。 */
 @media (hover: hover) {
+  .as-studio .as-message { transition: margin-top var(--as-foot-motion); }
+  .as-studio .as-message-foot { transition: grid-template-rows var(--as-foot-motion), opacity var(--as-foot-motion), margin-top var(--as-foot-motion); }
   .as-studio .as-message-tools {
-    position: absolute; inset-inline: 0; top: 0; transform: translateY(-55%); z-index: 1;
-    justify-content: safe end; opacity: 0; pointer-events: none;
+    transition: grid-template-columns var(--as-foot-motion), opacity var(--as-foot-motion), margin-inline-end var(--as-foot-motion), transform var(--as-foot-motion);
   }
-  .as-studio .as-message-tools .as-actions {
-    flex: none; flex-wrap: nowrap; border-radius: 6px; background: var(--as-agent-bubble); border: 1px solid var(--as-agent-border);
+  .as-studio .as-message:not(:hover, :focus-within) .as-message-foot[data-has-status='true'] .as-message-tools {
+    grid-template-columns: minmax(0, 0fr); opacity: 0; margin-inline-end: 0; transform: translateX(-4px); pointer-events: none;
   }
-  .as-studio .as-message:is(:hover, :focus-within) .as-message-tools { opacity: 1; }
-  .as-studio .as-message:is(:hover, :focus-within) .as-message-tools .as-actions { pointer-events: auto; }
+  .as-studio .as-message:not(:hover, :focus-within) .as-message-foot[data-has-status='false'] {
+    grid-template-rows: 0fr; opacity: 0; margin-top: 0; pointer-events: none;
+  }
+  .as-studio .as-message:has(.as-message-foot[data-has-status='false']):is(:hover, :focus-within) + .as-message:is([data-group='middle'], [data-group='end']) { margin-top: -2px; }
 }
 .as-studio .as-working { transition: opacity .16s; }
 .as-studio .as-working[aria-hidden='true'] { opacity: 0; }
 .as-studio .as-working .as-dot { animation: as-breathe 1.3s ease-in-out infinite alternate; }
 @keyframes as-breathe { from { opacity: .35; } to { opacity: 1; } }
-@media (prefers-reduced-motion: reduce) { .as-studio .as-working { transition: none; } .as-studio .as-working .as-dot { animation: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .as-studio :is(.as-message, .as-message-foot, .as-message-tools, .as-working) { transition: none; }
+  .as-studio .as-working .as-dot { animation: none; }
+}
 .as-studio .as-avatar {
   width: 32px; height: 32px; padding: 6px; border-radius: 50%; color: var(--dsw-alias-label-primary);
   background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l2);

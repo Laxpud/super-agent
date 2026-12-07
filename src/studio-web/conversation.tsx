@@ -74,6 +74,7 @@ function Message({ message, group = 'single', quoteRole, inTopic = false, focuse
   useEffect(() => { if (focused) original.current?.focus() }, [focused, message.id])
   const first = group === 'single' || group === 'start'
   const author = t(`role.${message.role}`)
+  const hasTools = !readOnly || !!message.source, hasStatus = !!(message.status || message.feishuDelivery)
   return <article ref={original} className="as-message" aria-label={author} data-role={message.role} data-message-id={message.id}
     data-group={group} data-channel={message.channel} data-focused={focused || undefined} tabIndex={focused ? -1 : undefined}>
     {first && <Avatar role={message.role} />}
@@ -96,17 +97,21 @@ function Message({ message, group = 'single', quoteRole, inTopic = false, focuse
             </details>)}
           </div>}
         </div>
-        {(!readOnly || message.source) && <div className="as-message-tools"><div className="as-actions" role="group" aria-label={t('messageActions')}>
-          {!readOnly && <><Button onClick={() => quote(message)}>{t('quote')}</Button>
-            <Button onClick={() => reply(message)}>{t('reply')}</Button></>}
-          {message.source && <SourceButton source={message.source} />}
-        </div></div>}
       </div>
-      {(message.status || message.feishuDelivery) && <div className="as-meta">
-        {message.status && <span className="as-pill" data-tone={message.status === 'failed' ? 'error'
-          : message.status === 'interrupted' ? 'warn' : undefined}>{t(`status.${message.status}`)}</span>}
-        {message.feishuDelivery && <span className="as-pill" data-tone={message.feishuDelivery === 'unconfirmed' ? 'warn' : undefined}>
-          {t(`delivery.${message.feishuDelivery}`)}</span>}
+      {(hasTools || hasStatus) && <div className="as-message-foot" data-has-status={hasStatus}>
+        <div className="as-message-foot-row">
+          {hasTools && <div className="as-message-tools"><div className="as-actions" role="group" aria-label={t('messageActions')}>
+            {!readOnly && <><Button onClick={() => quote(message)}>{t('quote')}</Button>
+              <Button onClick={() => reply(message)}>{t('reply')}</Button></>}
+            {message.source && <SourceButton source={message.source} />}
+          </div></div>}
+          {hasStatus && <div className="as-meta as-message-status">
+            {message.status && <span className="as-pill" data-tone={message.status === 'failed' ? 'error'
+              : message.status === 'interrupted' ? 'warn' : undefined}>{t(`status.${message.status}`)}</span>}
+            {message.feishuDelivery && <span className="as-pill" data-tone={message.feishuDelivery === 'unconfirmed' ? 'warn' : undefined}>
+              {t(`delivery.${message.feishuDelivery}`)}</span>}
+          </div>}
+        </div>
       </div>}
       {!inTopic && !message.topicId && message.replyCount > 0 && <Button className="as-replies" onClick={() => open({ kind: 'chat',
         conversationId: message.conversationId, topicId: message.id })}>
