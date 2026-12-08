@@ -1,5 +1,15 @@
 # 定制进展与下一步
 
+## 2026-12-08 · V2 阶段 A（精细模型调度、Advisor 与止损）完成记录
+
+按 [V2 设计与实施计划](requirements/v2-plan.md) 完成阶段 A 的离线实现与验证（未操作真实 DSH profile，未推送远端）：
+
+- **A.1 精细模型调度（路由元数据与按场景选路）：**在 [text-worker-model-policy.ts](../../src/managed-worker/text-worker-model-policy.ts)、[settings-protocol.ts](../../src/studio/settings-protocol.ts)、[settings-schema.ts](../../src/studio/settings-schema.ts)、[configuration.ts](../../src/studio/configuration.ts) 与 [settings-sections.tsx](../../src/studio-web/settings-sections.tsx) 为路由补齐 `capabilityTier / costTier / speedTier / allowedRoles / taskProfiles` 元数据及 `read / edit / reasoning` 场景默认槽位，严格按准入条件与「效果 → 费用 → 速度」选路并持久化所选 `route_id` 与模型快照；拒绝非 Worker 路由越权派工；`assistant / leader / advisor / guard` 独立槽位与路由元数据改动在保存与派工前均执行实时目录核验。
+- **A.2 独立只读 Advisor：**新增 [advisor.ts](../../src/managed-worker/advisor.ts)，在 [assistant.ts](../../src/managed-worker/assistant.ts) 与 [index.ts](../../src/managed-worker/index.ts) 为 Assistant 与现任项目 Leader 开放 `studio_consult_advisor`（项目换任即时同步刷新资格）；每次咨询绑定独立一次性零工具只读会话（`tools.restrict({ allow: [] })` + 原生 `read-only` 沙箱），仅投递宿主有界上下文与 UTF-8 文件摘录（单文件上限 4,096 字节，校验常规文件防符号链接/硬链接与受保护目录），要求结构化四段答复并持久化至 `studio_advisor_consultation`，在任务详情页（[tasks.tsx](../../src/studio-web/tasks.tsx)）提供关联咨询记录只读查看。
+- **A.3 反复失败自动止损：**新增 [stop-loss.ts](../../src/managed-worker/stop-loss.ts) 并扩展 [store.ts](../../src/managed-worker/store.ts) 与 [sessions.ts](../../src/studio/sessions.ts)，基于宿主检查收据与运行错误签名（不采信 Worker 自述、不把原错误串中的敏感信息写入摘要或通知）累计 `failure_streak` 与 `no_progress_streak`；同签名连续失败 2 次或无新增文件/新通过检查连续失败 3 次（含重复触发同指纹 Guard 拒绝）即停转标为 `blocked`，保留既有成果与累计收据并写入结构化 `blocked_reason` 回报所有者；仅在所有者补充新指令、新策略、新证据、切换路由或提升权限时解锁并复用原任务重试，拒绝盲目重放。
+- **向后兼容：**在 [store.ts](../../src/managed-worker/store.ts) 通过 `studio_schema_extension`（`'stage-a-1'`）在既有 V1.1 数据库启动事务内幂等增量迁移并回填历史 `model_json`，保持 V1.1 备份格式版本不变；在 [configuration.ts](../../src/studio/configuration.ts) 与 [settings-protocol.ts](../../src/studio/settings-protocol.ts) 通过 `routingVersion: 2` 保护老客户端保存时保留未识别的新角色槽位及路由受限字段，无元数据路由维持 V1 首条回退语义。
+- **离线验证：**`tsc --noEmit` 通过；Vitest **73/73 个测试文件、1,553/1,553 项测试**全部通过（含新增 [studio-stage-a.spec.ts](../../tests/studio-stage-a.spec.ts) 及 [docs.spec.ts](../../tests/docs.spec.ts) 6/6）；`tsdown` 3 组目标构建成功（上游验证基线）；离线隔离 Host smoke（[studio-runtime.smoke.mjs](../../tests/fixtures/studio-runtime.smoke.mjs)，DSH `0.2.2-rc.5`）**14/14 项通过**（上游验证基线）。阶段 B–D 待按计划依次推进。
+
 ## 2026-12-07 · 对话界面飞书风微调与双端确认卡语义对齐记录
 
 围绕真实日常使用反馈完成 Web 对话界面交互微调、飞书风气泡视觉对齐与双端确认卡状态语义修复（未操作真实 DSH profile，未推送远端）：

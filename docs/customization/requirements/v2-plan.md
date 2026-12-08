@@ -1,6 +1,6 @@
 # Agent Studio V2 设计与分阶段实施计划
 
-> **更新日期：** 2026-12-08　｜　**定位：** Agent Studio V2（日常增效与智能守卫）的详细架构设计、已拍板边界、分阶段实施路径与验收标准。　｜　**状态：** 设计已对齐，待按阶段 A → D 依次实施（前置基线见 [V1 规格与验收](v1-scope.md)、[V1.1 设计计划](cross-channel-ux-and-hardening.md) 与 [终态蓝图](roadmap-and-blueprint.md)）。
+> **更新日期：** 2026-12-08　｜　**定位：** Agent Studio V2（日常增效与智能守卫）的详细架构设计、已拍板边界、分阶段实施路径与验收标准。　｜　**状态：** 阶段 A 已完成离线实现与验证，阶段 B–D 待实施（前置基线见 [V1 规格与验收](v1-scope.md)、[V1.1 设计计划](cross-channel-ux-and-hardening.md) 与 [终态蓝图](roadmap-and-blueprint.md)）。
 
 ## 1. 背景与目标
 
@@ -237,7 +237,7 @@ V1 与 V1.1 已经跑通了「Web + 飞书统一入口、本地工作区真实�
 ## 7. 跨阶段协同契约与终态预留
 
 1. **模块新增与改造边界**（实施时同步更新 [docs/007-architecture.md](../../007-architecture.md) 模块与测试索引表）：
-   - **阶段 A**：扩展 `src/managed-worker/text-worker-model-policy.ts`、`src/managed-worker/assistant.ts`、`src/managed-worker/store.ts`、`src/studio/settings-*.ts`、`src/studio-web/settings.tsx`；新增 `src/managed-worker/advisor.ts`。
+   - **阶段 A**：扩展 `src/managed-worker/text-worker-model-policy.ts`、`src/managed-worker/assistant.ts`、`src/managed-worker/store.ts`、`src/studio/settings-*.ts`、`src/studio-web/settings.tsx`；新增 `src/managed-worker/advisor.ts` 与 `src/managed-worker/stop-loss.ts`。
    - **阶段 B**：新增 `src/studio/assets.ts`（受管资产存储、哈希去重与 GC）；扩展 `src/studio/http.ts`、`src/studio/feishu-sdk.ts`、`src/studio/feishu.ts`、`src/managed-worker/worker-guard.ts`、`src/studio-web/conversation.tsx`、`src/studio-web/tasks.tsx`。
    - **阶段 C**：新增 `src/managed-worker/semantic-guard.ts`（权威上下文构造、只读补查、模型裁决与复核状态机）；扩展 `src/managed-worker/index.ts`、`src/managed-worker/worker-guard.ts`、`src/managed-worker/store.ts`、`src/studio-web/conversation.tsx`、`src/studio-web/settings.tsx`。
    - **阶段 D**：新增 `src/managed-worker/workspace-concurrency.ts`（Git `worktree` 管理、可切换合并策略、非 Git 排他写锁与基线哈希守卫）；扩展 `src/managed-worker/assistant.ts`、`src/managed-worker/index.ts`、`src/studio/settings-*.ts`。
@@ -260,9 +260,9 @@ V1 与 V1.1 已经跑通了「Web + 飞书统一入口、本地工作区真实�
 
 | 阶段 | 验收项 | 通过标准 | 状态 |
 | --- | --- | --- | --- |
-| **阶段 A** | 精细模型调度 | 按 `capabilityTier / costTier / speedTier / allowedRoles` 严格遵循「效果 → 费用 → 速度」选路；受限角色模型不可被越权调用；Leader 显式指定路由可生效；不可用模型在保存与派工前均被明确拒绝。 | 待实施 |
-| **阶段 A** | Advisor 只读咨询 | Assistant / 现任 Leader 可调用 `studio_consult_advisor` 获取结构化建议；Advisor 严禁写文件、执行命令或派工；咨询记录持久化关联任务/项目并在 Web 可查。 | 待实施 |
-| **阶段 A** | 反复失败自动止损 | 同签名连续失败或无新证据连续失败达到阈值时停止空转、保留已有进展并标为 `blocked`，回报明确障碍与继续条件；用户补充新指令或新策略后可正常解锁重试。 | 待实施 |
+| **阶段 A** | 精细模型调度 | 按 `capabilityTier / costTier / speedTier / allowedRoles` 严格遵循「效果 → 费用 → 速度」选路；受限角色模型不可被越权调用；Leader 显式指定路由可生效；不可用模型在保存与派工前均被明确拒绝。 | 已通过（离线） |
+| **阶段 A** | Advisor 只读咨询 | Assistant / 现任 Leader 可调用 `studio_consult_advisor` 获取结构化建议；Advisor 严禁写文件、执行命令或派工；咨询记录持久化关联任务/项目并在 Web 可查。 | 已通过（离线） |
+| **阶段 A** | 反复失败自动止损 | 同签名连续失败或无新证据连续失败达到阈值时停止空转、保留已有进展并标为 `blocked`，回报明确障碍与继续条件；用户补充新指令或新策略后可正常解锁重试。 | 已通过（离线） |
 | **阶段 B** | Web + 飞书双端材料输入 | Web 上传与本机路径引用均可绑定任务；飞书入站图片/文件自动落盘绑定；不可读或敏感路径明确拒绝并诚实回报；材料仅对获准任务的 Worker 只读可见，跨任务隔离。 | 待实施 |
 | **阶段 B** | 受管产物双模式与 GC | 工作区产物默认 `reference` 零复制登记且 Studio 永不删原文件，原文件变更/缺失如实标示；跨端上传/临时目录/显式快照走 `managed` 内容去重且遵守单文件上限；配额/过期 GC 仅清理未 Pin 副本并保留元数据。 | 待实施 |
 | **阶段 B** | 飞书产物回传与降级 | 合格图片与中小文件正常回传飞书；超限或敏感文件仅发摘要与 Web 取回入口；缺飞书资源读写权限时优雅降级不阻断对话。 | 待实施 |

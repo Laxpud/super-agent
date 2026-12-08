@@ -363,9 +363,11 @@ Approval drains existing work; the Linux controller holds a `flock` on the owner
 | `src/executor/background.ts` | A worker's background work in DeepSeek Harness, the shell jobs its Session owns (`ctx.jobs`) and its subagents (`ctx.subagents`): `runningJobs`, `untilQuiet`, `killJobs`, `collectJobs`, `stopSubagents`, `stopBackground`, `until`, and `cancelled`, the workers whose turn a stop of their subagents cancelled |
 | `src/managed-worker/index.ts` | The opt-in single-owner Studio Host: admits roles, mounts Web and Feishu operations, observes native tools, and cancels intercepted Workers only after the store revokes their authority |
 | `src/managed-worker/assistant.ts` | Registers Assistant and Leader delegation and result tools, verifies exact owner input and write consent, and runs a dedicated Worker bound to its execution epoch, native sandbox and optional workspace |
+| `src/managed-worker/advisor.ts` | Runs a single-turn, zero-tool read-only Advisor session with bounded UTF-8 workspace excerpts and persists structured consultation records per conversation and task |
 | `src/managed-worker/workspace.ts` | Canonicalizes workspace bindings, rechecks directory identity, validates lexical and physical target containment, and lists direct entries without traversing external links |
 | `src/managed-worker/worker-guard.ts` | Enforces execution authority, permission-tier allowlists, native sandbox policy, and a restricted shell grammar; reports structured refusals with stable action fingerprints |
 | `src/managed-worker/worker-evidence.ts` | Collects bounded, redacted file mutation and shell receipts from native tool results for one execution; computes check status without interpreting Worker prose |
+| `src/managed-worker/stop-loss.ts` | Computes failure and strategy hashes, merges check receipts across attempts, and atomically records failure streaks and blocked-task resume conditions from host evidence alone |
 | `src/managed-worker/text-worker-model-policy.ts` | Validates stable model route IDs and role defaults, accepts legacy model input aliases, and confirms the selected model before dispatch |
 | `src/managed-worker/project.ts` | Owner project lifecycle commands and task reads; creates passive native Leader Sessions before changing project management |
 | `src/managed-worker/project-intake.ts` | Turns an exact Assistant proposal into a project only after single-owner confirmation through the shared pending broker |
@@ -515,6 +517,7 @@ Approval drains existing work; the Linux controller holds a `flock` on the owner
 | `tests/studio-v1-store.spec.ts` | SQLite task and execution constraints, V0 migration without protected result disclosure, project epoch fencing, archives and preference tombstones |
 | `tests/studio-v1-host.spec.ts` | Settings round trips and legacy projection, Worker model routing and failure classification, and the live Worker tool guard with workspace-write recorded |
 | `tests/studio-phase3-flows.spec.ts` | Populated V0/V1 to V2 migrations, exact owner forwarding and deduplicated replies, Feishu intake recovery, project epoch revocation, per-task stop, and scoped dynamic context in a real SQLite ledger |
+| `tests/studio-stage-a.spec.ts` | Stage A incremental SQLite migration, failure-streak stop-loss and strategy-change unlock, zero-tool Advisor isolation with bounded UTF-8 excerpts, and consultation HTTP reads |
 | `tests/studio-service.spec.ts`, `studio-feishu.spec.ts` | Shared conversation intake, page-scoped pending decisions, task blocker clearance, Card 2.0 size and reply receipts with offline network fixtures |
 | `tests/studio-feishu-message.spec.ts` | Feishu Card 2.0 local Markdown link sanitization and cross-card Markdown table splitting with repeated headers within the byte budget |
 | `tests/studio-markdown.spec.tsx` | Studio Markdown structure, copy feedback, literal HTML and local or unsafe link handling |
