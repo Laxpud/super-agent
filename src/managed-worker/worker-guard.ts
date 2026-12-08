@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
-import { lstatSync } from 'node:fs'
-import { dirname, isAbsolute, join, sep } from 'node:path'
-import type { StudioWorkerPermission } from '../studio/protocol.ts'
+import { lstatSync, realpathSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, sep } from 'node:path'
+import { REGISTER_ARTIFACT, type StudioWorkerPermission } from '../studio/protocol.ts'
 import { assertWorkspaceTraversal, resolveWorkspaceTarget, verifyWorkspaceIdentity, workspaceGitConfigSafe, WORKSPACE_LIST_LIMIT, WorkspacePathError,
   type WorkspaceIdentity, type WorkspaceTargetMode } from './workspace.ts'
 
@@ -21,6 +21,8 @@ export interface WorkerGuardExecution {
   signal: AbortSignal
   workspacePath: string | null
   workspaceIdentity?: WorkspaceIdentity
+  /** 仅由宿主按本次执行的 taskId 核验；其中的文件不构成任何目录或写入授权。 */
+  allowedReadPaths?: readonly string[]
   permission: StudioWorkerPermission
 }
 export interface WorkerSandboxPolicy { mode: string; workspaceRoot?: string; additionalWritableRoots?: readonly string[] }
@@ -40,9 +42,21 @@ const READ_TOOLS = [STUDIO_LIST_DIRECTORY, 'read', 'read_image', 'glob', 'grep']
 const WRITE_TOOLS = ['write', 'edit'] as const
 const ALWAYS_FORBIDDEN = new Set(['apply_patch', 'job_output', 'job_kill', 'job_list', 'pwsh'])
 
-/** 工具展示与执行共用一份档位清单；没有绑定时不展示任何本地工具。 */
-export function workerToolAllowlist(workspacePath: string | null, permission: StudioWorkerPermission): string[] {
-  return workspacePath === null ? [] : [...READ_TOOLS, ...(permission === 'workspace-write' ? [...WRITE_TOOLS, 'bash'] : [])]
+/** 工作区提供常规工具；只有持有任务授权的执行可登记产物。无工作区的材料任务只展示两个文件读取工具。 */
+export function workerToolAllowlist(workspacePath: string | null, permission: StudioWorkerPermission,
+  execution?: Pick<WorkerGuardExecution, 'active' | 'allowedReadPaths'>): string[] {
+  if (execution && !execution.active) return []
+  if (workspacePath === null) return execution?.allowedReadPaths?.length ? ['read', 'read_image'] : []
+  return [...READ_TOOLS, ...(execution ? [REGISTER_ARTIFACT] : []), ...(permission === 'workspace-write' ? [...WRITE_TOOLS, 'bash'] : [])]
+}
+
+/** 清单只发放规范绝对路径，不接受别名或含折返的拼写；唯一能读的受保护文件是清单点名的 CAS blob。 */
+function isAssignedInput(path: string, paths: readonly string[] | undefined, protectedRoots: readonly string[]): boolean {
+  if (!paths?.includes(path) || !isAbsolute(path) || realpathSync.native(path) !== path) return false
+  const sha = basename(path)
+  const managed = /^[0-9a-f]{64}$/u.test(sha) && protectedRoots.some(root => join(root, 'assets', 'blobs', sha.slice(0, 2), sha) === path)
+  if (managed) return lstatSync(path).isFile()
+  return resolveWorkspaceTarget(dirname(path), path, { mode: 'read', protectedRoots }) === path
 }
 
 /** 使用 DSH 实际解析的策略而非预设标签；拒绝工作区之外的显式附加写入授权。 */
@@ -74,22 +88,36 @@ export function evaluateWorkerToolCall(input: WorkerGuardInput): WorkerGuardDeni
   if (args !== null && typeof args === 'object' && (Object.hasOwn(args, 'sandbox_permissions') || Object.hasOwn(args, 'justification'))) {
     return deny('STUDIO_ESCALATION_FORBIDDEN', 'Managed Workers cannot request sandbox escalation.')
   }
-  if (input.parent !== undefined || ALWAYS_FORBIDDEN.has(name) || root === null) {
+  const readFile = name === 'read' || name === 'read_image'
+  if (input.parent !== undefined || ALWAYS_FORBIDDEN.has(name) || (root === null && !(readFile && execution.allowedReadPaths?.length))) {
     return deny('STUDIO_TOOL_FORBIDDEN', 'This tool is not available to the current Studio Worker execution.')
   }
   if (permission === 'read-only' && (name === 'write' || name === 'edit')) {
     return deny('STUDIO_READ_ONLY_VIOLATION', 'The task is authorized for read-only work.', true)
   }
-  if (!workerToolAllowlist(root, permission).includes(name)) return deny('STUDIO_TOOL_FORBIDDEN', 'The tool is not on the Worker allowlist.')
+  if (!workerToolAllowlist(root, permission, execution).includes(name)) return deny('STUDIO_TOOL_FORBIDDEN', 'The tool is not on the Worker allowlist.')
   if (!workerSandboxMatches(input.sandbox, execution) || input.sessionDirectoryMatches === false) {
     return deny('STUDIO_SANDBOX_MISMATCH', 'The native sandbox or Session working directory does not match the task authority.')
   }
   if (!isRecord(args)) return invalid('Expected an object of named tool arguments.')
-  if (!verifyWorkspaceIdentity(root, execution.workspaceIdentity)) {
+  if (root !== null && !verifyWorkspaceIdentity(root, execution.workspaceIdentity)) {
     return deny('STUDIO_OUTSIDE_WORKSPACE', 'The bound workspace directory changed or is unavailable.', true)
   }
 
   try {
+    if (readFile) {
+      if (!nonblank(args.file_path) || (name === 'read' && (!optional(args.offset, positive) || !optional(args.limit, positive)))) {
+        return invalid(`Invalid arguments for ${name}.`)
+      }
+      if (isAssignedInput(args.file_path, execution.allowedReadPaths, protectedRoots)) return
+    }
+    if (root === null) return deny('STUDIO_OUTSIDE_WORKSPACE', 'Only assigned input files can be read without a workspace.', true)
+    if (name === REGISTER_ARTIFACT) {
+      if (!nonblank(args.path) || !optional(args.label, text) || !optional(args.snapshot, value => typeof value === 'boolean')
+        || Object.keys(args).some(key => !['path', 'label', 'snapshot'].includes(key))) return invalid('Invalid artifact registration arguments.')
+      resolveWorkspaceTarget(root, args.path, { mode: 'read', protectedRoots })
+      return
+    }
     if (name === 'bash') return checkShell(args, root, protectedRoots)
     if (name === STUDIO_LIST_DIRECTORY || name === 'glob' || name === 'grep') {
       if (!optional(args.path, nonblank)) return invalid('path must be a non-empty string when supplied.')
@@ -103,9 +131,9 @@ export function evaluateWorkerToolCall(input: WorkerGuardInput): WorkerGuardDeni
     } else {
       if (!nonblank(args.file_path)) return invalid('file_path must be a non-empty string.')
       const mode = name === 'write' ? 'create' : name === 'edit' ? 'write' : 'read'
-      resolveWorkspaceTarget(root, args.file_path, { mode, protectedRoots })
-      if ((name === 'read' && (!optional(args.offset, positive) || !optional(args.limit, positive)))
-        || (name === 'write' && !text(args.content))
+      const target = resolveWorkspaceTarget(root, args.file_path, { mode, protectedRoots })
+      if (mode !== 'read' && execution.allowedReadPaths?.includes(target)) return deny('STUDIO_READ_ONLY_VIOLATION', 'Task inputs are read-only.', true)
+      if ((name === 'write' && !text(args.content))
         || (name === 'edit' && (!text(args.old_string) || !args.old_string || !text(args.new_string) || args.old_string === args.new_string
           || !optional(args.replace_all, value => typeof value === 'boolean')))) return invalid(`Invalid arguments for ${name}.`)
     }

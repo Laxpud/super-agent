@@ -1,13 +1,15 @@
 /** 在同一个已验证的机器人私聊中收发 Studio Assistant 消息与待办。 */
 import { createHash } from 'node:crypto'
+import { win32 } from 'node:path'
 import { setImmediate as yieldToHost, setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { feishuSourceScope, validateFeishuInbox, type FeishuBindingConfig } from './feishu-binding.ts'
 import { CARD_CONTENT_BYTES, messageCards } from './feishu-message.ts'
 import { isFeishuCheck } from './owner-text.ts'
 import { StudioError } from './pending.ts'
-import type { StudioFeishuCardResponse, StudioFeishuSdk } from './feishu-sdk.ts'
-import { ASSISTANT_CONVERSATION, GUARD_PENDING_PREFIX, GUARD_PENDING_TEXT_HINT, STUDIO_TEXT_LIMIT, type FeishuState, type StudioPending } from './protocol.ts'
+import { classifyFeishuOutboundAsset, FEISHU_FILE_MAX_BYTES, FEISHU_IMAGE_MAX_BYTES, type StudioFeishuCardResponse, type StudioFeishuSdk } from './feishu-sdk.ts'
+import { isSensitiveAssetFilename, type StudioAssetManager } from './assets.ts'
+import { ASSISTANT_CONVERSATION, GUARD_PENDING_PREFIX, GUARD_PENDING_TEXT_HINT, STUDIO_TEXT_LIMIT, type FeishuState, type StudioAssetSummary, type StudioPending } from './protocol.ts'
 import type { FeishuReactionKey, StudioFeishuDelivery, StudioFeishuInput, StudioStore } from './store.ts'
 export type { StudioFeishuDelivery, StudioFeishuInput } from './store.ts'
 
@@ -21,12 +23,12 @@ const threadId = /^omt?_[a-zA-Z0-9_-]+$/
 const messageCoordinate = z.string().regex(messageId).or(z.literal('')).optional()
 
 // Node SDK 1.76.0 将 V2 header 与 event 合并；保留应用和事件类型字段做精确校验。
-const textEvent = z.object({
+const messageEvent = z.object({
   schema: z.literal('2.0'), event_type: z.literal('im.message.receive_v1'), app_id: z.string(),
   sender: z.object({ sender_type: z.literal('user'), sender_id: z.object({ open_id: z.string() }) }),
   message: z.object({
     message_id: z.string().regex(messageId), chat_id: z.string(), chat_type: z.literal('p2p'),
-    create_time: z.string().regex(/^\d{13}$/), message_type: z.literal('text'),
+    create_time: z.string().regex(/^\d{13}$/), message_type: z.enum(['text', 'image', 'file', 'post']),
     // 一个 UTF-16 单元最多占 6 个 JSON 转义字符；限制 JSON.parse 之前的输入大小。
     content: z.string().max(6 * STUDIO_TEXT_LIMIT + 1024),
     parent_id: messageCoordinate, root_id: messageCoordinate,
@@ -67,29 +69,121 @@ export interface StudioFeishuPort {
   processing(scope: string, remoteId: string): boolean
   onChange(listener: () => void): () => void
   reactionPermission(missing: boolean): void
+  /** 只在当前宿主允许资产读写时提供存储。纯文本适配器可不提供媒体能力。 */
+  assets?(): Pick<StudioAssetManager, 'maxFileBytes' | 'storeManagedBuffer' | 'readContentBuffer' | 'get'> | undefined
+  mediaPermission?(missing: boolean): void
   /** 全部送达才绑定主回执；部分送达按未确认结算，独立保存的已确认分片仍可寻址。 */
   finish(id: string, remoteId?: string): boolean
 }
 
-/** 保留原始纯文本，独立保存坐标；不尝试把无效回复重新解释为主时间线消息。 */
-function readTextEvent(raw: unknown, config: FeishuBindingConfig, scope: string, cutover: number): StudioFeishuInput | undefined {
-  const event = textEvent.safeParse(raw)
+interface Resource { type: 'image' | 'file'; fileKey: string; filename?: string }
+interface ParsedMessage { source: StudioFeishuInput; resources: Resource[]; warnings: string[] }
+const object = (raw: unknown): Record<string, unknown> => raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {}
+const malformedMedia = '附件格式不支持或数据损坏，未读取。'
+const tooLargeMedia = '附件超过单文件大小限制，未读取。'
+const missingDownloadScope = '缺少飞书消息资源读取权限，请在应用设置中检查 im:resource / im:message:readonly；未读取附件。'
+
+/** 在已认证的消息内提取资源坐标，不把文件名、资源键或另一种语言的译文当作用户指令。 */
+function parseMedia(type: 'image' | 'file' | 'post', content: unknown, parsed: ParsedMessage): void {
+  const body = object(content), seen = new Set<string>()
+  const add = (type: Resource['type'], node: Record<string, unknown>) => {
+    const fileKey = node[type === 'image' ? 'image_key' : 'file_key']
+    if (typeof fileKey !== 'string' || !/^[a-zA-Z0-9_-]{1,512}$/u.test(fileKey)) { parsed.warnings.push(malformedMedia); return }
+    if (seen.has(fileKey)) return
+    seen.add(fileKey)
+    const filename = typeof node.file_name === 'string' ? win32.basename(node.file_name).trim() : undefined
+    parsed.resources.push({ type, fileKey, filename })
+  }
+  if (type !== 'post') { add(type, body); return }
+  // 接收事件通常是单个正文；发送形态则按语言包裹。只选一个正文，避免重复执行译文。
+  const post = Array.isArray(body.content) ? body : [body.zh_cn, body.en_us, ...Object.values(body)].map(object).find(item => Array.isArray(item.content))
+  if (!post || !Array.isArray(post.content)) { parsed.warnings.push(malformedMedia); return }
+  const lines = typeof post.title === 'string' && post.title ? [post.title] : []
+  for (const row of post.content) {
+    if (!Array.isArray(row)) { parsed.warnings.push(malformedMedia); continue }
+    let text = ''
+    for (const value of row) {
+      const node = object(value)
+      if (node.tag === 'img' || node.tag === 'image') add('image', node)
+      else if (node.tag === 'file' || node.tag === 'media') add('file', node)
+      else if (typeof node.tag === 'string' && ['text', 'a', 'md', 'code_block'].includes(node.tag) && typeof node.text === 'string') text += node.text
+      else if (node.tag === 'at' && typeof node.user_name === 'string') text += `@${node.user_name}`
+    }
+    if (text) lines.push(text)
+  }
+  parsed.source.text = lines.join('\n')
+}
+
+/** 先核对私聊、发送人和绑定分界，再解析正文；无效的回复坐标不能被重新解释为主时间线消息。 */
+function readMessageEvent(raw: unknown, config: FeishuBindingConfig, scope: string, cutover: number): ParsedMessage | undefined {
+  const event = messageEvent.safeParse(raw)
   if (!event.success) return
   const { app_id, sender, message } = event.data
   const sourceTimeMs = Number(message.create_time)
   if (app_id !== config.appId || sender.sender_id.open_id !== config.ownerOpenId || message.chat_id !== config.chatId
     || sourceTimeMs <= cutover) return
-  try {
-    const body = plainMessage.safeParse(JSON.parse(message.content))
-    if (!body.success) return
-    const { text } = body.data
-    if (!text.trim() || !text.isWellFormed() || text.includes('\0')) return
-    return { scope, id: message.message_id, sourceTimeMs, text,
-      ...(message.parent_id ? { parentId: message.parent_id } : {}),
-      ...(message.root_id ? { rootId: message.root_id } : {}),
-      ...(message.thread_id ? { threadId: message.thread_id } : {}),
-    }
-  } catch { /* 格式错误的消息体不构成指令。 */ }
+  const source = { scope, id: message.message_id, sourceTimeMs, text: '',
+    ...(message.parent_id ? { parentId: message.parent_id } : {}), ...(message.root_id ? { rootId: message.root_id } : {}),
+    ...(message.thread_id ? { threadId: message.thread_id } : {}),
+  }
+  const parsed: ParsedMessage = { source, resources: [], warnings: [] }
+  let data: unknown
+  try { data = JSON.parse(message.content) } catch { /* 媒体消息报告解析失败，损坏的纯文本不作为指令。 */ }
+  if (message.message_type === 'text') {
+    const body = plainMessage.safeParse(data)
+    if (!body.success || !body.data.text.trim()) return
+    source.text = body.data.text
+  } else parseMedia(message.message_type, data, parsed)
+  if (source.text.length > STUDIO_TEXT_LIMIT || !source.text.isWellFormed() || source.text.includes('\0')) return
+  return parsed
+}
+
+const pngSignature = Buffer.from('89504e470d0a1a0a', 'hex'), pngEnd = Buffer.from('0000000049454e44ae426082', 'hex')
+const jpegEnd = Buffer.from([0xff, 0xd9])
+/** 图片下载可能只有通用 MIME。按容器签名和结束标记排除错误页、未知格式和明显截断；这里只登记字节，不声称已解码内容。 */
+function imageExtension(bytes: Buffer): 'png' | 'jpeg' | 'gif' | 'webp' | undefined {
+  if (bytes.length >= 45 && bytes.subarray(0, 8).equals(pngSignature) && bytes.toString('latin1', 12, 16) === 'IHDR'
+    && bytes.includes(pngEnd, 33)) return 'png'
+  if (bytes.length >= 6 && bytes.readUIntBE(0, 3) === 0xffd8ff && bytes.includes(jpegEnd, 3)) return 'jpeg'
+  if (bytes.length >= 14 && /^GIF8[79]a$/u.test(bytes.toString('latin1', 0, 6)) && bytes.at(-1) === 0x3b) return 'gif'
+  if (bytes.length >= 20 && bytes.toString('latin1', 0, 4) === 'RIFF' && bytes.readUInt32LE(4) + 8 === bytes.length
+    && bytes.toString('latin1', 8, 12) === 'WEBP') return 'webp'
+}
+
+const summaryReasons: Record<string, string> = {
+  sensitive: '敏感文件，不自动外发', too_large: '超过飞书回传大小限制', unsupported: '不支持自动回传的格式', invalid_size: '大小无效',
+  unavailable: '文件不可用或未通过内容校验', source_missing: '源文件缺失', source_changed: '源文件已变更', expired: '受管副本已过期',
+  permission: '缺少飞书媒体权限，请检查 im:resource 和机器人消息发送权限', upload_failed: '飞书未确认上传', send_failed: '飞书未确认发送，不自动重试',
+}
+
+/** 展示名不能替来源文件解除限制；两次分类任一要求仅摘要，都不能打开内容或上传。 */
+function outboundPolicy(asset: StudioAssetSummary): ReturnType<typeof classifyFeishuOutboundAsset> {
+  const display = classifyFeishuOutboundAsset(asset)
+  if (display.mode === 'summary_only') return display
+  if (isSensitiveAssetFilename(asset.filename)) return { mode: 'summary_only', reason: 'sensitive' }
+  if (asset.sourcePath) {
+    if (isSensitiveAssetFilename(win32.basename(asset.sourcePath))) return { mode: 'summary_only', reason: 'sensitive' }
+    // SDK 对每一段路径（包括 basename）检查敏感模式，因此副本目录中的 .ssh/config 也不能被标签掩盖。
+    const source = classifyFeishuOutboundAsset({ ...asset, filename: asset.sourcePath })
+    if (source.mode === 'summary_only') return source
+  }
+  return display
+}
+
+/** 摘要仅展示名称、字节数与白名单原因，不在飞书中展开本机路径或远端诊断。 */
+function outputSummary(asset: StudioAssetSummary, reason: string): string {
+  const name = excerpt(win32.basename(asset.filename), 160)
+  return `${name}（${asset.sizeBytes} B）：${summaryReasons[reason] ?? summaryReasons.unavailable}`
+}
+
+function* summaryPages(lines: string[]) {
+  const heading = '附件回传摘要 · 在 Web Studio 查看/下载'
+  let text = heading
+  for (const line of lines) {
+    if (Buffer.byteLength(text) + Buffer.byteLength(line) > 12_000) { yield text; text = heading }
+    text += `\n${line}`
+  }
+  if (text !== heading) yield text
 }
 
 const plain = (content: string) => ({ tag: 'plain_text', content })
@@ -200,12 +294,13 @@ export class StudioFeishuConversation {
     signal.throwIfAborted()
     if (!available()) throw new StudioError('FEISHU_LOOKUP_UNAVAILABLE', 'The configured Feishu binding is no longer available.', 503)
     // 私聊已在绑定时验证；精确匹配 chat_id 和 open_id，不将 REST 展开的其他记录、应用发送或编辑消息当作原始请求。
-    const input = item.deleted !== true && item.updated !== true && item.sender?.id_type === 'open_id' ? readTextEvent({
+    // 此入口也供只读的状态查询使用；保持仅补交纯文本的契约，不能因查询历史状态而下载、落盘或回复媒体消息。
+    const input = item.deleted !== true && item.updated !== true && item.sender?.id_type === 'open_id' && item.msg_type === 'text' ? readMessageEvent({
       schema: '2.0', event_type: 'im.message.receive_v1', app_id: this.config.appId,
       sender: { sender_type: item.sender.sender_type, sender_id: { open_id: item.sender.id } },
       message: { message_id: item.message_id, chat_id: item.chat_id, chat_type: 'p2p', create_time: item.create_time,
         message_type: item.msg_type, content: item.body?.content, parent_id: item.parent_id, root_id: item.root_id, thread_id: item.thread_id },
-    }, this.config, this.scope, cutover) : undefined
+    }, this.config, this.scope, cutover)?.source : undefined
     if (!input || input.id !== id) throw new StudioError('FEISHU_MESSAGE_UNVERIFIED', 'Expected a post-binding text message from the owner in the configured Feishu private chat.', 422)
     return input
   }
@@ -213,6 +308,8 @@ export class StudioFeishuConversation {
   private reactionSession?: ReactionSession
   private permissionGeneration?: number
   private reactionPermissionMissing = false
+  private mediaPermissionMissing = false
+  private readonly receivingMedia = new Set<string>()
   private readonly adding = new Set<string>()
   private readonly reactionRequests = new Set<Promise<void>>()
 
@@ -285,6 +382,7 @@ export class StudioFeishuConversation {
       this.permissionGeneration = generation
       this.reactionPermissionMissing = false
       this.port.reactionPermission(false)
+      this.setMediaPermission(false)
     }
     if (this.reactionSession?.signal !== signal || this.reactionSession.generation !== generation) {
       const session = this.reactionSession = { generation, signal, cleanup: Promise.resolve() }
@@ -375,19 +473,84 @@ export class StudioFeishuConversation {
     }
   }
 
+  private setMediaPermission(missing: boolean): void {
+    if (this.mediaPermissionMissing === missing) return
+    this.mediaPermissionMissing = missing
+    this.port.mediaPermission?.(missing)
+  }
+
+  private mediaActive(generation: number, signal: AbortSignal): boolean {
+    return !signal.aborted && this.ready() && this.port.ledger()?.feishuBindingGeneration(this.scope) === generation
+  }
+
+  /** 每份材料独立拉取、登记。只交付仍可用的资产 ID；单份失败不影响其他材料或原文。 */
+  private async receiveMedia({ source, resources, warnings }: ParsedMessage, generation: number, signal: AbortSignal): Promise<void> {
+    const ids: string[] = []
+    for (const [index, resource] of resources.entries()) {
+      if (!this.mediaActive(generation, signal)) return
+      const { type, fileKey } = resource, name = resource.filename || `${type === 'image' ? '图片' : '文件'} ${index + 1}`
+      const failed = (reason: string) => warnings.push(`${excerpt(name, 100)}：${reason}`)
+      try {
+        const assets = this.port.assets?.()
+        if (!assets) { failed('Studio 资产存储不可用，未读取附件。'); continue }
+        const result = await this.sdk.downloadMessageResource({ messageId: source.id, fileKey, type, maxBytes: assets.maxFileBytes }, signal)
+        if (!this.mediaActive(generation, signal)) return
+        if (!result.ok) {
+          if (result.permissionDenied) this.setMediaPermission(true)
+          failed(result.permissionDenied ? missingDownloadScope : result.tooLarge ? tooLargeMedia : '未能下载附件，未读取。')
+          continue
+        }
+        this.setMediaPermission(false)
+        const ext = type === 'image' ? imageExtension(result.data) : undefined
+        if (type === 'image' && !ext) { failed(malformedMedia); continue }
+        const storage = this.port.assets?.()
+        if (!storage) { failed('Studio 资产存储不可用，未读取附件。'); continue }
+        const filename = ext ? `image-${index + 1}.${ext}` : resource.filename || `file-${index + 1}`
+        const asset = storage.storeManagedBuffer({ buffer: result.data, filename, direction: 'input', originChannel: 'feishu',
+          mimeType: ext ? `image/${ext}` : result.contentType, conversationId: ASSISTANT_CONVERSATION, projectId: null })
+        ids.push(asset.assetId)
+      } catch (error) {
+        failed(error instanceof StudioError && error.code === 'STUDIO_ASSET_TOO_LARGE' ? tooLargeMedia : '附件下载或保存失败，未读取。')
+      }
+    }
+    if (!this.mediaActive(generation, signal)) return
+    // 后一份材料触发配额清理时，前一份尚未绑定的副本也可能被回收，不能让它使整条文字登记失败。
+    const storage = this.port.assets?.()
+    const assetIds = ids.filter(id => storage?.get(id).state === 'available')
+    if (assetIds.length < ids.length) warnings.push('部分附件未能保留（存储不可用或超过配额），未读取。')
+    try {
+      if (source.text.trim() || assetIds.length) {
+        await this.port.receive({ ...source, ...(assetIds.length && { assetIds }) }, signal)
+        this.markProcessing(source.id, signal)
+      }
+    } finally {
+      if (warnings.length && this.mediaActive(generation, signal)) {
+        const key = createHash('sha256').update(JSON.stringify([this.scope, generation, source.id, 'media-warning'])).digest('hex').slice(0, 32)
+        await this.sdk.replyText(this.config.chatId, source.id, excerpt([...new Set(warnings)].join('\n'), 2_000), `studio-${key}`, signal)
+      }
+    }
+  }
+
   private receive(raw: unknown, cutover: number, signal: AbortSignal, inputs: Set<Promise<void>>): void {
     if (this.verificationMessage?.(raw)) return
-    const source = readTextEvent(raw, this.config, this.scope, cutover)
-    if (!source || isFeishuCheck(source.text)) return
+    const parsed = readMessageEvent(raw, this.config, this.scope, cutover)
+    if (!parsed || isFeishuCheck(parsed.source.text)) return
+    const { source } = parsed, media = parsed.resources.length > 0 || parsed.warnings.length > 0
+    if (!media && !source.text.trim()) return
+    const ledger = this.port.ledger(), generation = ledger?.feishuBindingGeneration(this.scope)
+    if (media && (generation === undefined || this.receivingMedia.has(source.id) || ledger?.findMessageByFeishuRemoteId(source.id, this.scope))) return
     if (inputs.size >= MAX_ACTIVE_INPUTS) {
       // 尚未登记，不发送成功回执；SDK 将处理器失败应答给飞书。
       this.warn('Studio Feishu input capacity was reached')
       throw new Error('Studio Feishu input capacity was reached')
     }
+    if (media) this.receivingMedia.add(source.id)
     const handle = (async () => {
-      try { await this.port.receive(source, signal); this.markProcessing(source.id, signal) }
-      catch { if (!signal.aborted) this.warn('Studio Feishu input registration was not confirmed') }
-      finally { this.wake() }
+      try {
+        if (media) await this.receiveMedia(parsed, generation!, signal)
+        else { await this.port.receive(source, signal); this.markProcessing(source.id, signal) }
+      } catch { if (!signal.aborted) this.warn('Studio Feishu input registration was not confirmed') }
+      finally { if (media) this.receivingMedia.delete(source.id); this.wake() }
     })().finally(() => { inputs.delete(handle) })
     inputs.add(handle)
   }
@@ -434,26 +597,84 @@ export class StudioFeishuConversation {
     }
   }
 
+  /** 仅在首片回执已入账后回传文件。读取/上传失败只发摘要；发送结果不明时也不尝试第二次发送。 */
+  private async sendOutput(asset: StudioAssetSummary, generation: number, root: string, signal: AbortSignal): Promise<{ receipt?: string; reason?: string }> {
+    const policy = outboundPolicy(asset)
+    if (policy.mode === 'summary_only') return { reason: asset.state === 'available' ? policy.reason ?? 'unsupported' : asset.state }
+    const assets = this.port.assets?.()
+    if (!assets) return { reason: 'unavailable' }
+    let bytes: Buffer
+    try { bytes = assets.readContentBuffer(asset.assetId, policy.mode === 'image' ? FEISHU_IMAGE_MAX_BYTES : FEISHU_FILE_MAX_BYTES) }
+    catch (error) {
+      if (error instanceof StudioError && error.code === 'STUDIO_ASSET_TOO_LARGE') return { reason: 'too_large' }
+      if (error instanceof StudioError && error.code === 'STUDIO_ASSET_UNAVAILABLE') return { reason: assets.get(asset.assetId).state }
+      return { reason: 'unavailable' }
+    }
+    const upload = policy.mode === 'image' ? await this.sdk.uploadImage(bytes, asset.filename, signal) : await this.sdk.uploadFile(bytes, asset.filename, signal)
+    if (!this.mediaActive(generation, signal)) return {}
+    if (!upload.ok) {
+      if (upload.permissionDenied) this.setMediaPermission(true)
+      return { reason: upload.permissionDenied ? 'permission' : upload.tooLarge ? 'too_large' : 'upload_failed' }
+    }
+    this.setMediaPermission(false)
+    const sent = 'imageKey' in upload ? await this.sdk.sendImage(this.config.chatId, upload.imageKey, root, signal)
+      : await this.sdk.sendFile(this.config.chatId, upload.fileKey, root, signal)
+    if (!this.mediaActive(generation, signal)) return {}
+    if (sent.ok) return { receipt: sent.messageId }
+    if (sent.permissionDenied) this.setMediaPermission(true)
+    return { reason: sent.permissionDenied ? 'permission' : 'send_failed' }
+  }
+
   private async send(delivery: StudioFeishuDelivery, signal: AbortSignal): Promise<string | undefined> {
     const { appId, ownerOpenId, chatId } = this.config
     const { id, parentId, cardMessageId, pending } = delivery
     const key = `studio-${createHash('sha256').update(this.scope).update('\0').update(id).digest('hex').slice(0, 32)}`
     if (delivery.kind === 'message') {
       if (delivery.text === undefined) return
-      let first: string | undefined, index = 0
+      let first: string | undefined, firstCard: { body: { elements: unknown[] } } | undefined, index = 0
+      const generation = this.port.ledger()?.feishuBindingGeneration(this.scope)
+      if (delivery.outputs?.length && generation === undefined) return
       for (const card of messageCards(delivery.text, delivery.channel === 'gui')) {
         if (signal.aborted || !this.ready()) return
         const partKey = `${key}-${index}`
         const receipt = parentId === undefined ? await this.sdk.sendCard(ownerOpenId, chatId, card, partKey, signal)
           : await this.sdk.replyCard(chatId, parentId, card, partKey, signal, delivery.inThread)
         // 每片单独确权后才发送下一片。后片失败时整个投递不重发，但首片仍可挂回复和处理中表情。
-        if (!receipt || !this.port.ledger()?.recordFeishuDeliveryPart(id, index, receipt)) return
+        // 出箱已在 SQLite 一次性认领。若重放同一 UUID 又返回已入账首片，不能重新执行没有远端 UUID 的媒体发送。
+        const ledger = this.port.ledger()
+        if (!receipt || (index === 0 && delivery.outputs?.length && ledger?.findMessageByFeishuRemoteId(receipt, this.scope))
+          || !ledger?.recordFeishuDeliveryPart(id, index, receipt)) return
         if (index++ === 0) {
-          first = receipt
+          first = receipt; firstCard = card
           if (delivery.channel === 'gui') this.markProcessing(receipt, signal)
         }
       }
-      return first
+      if (!delivery.outputs?.length || !first || !firstCard || generation === undefined) return first
+      const seen = new Set<string>(), summaries: string[] = []
+      let uncertain = false
+      for (const asset of delivery.outputs) {
+        if (!this.mediaActive(generation, signal)) return
+        if (seen.has(asset.assetId)) continue
+        seen.add(asset.assetId)
+        const { receipt, reason } = await this.sendOutput(asset, generation, first, signal)
+        if (receipt) { if (!this.port.ledger()?.recordFeishuDeliveryPart(id, index++, receipt)) return }
+        else if (reason) { summaries.push(outputSummary(asset, reason)); if (reason === 'send_failed') uncertain = true }
+        else return
+      }
+      for (const [page, text] of Array.from(summaryPages(summaries)).entries()) {
+        if (!this.mediaActive(generation, signal)) return
+        if (page === 0) {
+          const card = { ...firstCard, body: { ...firstCard.body, elements: [...firstCard.body.elements, block(text)] } }
+          if (Buffer.byteLength(JSON.stringify(card)) <= CARD_CONTENT_BYTES) {
+            try { await this.sdk.patchCard(first, card, signal); continue }
+            catch { /* 没有卡片更新权限时，以同一根消息下的文字分片交付摘要。 */ }
+          }
+        }
+        if (!this.mediaActive(generation, signal)) return
+        const receipt = await this.sdk.replyTextReceipt(chatId, first, text, `${key}-${index}`, signal)
+        if (!this.port.ledger()?.recordFeishuDeliveryPart(id, index++, receipt)) return
+      }
+      return uncertain ? undefined : first
     }
     if (!pending) return
     const card = renderPending(pending, appId)

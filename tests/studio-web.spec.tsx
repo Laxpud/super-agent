@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { DRAFT_DELEGATE, DRAFT_READ, STUDIO_API, STUDIO_EVENTS, STUDIO_HEADER, WORKER_DELEGATE, WORKER_READ, type StudioMessage, type StudioOp, type StudioPending, type StudioSessionRecord,
   type StudioState } from '../src/studio/protocol.ts'
-import { STUDIO_TASK_STATUSES, type StudioPreference, type StudioProjectArchive, type StudioProjectSummary, type StudioTaskSummary } from '../src/studio/protocol.ts'
+import { STUDIO_TASK_STATUSES, type StudioAssetSummary, type StudioAssetStorageStats, type StudioPreference, type StudioProjectArchive, type StudioProjectSummary, type StudioTaskSummary } from '../src/studio/protocol.ts'
 import type { ConfigurationSnapshot } from '../src/studio/settings-protocol.ts'
 import { apply } from '../src/studio-web/index.tsx'
 import { STUDIO_WEB_BUILD_ID } from '../src/studio-web/api.ts'
@@ -91,12 +91,18 @@ function deferred<T>() {
   return { resolve, promise }
 }
 interface Request { op: StudioOp; input: Record<string, unknown>; signal?: AbortSignal }
-function server(handle: (request: Request) => unknown = () => undefined, events?: (init: RequestInit) => Response) {
+function server(handle: (request: Request) => unknown = () => undefined, events?: (init: RequestInit) => Response,
+  assets?: (url: URL, init: RequestInit) => Response | Promise<Response>) {
   const state: StudioState = { projects: [{ id: 'project-a', name: 'Project A', objective: 'Release', workspacePath: null, state: 'active', managementEpoch: 1 }], pendingCount: 0,
     settings: { revision: 3, assistant: null, leader: { provider: 'p1', model: 'm1' } }, feishu: 'offline' }
   const requests: Request[] = []
   vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
     if (url === STUDIO_EVENTS) return events?.(init) ?? new Response(null, { status: 503 })
+    if (assets && url.startsWith(`${STUDIO_API}/assets/`)) {
+      expect(init.credentials).toBe('same-origin')
+      expect(new Headers(init.headers).get(STUDIO_HEADER)).toBe('1')
+      return assets(new URL(url, 'http://localhost'), init)
+    }
     expect(url).toBe(STUDIO_API)
     expect(init.method).toBe('POST')
     expect(init.credentials).toBe('same-origin')
@@ -814,7 +820,7 @@ it('preserves model edits on a revision conflict, rebases explicitly, and sends 
 
   const tabs = node('.as-settings-nav')
   expect(Array.from(tabs.querySelectorAll('button'), item => item.textContent)).toEqual([
-    en['section.models'], en['section.workers'], en['section.feishu'], en['section.advanced'],
+    en['section.models'], en['section.workers'], en['section.feishu'], en['section.storage'], en['section.advanced'],
   ])
   await click(en['section.workers'], tabs)
   const fields = Array.from(node('.as-config-view:not([hidden])').querySelectorAll<HTMLSelectElement>(':scope > fieldset select'))
@@ -836,6 +842,149 @@ function field<E extends HTMLInputElement | HTMLTextAreaElement | HTMLSelectElem
   if (!match?.control) throw new Error(`Missing field: ${label}`)
   return match.control as E
 }
+
+const assetFixture = (id: number, filename: string, patch: Partial<StudioAssetSummary> = {}): StudioAssetSummary => ({
+  assetId: `00000000-0000-4000-8000-${String(id).padStart(12, '0')}`, filename, mimeType: 'text/plain', sizeBytes: 5, label: null, sourcePath: null,
+  direction: 'input', originChannel: 'web', storageMode: 'managed', pinned: false, state: 'available', safeInline: true, ...patch,
+})
+
+it('attaches picked, dropped and pasted files and a local reference to the correct draft, reporting rejections before sending asset IDs', async () => {
+  const note = assetFixture(1, 'notes #1.txt'), path = assetFixture(2, 'data.csv', { storageMode: 'reference' }),
+    image = assetFixture(3, 'paste.png', { mimeType: 'image/png' }), dropped = assetFixture(4, 'dropped.md')
+  const notes = new File(['Hello'], note.filename, { type: 'text/plain' }), picture = new File(['bytes'], image.filename, { type: 'image/png' })
+  let sent = false, sendAttempts = 0
+  const uploaded: File[] = []
+  const app = server(({ op }) => {
+    if (op === 'send') {
+      if (!sendAttempts++) return Response.json({ error: 'No send receipt.' }, { status: 503 })
+      sent = true; return message('sent', '', { assets: [note, path, image] })
+    }
+    if (op === 'timeline') return { items: sent ? [message('sent', '', { assets: [note, path, image] })] : [] }
+  }, undefined, (url, init) => {
+    if (url.pathname.endsWith('/content')) {
+      expect(init.method).toBe('GET'); expect(url.pathname).toBe(`${STUDIO_API}/assets/${note.assetId}/content`)
+      return new Response('<b>literal</b>', { headers: { 'content-type': 'text/plain' } })
+    }
+    expect(init.method).toBe('POST')
+    if (url.pathname.endsWith('/upload')) {
+      const file = init.body as File; uploaded.push(file)
+      expect(new Headers(init.headers).get('content-type')).toBe(file.type)
+      expect(url.searchParams.get('conversationId')).toBe('assistant'); expect(url.searchParams.get('filename')).toBe(file.name)
+      if (file.name === 'too-large.txt') return Response.json({ error: 'Single-file limit exceeded.' }, { status: 413 })
+      return Response.json([note, image, dropped].find(item => item.filename === file.name))
+    }
+    expect(url.pathname).toBe(`${STUDIO_API}/assets/reference`)
+    const input = JSON.parse(String(init.body)); expect(input.conversationId).toBe('assistant')
+    if (input.path === '/denied/private') return Response.json({ error: 'Path is protected.' }, { status: 403 })
+    expect(input.path).toBe('/work/data.csv'); return Response.json(path)
+  })
+  const panel = await render(slots().main), composer = () => node('form.as-composer', panel)
+  const picker = node<HTMLInputElement>('input[type="file"]', composer())
+  const addFiles = async (...files: File[]) => act(async () => {
+    Object.defineProperty(picker, 'files', { configurable: true, value: files }); picker.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  const transfer = async (target: HTMLElement, type: 'drop' | 'paste', data: object) => act(async () => {
+    const event = new Event(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(event, type === 'drop' ? 'dataTransfer' : 'clipboardData', { value: data }); target.dispatchEvent(event)
+  })
+  await addFiles(notes, new File(['x'], 'too-large.txt', { type: 'text/plain' }))
+  expect(uploaded[0]).toBe(notes); expect(composer().textContent).toContain('Single-file limit exceeded.')
+  expect(node('.as-pending-assets', composer()).textContent).toContain(`${note.filename}5 B${en.assetUploadBadge}`)
+  await click(en.assetAttachPath, composer()); await change(node('input[aria-label="Absolute path on the Host"]', composer()), '/denied/private')
+  await click(en.assetAddReference, composer()); expect(node('[role="alert"]', composer()).textContent).toContain('Path is protected.')
+  await change(node('input[aria-label="Absolute path on the Host"]', composer()), '/work/data.csv'); await click(en.assetAddReference, composer())
+  expect(node('.as-pending-assets', composer()).textContent).toContain(`${path.filename}5 B${en['assetMode.reference']}`)
+  await transfer(composer(), 'drop', { files: [new File(['text'], dropped.filename, { type: 'text/markdown' })] })
+  await transfer(compose(), 'paste', { items: [{ kind: 'file', type: picture.type, getAsFile: () => picture }], getData: () => '' })
+  expect(uploaded.at(-1)).toBe(picture); await click(node(`button[aria-label="Remove ${dropped.filename}"]`, composer()))
+  await change(node<HTMLSelectElement>('[aria-label="Project conversation"]'), 'project-a'); expect(composer().querySelector('.as-pending-assets')).toBeNull()
+  await click(en.assistant); expect(composer().querySelectorAll('.as-pending-assets li')).toHaveLength(3)
+  await click(en.send, composer()); expect(composer().textContent).toContain('No send receipt.'); expect(composer().querySelectorAll('.as-pending-assets li')).toHaveLength(3)
+  await click(en.send, composer()); const sends = app.requests.filter(r => r.op === 'send').map(r => r.input)
+  expect(sends[0]).toMatchObject({ text: '', assetIds: [note.assetId, path.assetId, image.assetId] }); expect(sends[1]).toEqual(sends[0])
+  expect(composer().querySelector('.as-pending-assets')).toBeNull()
+  const card = node(`[data-message-id="sent"] [aria-label="${note.filename}"]`, panel)
+  await click(en.assetPreview, card); expect(node('pre', card).textContent).toBe('<b>literal</b>'); expect(card.querySelector('b')).toBeNull()
+})
+
+it('shows task file provenance and availability, fetches authenticated content on demand, releases object URLs and pins the returned asset', async () => {
+  const input = assetFixture(1, 'photo.png', { mimeType: 'image/png', originChannel: 'feishu' })
+  const longText = 'x'.repeat(64 * 1024) + '<b>rest</b>'
+  const output = assetFixture(2, 'report.md', { direction: 'output', label: 'Final report', storageMode: 'reference', originChannel: 'workspace',
+    sourcePath: '/work/report.md', mimeType: 'text/markdown', sizeBytes: longText.length })
+  const unavailable = (['source_changed', 'source_missing', 'expired'] as const).map((state, i) => assetFixture(i + 3, `${state}.txt`, { state, direction: 'output' }))
+  const task: StudioTaskSummary = { taskId: 't', projectId: null, projectName: null, conversationId: 'assistant', sourceSessionId: null, workerSessionId: null,
+    sourceMessageId: null, requesterBotId: null, assigneeBotId: null, workspacePath: null, permission: 'read-only', authorizationVersion: 1, status: 'delivered',
+    title: 'Asset task', requestText: 'Review photo', resultSummary: null, checkResult: null, artifacts: [], externalJob: null, createdAt: at, updatedAt: at,
+    inputs: [input], outputs: [output, ...unavailable, assetFixture(6, 'unsafe.svg', { safeInline: false, mimeType: 'image/svg+xml' })] }
+  const reads: string[] = [], pins: boolean[] = [], create = vi.fn(() => `blob:test-${reads.length}`), revoke = vi.fn()
+  vi.stubGlobal('URL', class extends URL { static override createObjectURL = create; static override revokeObjectURL = revoke })
+  let downloaded: { url: string; filename: string } | undefined
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function(this: HTMLAnchorElement) { downloaded = { url: this.href, filename: this.download } })
+  server(({ op }) => op === 'tasks' ? { items: [task] } : op === 'task' ? task : undefined, undefined, (url, init) => {
+    if (url.pathname.endsWith('/pin')) {
+      expect(init.method).toBe('POST'); expect(url.pathname).toBe(`${STUDIO_API}/assets/${input.assetId}/pin`)
+      const { pinned } = JSON.parse(String(init.body)); pins.push(pinned); input.pinned = pinned; return Response.json(input)
+    }
+    expect(init.method).toBe('GET'); reads.push(url.pathname)
+    if (url.pathname.includes(output.assetId)) return new Response(longText, { headers: { 'content-type': output.mimeType } })
+    return new Response('bytes', { headers: { 'content-type': 'image/png', 'content-disposition': `inline; filename="test.png"; filename*=UTF-8''${encodeURIComponent('图.png')}` } })
+  })
+  const panel = await render(slots().main); await click(en.tasks, panel); await click(node('.as-task-row', panel))
+  const detail = node('.as-task-detail', panel)
+  for (const text of [en['assetSection.inputs'], en['assetSection.outputs'], 'Final report', '64 KiB', '/work/report.md', en['assetMode.reference'], en['assetMode.managed'],
+    en['assetState.available'], en['assetOrigin.workspace'], en['assetOrigin.feishu']]) expect(detail.textContent).toContain(text)
+  for (const file of unavailable) {
+    const card = node(`[aria-label="${file.filename}"]`, detail); expect(card.textContent).toContain(en[`assetState.${file.state}`])
+    expect(card.textContent).not.toContain(en.assetPreview); expect(button(en.assetDownload, card).disabled).toBe(true)
+  }
+  expect(node('[aria-label="unsafe.svg"]', detail).textContent).not.toContain(en.assetPreview)
+  expect(reads).toEqual([]); const card = node(`[aria-label="${input.filename}"]`, detail)
+  await click(en.assetPin, card); await click(en.assetUnpin, card); expect(pins).toEqual([true, false])
+  await click(en.assetPreview, card); expect(node<HTMLImageElement>('img', card).src).toBe('blob:test-1')
+  await click(en.assetDownload, card); expect(downloaded).toEqual({ url: 'blob:test-2', filename: '图.png' })
+  expect(reads).toEqual(Array(2).fill(`${STUDIO_API}/assets/${input.assetId}/content`))
+  const textCard = node(`[aria-label="${output.filename}"]`, detail); await click(en.assetPreview, textCard)
+  expect(node('pre', textCard).textContent).toBe(longText.slice(0, 64 * 1024)); expect(textCard.textContent).toContain(t('assetPreviewTruncated', { size: '64 KiB' }))
+  await click(en.closeDetails, detail); expect(revoke).toHaveBeenCalledWith('blob:test-1')
+  await vi.waitFor(() => expect(revoke).toHaveBeenCalledWith('blob:test-2'))
+})
+
+it('edits and validates the storage policy, refreshes live storage counts after manual GC and explains missing Feishu media permission', async () => {
+  const snapshot: ConfigurationSnapshot = { revision: 'a'.repeat(64), writable: true, credentialsWritable: true,
+    config: { stateDir: '/state', studioCwd: '/work', assistantModel: null, leaderModel: null, workerModelRoutes: [], workerModelDefaults: {},
+      defaultWorkerPermission: 'read-only', feishu: { mode: 'disabled' } }, feishu: { state: 'disabled', credential: 'none' } }
+  let stats: StudioAssetStorageStats = { managedBytes: 3 * 1024**2, quotaBytes: 2048 * 1024**2, managedCount: 4, referenceCount: 3,
+    pinnedCount: 2, reclaimableCount: 1, reclaimableBytes: 1024**2, expiredCount: 0 }
+  const requests: string[] = []
+  const app = server(({ op, input }) => {
+    if (op === 'configuration') return snapshot
+    if (op === 'saveConfiguration') { snapshot.revision = 'b'.repeat(64); snapshot.config = input.config as ConfigurationSnapshot['config']; return { revision: snapshot.revision } }
+  }, undefined, (url, init) => {
+    requests.push(`${init.method} ${url.pathname}`)
+    if (url.pathname.endsWith('/storage')) return Response.json(stats)
+    stats = { ...stats, managedBytes: 2 * 1024**2, managedCount: 3, expiredCount: 1, reclaimableBytes: 0, reclaimableCount: 0 }
+    return Response.json({ expiredCount: 1, removedBlobs: 1, freedBytes: 1024**2, stats })
+  })
+  app.state.feishuMediaDegraded = true
+  const panel = await render(slots().main); await click(en.settings, panel); await click(en['section.feishu'], node('.as-settings-nav'))
+  expect(node('.as-config-view:not([hidden]) [role="status"]', panel).textContent).toBe(en.mediaDegraded)
+  await click(en['section.storage'], node('.as-settings-nav')); const form = node('.as-config-view:not([hidden])', panel)
+  expect(form.textContent).toContain('3 MiB / 2 GiB')
+  for (const [key, n] of [['managedCount', 4], ['referenceCount', 3], ['pinnedCount', 2], ['reclaimableCount', 1]] as const) {
+    expect(form.textContent).toContain(`${en[`assetStorage.${key}`]}${n}`)
+  }
+  await click(en.assetGc, form); expect(form.textContent).toContain('2 MiB / 2 GiB'); expect(form.textContent).toContain(t('assetGcResult', { count: 1, size: '1 MiB' }))
+  expect(requests).toEqual([`GET ${STUDIO_API}/assets/storage`, `POST ${STUDIO_API}/assets/gc`, `GET ${STUDIO_API}/assets/storage`])
+  for (const [key, min, max, chosen] of [['quotaMb', 1, 1048576, 128], ['maxFileMb', 1, 1024, 15], ['retentionDays', 0, 36500, 0]] as const) {
+    const input = field<HTMLInputElement>(en[`assetPolicy.${key}`], form); expect([input.min, input.max]).toEqual([String(min), String(max)])
+    await change(input, String(max + 1)); expect(button(en.applyConfig, form).disabled).toBe(true); expect(form.textContent).toContain(en.assetPolicyInvalid)
+    await change(input, String(chosen))
+  }
+  await click(en.applyConfig, form); expect(node('dialog .as-settings-changes', form).textContent).toBe(en.assetPolicy)
+  await click(en.applyConfigConfirm, node('dialog', form)); expect(app.requests.find(item => item.op === 'saveConfiguration')?.input).toMatchObject({
+    revision: 'a'.repeat(64), config: { assetPolicy: { quotaMb: 128, maxFileMb: 15, retentionDays: 0 } } })
+})
 
 it('renders all seven task badges, filters the ledger and opens evidence and source without writing to the Session', async () => {
   const tasks = STUDIO_TASK_STATUSES.map((status, index): StudioTaskSummary => {

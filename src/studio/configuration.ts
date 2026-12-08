@@ -27,10 +27,11 @@ const ownModel = ({ provider, model, reasoningEffort }: StudioModel): StudioMode
   ...(reasoningEffort ? { reasoningEffort } : {}) })
 
 /** Project every supported option explicitly; internal references and unknown profile properties never cross HTTP. */
-export function studioConfiguration(config: StudioHostConfig): StudioConfiguration {
+export function studioConfiguration(config: StudioHostConfig & Pick<StudioConfiguration, 'assetPolicy'>): StudioConfiguration {
   const binding = config.feishuConversation
   const summary = binding && { appId: binding.appId, botOpenId: binding.botOpenId, ownerOpenId: binding.ownerOpenId, chatId: binding.chatId }
   return { stateDir: config.stateDir, studioCwd: config.studioCwd,
+    ...(config.assetPolicy && { assetPolicy: { ...config.assetPolicy } }),
     assistantModel: config.assistantModel ? ownModel(config.assistantModel) : null,
     leaderModel: config.leaderModel ? ownModel(config.leaderModel) : null,
     ...(config.advisorModel && { advisorModel: ownModel(config.advisorModel) }), ...(config.guardModel && { guardModel: ownModel(config.guardModel) }),
@@ -55,7 +56,7 @@ const retired = ['textWorkerRoutes', 'textWorkerDefaults', 'textWorkerBounds', '
 function candidate(raw: Raw, base: StudioConfiguration, next: StudioConfiguration, credentialId: string, directory?: StudioDirectorySwitch): Raw {
   const result = { ...raw }
   for (const key of retired) delete result[key]
-  for (const field of ['stateDir', 'studioCwd', 'assistantModel', 'leaderModel', 'advisorModel', 'guardModel', 'workerModelRoutes', 'workerModelDefaults', 'defaultWorkerPermission'] as const) {
+  for (const field of ['stateDir', 'studioCwd', 'assistantModel', 'leaderModel', 'advisorModel', 'guardModel', 'workerModelRoutes', 'workerModelDefaults', 'defaultWorkerPermission', 'assetPolicy'] as const) {
     if (!isDeepStrictEqual(next[field], base[field]) || (!Object.hasOwn(raw, field) && field.startsWith('workerModel'))) result[field] = next[field]
   }
   if (!Object.hasOwn(raw, 'defaultWorkerPermission')) result.defaultWorkerPermission = next.defaultWorkerPermission

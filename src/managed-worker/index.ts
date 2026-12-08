@@ -12,7 +12,7 @@ import { currentPresetId } from '../infra/preset-names.ts'
 import { resolveLoadedBuildInfo } from '../studio/build-info.ts'
 import { isStudioLoopbackOrigin, openStudioHealthSocket } from '../studio/health.ts'
 import { StudioSelfUpdate } from '../studio/self-update.ts'
-import type { StudioSelfUpdateConfig } from '../studio/settings-protocol.ts'
+import { DEFAULT_ASSET_POLICY, type StudioAssetPolicy, type StudioSelfUpdateConfig } from '../studio/settings-protocol.ts'
 import { StudioConfigurationControl } from '../studio/configuration.ts'
 import { studioTaskText } from '../studio/domain.ts'
 import { FeishuConversationConfig, feishuSourceScope, validateFeishuInbox, type FeishuBindingConfig } from '../studio/feishu-binding.ts'
@@ -21,7 +21,7 @@ import { StudioFeishuConversation } from '../studio/feishu.ts'
 import { StudioFeishuSetup } from '../studio/feishu-setup.ts'
 import { registerStudioHttp } from '../studio/http.ts'
 import { StudioError } from '../studio/pending.ts'
-import { CONSULT_ADVISOR, FORWARD_PROJECT, isStudioInternalSession, LIST_PROJECTS, PREPARE_SELF_UPDATE, PROPOSE_PROJECT, WORKER_DELEGATE, WORKER_READ, type FeishuState,
+import { CONSULT_ADVISOR, FORWARD_PROJECT, isStudioInternalSession, LIST_PROJECTS, PREPARE_SELF_UPDATE, PROPOSE_PROJECT, REGISTER_ARTIFACT, WORKER_DELEGATE, WORKER_READ, type FeishuState,
   type StudioModel, type StudioRole, type StudioWorkerPermission } from '../studio/protocol.ts'
 import { StudioService } from '../studio/service.ts'
 import { StudioCredentials } from '../studio/settings-credentials.ts'
@@ -42,6 +42,7 @@ export const name = 'agent-studio-managed-worker'
 export const inject = ['agents', 'agentPresets', 'commands', 'connection', 'permissionPresets', 'sandboxPolicy', 'sessionPersistence', 'systemPrompt', 'tools', 'webServer', 'llm']
 
 export interface StudioHostConfig {
+  assetPolicy?: StudioAssetPolicy
   stateDir: string
   studioCwd: string
   assistantModel?: StudioModel
@@ -59,6 +60,8 @@ export interface StudioHostConfig {
 
 const roleModel: s<StudioModel> = s.object({ provider: s.string().required(), model: s.string().required(), reasoningEffort: s.string() })
 const hostFields = s.object({
+  assetPolicy: s.union([s.const(null), s.object({ quotaMb: s.natural().min(1).max(1_048_576).required(),
+    maxFileMb: s.natural().min(1).max(1024).required(), retentionDays: s.natural().max(36_500).required() })]),
   stateDir: s.string().required().description('Absolute directory reserved for the Studio database.'),
   studioCwd: s.string().description('Absolute Studio working directory; defaults to the Host working directory.'),
   assistantModel: s.union([s.const(null), roleModel]),
@@ -99,6 +102,7 @@ export const Config: s<Record<string, unknown>, StudioHostConfig> = s.transform(
   return {
     stateDir: value.stateDir, studioCwd, defaultWorkerPermission: value.defaultWorkerPermission ?? 'read-only',
     advisorModel: value.advisorModel ?? null, guardModel: value.guardModel ?? null,
+    ...(value.assetPolicy && { assetPolicy: { quotaMb: value.assetPolicy.quotaMb!, maxFileMb: value.assetPolicy.maxFileMb!, retentionDays: value.assetPolicy.retentionDays! } }),
     ...migrateWorkerModels(value.workerModelRoutes ?? undefined, value.workerModelDefaults ?? undefined, value.textWorkerRoutes ?? undefined, value.textWorkerDefaults ?? undefined),
     ...(value.assistantModel ? { assistantModel: value.assistantModel } : {}),
     ...(value.leaderModel ? { leaderModel: value.leaderModel } : {}),
@@ -114,7 +118,7 @@ interface CommandResult { kind: 'success' | 'error'; text: string }
 interface StudioScope { role: StudioRole; selfUpdate: boolean; consult: boolean; dispose(): void }
 const presets: Record<StudioRole, string> = { assistant: ASSISTANT_PRESET, leader: LEADER_PRESET, worker: WORKER_PRESET }
 const roleForPreset = (preset: string | null) => (Object.keys(presets) as StudioRole[]).find(role => presets[role] === preset)
-const studioTools = new Set([CONSULT_ADVISOR, WORKER_DELEGATE, WORKER_READ, LIST_PROJECTS, PREPARE_SELF_UPDATE, PROPOSE_PROJECT, FORWARD_PROJECT, STUDIO_LIST_DIRECTORY])
+const studioTools = new Set([CONSULT_ADVISOR, WORKER_DELEGATE, WORKER_READ, LIST_PROJECTS, PREPARE_SELF_UPDATE, PROPOSE_PROJECT, FORWARD_PROJECT, STUDIO_LIST_DIRECTORY, REGISTER_ARTIFACT])
 const denied = 'Studio tool denied: INVALID_EXECUTION'
 const revokedWorker = { code: 'STUDIO_EXECUTION_INACTIVE', reason: 'Studio tool denied (STUDIO_EXECUTION_INACTIVE): Worker authorization was revoked.',
   needsOwnerDecision: false } as const
@@ -190,7 +194,7 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
   const profile = credentials.profile
   const hostRoots = [profile?.home, profile?.dir, profile?.patchPath, config.selfUpdate?.installRoot].filter((path): path is string => typeof path === 'string' && isAbsolute(path))
   let store: ManagedWorkerStore
-  try { store = new ManagedWorkerStore(join(stateDir, STUDIO_DB), stateDir, hostRoots) }
+  try { store = new ManagedWorkerStore(join(stateDir, STUDIO_DB), stateDir, hostRoots, () => config.assetPolicy ?? DEFAULT_ASSET_POLICY) }
   catch (error) { unlock(); throw error }
 
   let channel: StudioFeishuConversation | undefined
@@ -223,6 +227,18 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
   const channelReady = () => available && !applyingSettings && localOwnerComposition(ctx) && !!webOrigin()
   const probation = () => updates?.probation === true
   const writesPaused = () => draining || probation()
+  ctx.effect(() => {
+    const timer = setInterval(() => {
+      if (!startupComplete || !channelReady() || writesPaused() || sealed) return
+      try {
+        store.assertActive()
+        const result = store.assets.runGc()
+        if (result.expiredCount) store.onStudioChange?.()
+      } catch { ctx.logger.warn('Studio could not finish scheduled asset garbage collection') }
+    }, 60 * 60_000)
+    timer.unref()
+    return () => clearInterval(timer)
+  })
   const roleReady = (agent: Agent, role: StudioRole): boolean => {
     if (probation() || !channelReady() || !current(agent) || scopes.get(agent)?.role !== role || presetOf(agent) !== presets[role]) return false
     const record = store.studioSession(agent.id)
@@ -298,7 +314,7 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
     },
   })
   ctx.effect(() => registerStudioHttp(ctx, ctx.connection, channelReady, { ...service.operations, ...configuration.operations }, {
-    health: () => service.health(), subscribe: service.subscribe, stopping: stopping.signal,
+    assets: store.assets, health: () => service.health(), subscribe: service.subscribe, stopping: stopping.signal,
     beginWrite() {
       if (writesPaused()) throw new StudioError('STUDIO_DRAINING', 'Studio is not accepting writes during managed reload.', 503)
       writes++
@@ -318,9 +334,10 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
     scopes.delete(agent)
     if (role !== 'worker') ctx.permissionPresets.set?.(agent.session, 'read-only')
     const authority = role === 'worker' ? assistant.workerAuthority(agent) : undefined
-    const allow = authority ? workerToolAllowlist(authority.workspacePath, authority.permission) : []
+    const allow = authority ? workerToolAllowlist(authority.workspacePath, authority.permission,
+      { active: !authority.signal.aborted && store.executionCurrent(authority.execution), allowedReadPaths: authority.allowedReadPaths }) : []
     // rc.5 限制的是继承工具，原生 API 会拒绝传入 Agent 自己注册的工具名。
-    const inherited = allow.filter(name => name !== STUDIO_LIST_DIRECTORY && (name !== 'bash' || process.platform !== 'win32'))
+    const inherited = allow.filter(name => name !== STUDIO_LIST_DIRECTORY && name !== REGISTER_ARTIFACT && (name !== 'bash' || process.platform !== 'win32'))
     const dispose: Array<() => void> = [agent.ctx.tools.restrict({ allow: inherited })]
     try {
       dispose.push(assistant.install(agent, role))
@@ -340,6 +357,10 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
   function workerRefusal(agent: Agent, exec: Readonly<ToolExecution>) {
     if (revokedExecutions.has(agent)) return revokedWorker
     const execution = roleReady(agent, 'worker') ? assistant.workerExecution(agent) : undefined
+    // 启动时的清单决定展示哪些工具；真正读取材料前重新核验任务归属、源文件指纹与 CAS 状态。
+    if (execution?.active && execution.allowedReadPaths?.length && (exec.name === 'read' || exec.name === 'read_image')) {
+      execution.allowedReadPaths = store.assets.readablePathsForTask(execution.execution.taskId)
+    }
     const refusal = evaluateWorkerToolCall({ name: exec.name, arguments: exec.arguments, parent: exec.parent, signal: exec.signal,
       execution, sandbox: assistant.workerSandbox(agent), protectedRoots: store.protectedRoots,
       sessionDirectoryMatches: !execution || sessionDirectoryMatches(agent, execution.workspacePath) })

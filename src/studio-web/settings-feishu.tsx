@@ -117,6 +117,7 @@ export function FeishuSettings({ snapshot, value, change, verify, transient, rel
       <a href="https://open.feishu.cn/app" target="_blank" rel="noopener noreferrer">{t('feishuPlatform')}</a>
     </div>
     {state?.feishuReactionDegraded && <p className="as-warning" role="status">{t('reactionDegraded')}</p>}
+    {state?.feishuMediaDegraded && <p className="as-warning" role="status">{t('mediaDegraded')}</p>}
     <p className="as-muted">{t('feishuPreparation')}</p>
     <fieldset className="as-setting-panel as-fields" disabled={disabled || working}>
       <SettingSelect label={t('feishuMode')} value={value.mode} change={mode => { if (mode === 'disabled' || mode === 'conversation') useMode(mode) }}>

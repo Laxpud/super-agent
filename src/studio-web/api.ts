@@ -1,6 +1,7 @@
 /** 浏览器只调用同源 Studio API；会话身份由宿主 Cookie 验证。 */
 import { STUDIO_API, STUDIO_HEADER, STUDIO_HEALTH, STUDIO_SELF_UPDATE_FAILURE_CODES, STUDIO_SELF_UPDATE_LOG_REFS, STUDIO_SELF_UPDATE_PHASES,
-  STUDIO_TASK_STATUSES, type StudioHealthStatus, type StudioInput, type StudioOp, type StudioRecordRole, type StudioResult } from '../studio/protocol.ts'
+  STUDIO_TASK_STATUSES, type StudioAssetGcResult, type StudioAssetStorageStats, type StudioAssetSummary, type StudioHealthStatus,
+  type StudioInput, type StudioOp, type StudioRecordRole, type StudioResult, type StudioSend } from '../studio/protocol.ts'
 import { capabilities, costs, speeds, routeRoles, taskProfiles } from '../studio/settings-protocol.ts'
 import type { en, T } from './locales.ts'
 
@@ -62,6 +63,7 @@ const configuration = (value: unknown) => object(value) && text(value.stateDir) 
   && optional(value.advisorModel, nullableModel) && optional(value.guardModel, nullableModel)
   && nullableModel(value.assistantModel) && nullableModel(value.leaderModel) && items(value.workerModelRoutes, route)
   && defaults(value.workerModelDefaults) && permission(value.defaultWorkerPermission)
+  && optional(value.assetPolicy, v => object(v) && positiveWhole(v.quotaMb) && positiveWhole(v.maxFileMb) && whole(v.retentionDays))
 const roles = ['assistant', 'leader', 'worker', 'document-worker', 'draft-worker', 'study-worker', 'advisor', 'subagent', 'legacy'] as const satisfies readonly StudioRecordRole[]
 const session = (value: unknown) => object(value) && text(value.id) && text(value.conversationId) && whole(value.createdAt)
   && choice(value.role, roles) && optional(value.readonlyLegacy, boolean)
@@ -75,6 +77,13 @@ const preference = (value: unknown) => object(value) && [value.preferenceId, val
 const forward = (value: unknown) => value === null || (object(value)
   && [value.forwardId, value.projectId, value.projectName, value.projectMessageId].every(text)
   && choice(value.status, ['registered', 'running', 'delegated', 'delivered', 'failed', 'interrupted']))
+const asset = (v: unknown): v is StudioAssetSummary => object(v) && [v.assetId, v.filename, v.mimeType].every(text) && whole(v.sizeBytes)
+  && nullableText(v.sourcePath) && nullableText(v.label) && boolean(v.pinned) && boolean(v.safeInline)
+  && choice(v.storageMode, ['managed', 'reference']) && choice(v.direction, ['input', 'output'])
+  && choice(v.originChannel, ['web', 'feishu', 'workspace', 'worktree']) && choice(v.state, ['available', 'source_changed', 'source_missing', 'expired'])
+const assetList = (v: unknown) => items(v, asset)
+const storageStats = (v: unknown): v is StudioAssetStorageStats => object(v) && [v.managedBytes, v.quotaBytes, v.managedCount,
+  v.referenceCount, v.pinnedCount, v.expiredCount, v.reclaimableBytes, v.reclaimableCount].every(whole)
 const artifact = (value: unknown) => object(value) && text(value.title) && text(value.text) && source(value.source)
 const checkReceipt = (value: unknown) => nullableText(value) || (object(value) && value.version === 1
   && choice(value.overallCheckStatus, ['passed', 'failed', 'not_run'])
@@ -89,7 +98,7 @@ const consultation = (v: unknown) => object(v) && [v.consultationId, v.conversat
 const task = (value: unknown) => object(value) && [value.taskId, value.conversationId, value.title, value.requestText].every(text)
   && [value.projectId, value.projectName, value.sourceSessionId, value.workerSessionId, value.sourceMessageId,
     value.requesterBotId, value.assigneeBotId, value.workspacePath, value.resultSummary].every(nullableText)
-  && optional(value.consultations, v => object(v) && page(v, consultation))
+  && optional(value.inputs, assetList) && optional(value.outputs, assetList) && optional(value.consultations, v => object(v) && page(v, consultation))
   && optional(value.routeId, nullableText) && optional(value.model, nullableModel) && optional(value.failureStreak, whole)
   && optional(value.blockedReason, v => v === null || (object(v) && text(v.obstacle) && items(v.attemptedPaths, text) && text(v.resumeConditions)))
   && checkReceipt(value.checkResult) && permission(value.permission) && whole(value.authorizationVersion)
@@ -108,7 +117,7 @@ const message = (value: unknown) => object(value) && [value.id, value.conversati
   && optional(value.status, field => choice(field, ['queued', 'running', 'completed', 'failed', 'interrupted']))
   && optional(value.feishuDelivery, field => choice(field, ['pending', 'sent', 'unconfirmed'])) && optional(value.source, source)
   && optional(value.quote, quote => object(quote) && text(quote.messageId) && text(quote.text))
-  && optional(value.artifacts, list => items(list, artifact))
+  && optional(value.artifacts, list => items(list, artifact)) && optional(value.assets, assetList)
 
 /** 先核对视图要使用的数据。旧版宿主返回的有效 JSON 若不符合契约，也不能替换已显示的快照。 */
 function readable(op: StudioOp, value: unknown): boolean {
@@ -121,7 +130,7 @@ function readable(op: StudioOp, value: unknown): boolean {
       && (value.record === null || updateRecord(value.record))
     case 'prepareSelfUpdate': case 'rollbackSelfUpdate': return updateRecord(value)
     case 'state': return whole(value.pendingCount) && settings(value.settings) && feishuState(value.feishu) && optional(value.feishuReactionDegraded, boolean)
-      && items(value.projects, project) && optional(value.archivedProjects, list => items(list, project))
+      && optional(value.feishuMediaDegraded, boolean) && items(value.projects, project) && optional(value.archivedProjects, list => items(list, project))
       && optional(value.hiddenSessionIds, list => items(list, text))
     case 'configuration': return revision(value.revision) && optional(value.profile, text) && typeof value.writable === 'boolean'
       && optional(value.selfUpdate, registration => object(registration) && registration.registered === true)
@@ -183,6 +192,67 @@ export const callStudio: StudioCall = async (op, input, signal) => {
   return data as StudioResult<typeof op>
 }
 
+export const sendMessage = (input: StudioSend, call: StudioCall = callStudio) => call('send', input)
+
+/** 文件端点直接返回收据或二进制内容，不使用 Studio 操作信封。所有请求都携带同源标记，包括读取文件。 */
+async function assetRequest<T>(path: string, init: RequestInit, read: (response: Response) => Promise<T>, signal?: AbortSignal): Promise<T> {
+  const timeout = AbortSignal.timeout(120_000)
+  let response: Response | undefined
+  try {
+    const headers = new Headers(init.headers)
+    headers.set(STUDIO_HEADER, '1')
+    response = await fetch(`${STUDIO_API}/assets/${path}`, { credentials: 'same-origin', cache: 'no-store', ...init, headers,
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout })
+    if (!response.ok) {
+      const reason: unknown = await response.json().catch(() => undefined)
+      throw new StudioApiError('requestFailed', response.status, object(reason) && typeof reason.error === 'string' ? reason.error : undefined,
+        object(reason) && typeof reason.code === 'string' ? reason.code : undefined)
+    }
+    return await read(response)
+  } catch (error) {
+    if (signal?.aborted || error instanceof StudioApiError) throw error
+    throw new StudioApiError(timeout.aborted ? 'timeout' : response ? 'badResponse' : 'network', response?.status ?? 0)
+  }
+}
+const checkedJson = <T,>(check: (v: unknown) => v is T) => async (res: Response) => {
+  const data: unknown = await res.json()
+  if (!check(data)) throw new StudioApiError('badResponse', res.status)
+  return data
+}
+const postJson = (input: unknown): RequestInit => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) })
+export function uploadAsset(file: File, conversationId?: string) {
+  const query = new URLSearchParams({ filename: file.name, ...(conversationId && { conversationId }) })
+  return assetRequest(`upload?${query}`, { method: 'POST', body: file, headers: { 'content-type': file.type || 'application/octet-stream' } }, checkedJson(asset))
+}
+export const registerAssetReference = (path: string, conversationId?: string) => assetRequest('reference', postJson({ path, conversationId }), checkedJson(asset))
+export const setAssetPinned = (id: string, pinned: boolean) => assetRequest(`${encodeURIComponent(id)}/pin`, postJson({ pinned }), checkedJson(asset))
+export const fetchAssetStorage = (signal?: AbortSignal) => assetRequest('storage', { method: 'GET' }, checkedJson(storageStats), signal)
+type GcReceipt = StudioAssetGcResult & { stats: StudioAssetStorageStats }
+export const runAssetGc = () => assetRequest('gc', { method: 'POST' }, checkedJson((v): v is GcReceipt => object(v)
+  && [v.expiredCount, v.removedBlobs, v.freedBytes].every(whole) && storageStats(v.stats)))
+
+/** 下载保留完整文件；纯文本预览只取指定字节的前缀，避免把大型路径引用整份装进浏览器。 */
+export function fetchAssetContent(id: string, signal?: AbortSignal, maxBytes?: number) {
+  return assetRequest(`${encodeURIComponent(id)}/content`, { method: 'GET' }, async response => {
+    const mimeType = (response.headers.get('content-type') ?? 'application/octet-stream').split(';')[0]!.trim().toLowerCase()
+    const disposition = response.headers.get('content-disposition') ?? ''
+    const encoded = /filename\*=UTF-8''([^;]+)/iu.exec(disposition)?.[1]
+    const filename = encoded ? decodeURIComponent(encoded) : /filename="([^"]+)"/iu.exec(disposition)?.[1] ?? ''
+    if (maxBytes === undefined || !response.body) return { blob: await response.blob(), mimeType, filename }
+    const reader = response.body.getReader(), chunks: ArrayBuffer[] = []
+    let remaining = maxBytes
+    try {
+      while (remaining > 0) {
+        const { done, value } = await reader.read()
+        if (done) break
+        const chunk = value.slice(0, remaining)
+        chunks.push(chunk.buffer); remaining -= chunk.length
+      }
+    } finally { void reader.cancel().catch(() => {}); reader.releaseLock() }
+    return { blob: new Blob(chunks, { type: mimeType }), mimeType, filename }
+  }, signal)
+}
+
 /** 健康探针返回的是当前进程的只读快照，不会触发 API 的待办同步。 */
 export async function callStudioHealth(signal?: AbortSignal): Promise<StudioHealthStatus> {
   const timeout = AbortSignal.timeout(5_000)
@@ -203,6 +273,8 @@ export async function callStudioHealth(signal?: AbortSignal): Promise<StudioHeal
 }
 
 const operationErrors = {
+  STUDIO_ASSET_PROTECTED: 'assetError.protected', STUDIO_ASSET_QUOTA: 'assetError.quota', STUDIO_ASSET_TOO_LARGE: 'assetError.tooLarge',
+  STUDIO_ASSET_CHANGED: 'assetError.changed', STUDIO_ASSET_NOT_FOUND: 'assetError.notFound', STUDIO_ASSET_BINDING: 'assetError.binding',
   PREFERENCE_CONFLICT: 'domainError.PREFERENCE_CONFLICT',
   PROJECT_EPOCH_CONFLICT: 'domainError.PROJECT_EPOCH_CONFLICT',
   PROJECT_ARCHIVED: 'domainError.PROJECT_ARCHIVED',

@@ -1,6 +1,9 @@
 /** Authenticated, owner-only JSON and live event endpoints for the Studio Client. It never accepts Feishu callbacks over HTTP. */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
+import { closeSync, createReadStream } from 'node:fs'
+import { pipeline } from 'node:stream/promises'
+import { studioAssetSummary, type StudioAssetManager } from './assets.ts'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
 import { STUDIO_API, STUDIO_EVENTS, STUDIO_HEADER, STUDIO_HEALTH, STUDIO_TASK_STATUSES, STUDIO_TEXT_LIMIT, type StudioEvent, type StudioHealthStatus, type StudioInput, type StudioOp, type StudioResult } from './protocol.ts'
@@ -37,7 +40,8 @@ const schemas = {
   settings: z.strictObject({ revision: coord, scope: z.string().regex(/^[a-f0-9]{64}$/u).exactOptional(), assistant: model.nullable(), leader: model.nullable() }),
   timeline: z.strictObject({ conversationId: id, topicId: id.exactOptional(), before: coord.positive().exactOptional() }),
   message: z.strictObject({ conversationId: id, id }),
-  send: z.strictObject({ conversationId: id, requestId: id, text: text(STUDIO_TEXT_LIMIT), replyTo: id.exactOptional(), quoteId: id.exactOptional() }),
+  send: z.strictObject({ conversationId: id, requestId: id, text: validText(STUDIO_TEXT_LIMIT), assetIds: z.array(z.uuid()).max(32).exactOptional(), replyTo: id.exactOptional(), quoteId: id.exactOptional() })
+    .refine(value => !!value.text.trim() || !!value.assetIds?.length),
   messageStatus: z.strictObject({ conversationId: id, id }),
   feishuMessageStatus: feishuMessage,
   resubmitFeishuMessage: feishuMessage,
@@ -72,19 +76,26 @@ interface BrowserConnection {
   admit(request: IncomingMessage): { peer: { id: string; principal: { kind: string } } } | { rejection: 401 | 403 }
 }
 
-async function body(request: IncomingMessage): Promise<unknown> {
-  // 完整设置请求可包含最多 64 个 Worker 模型路由。
-  const max = 512 * 1024
-  if (Number(request.headers['content-length']) > max) throw new StudioError('REQUEST_TOO_LARGE', 'Studio request is too large.', 413)
+async function bytes(request: IncomingMessage, max: number, upload = false): Promise<Buffer> {
+  const tooLarge = () => upload ? new StudioError('STUDIO_ASSET_TOO_LARGE', 'Asset exceeds the configured single-file size limit.', 413)
+    : new StudioError('REQUEST_TOO_LARGE', 'Studio request is too large.', 413)
+  if (Number(request.headers['content-length']) > max) throw tooLarge()
   let bytes = 0
   const parts: Buffer[] = []
   for await (const chunk of request.iterator({ destroyOnReturn: false })) {
-    const part = Buffer.from(chunk as Uint8Array)
+    const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
     bytes += part.length
-    if (bytes > max) throw new StudioError('REQUEST_TOO_LARGE', 'Studio request is too large.', 413)
+    if (bytes > max) throw tooLarge()
     parts.push(part)
   }
-  try { return JSON.parse(Buffer.concat(parts).toString('utf8')) as unknown }
+  return Buffer.concat(parts, bytes)
+}
+
+async function body(request: IncomingMessage, allowEmpty = false): Promise<unknown> {
+  // 完整设置请求可包含最多 64 个 Worker 模型路由。
+  const data = await bytes(request, 512 * 1024)
+  if (allowEmpty && !data.length) return {}
+  try { return JSON.parse(data.toString('utf8')) as unknown }
   catch { throw new StudioError('INVALID_JSON', 'Expected a Studio JSON request.') }
 }
 
@@ -102,7 +113,48 @@ function dispatch<K extends StudioOp>(op: K, input: unknown, operations: StudioH
 
 const readOnly = new Set<StudioOp>(['state', 'models', 'configuration', 'timeline', 'message', 'messageStatus', 'feishuMessageStatus',
   'projectArchive', 'preferences', 'tasks', 'task', 'consultations', 'pending', 'records', 'record', 'selfUpdateStatus'])
+const assetRoute = /^\/agent-studio\/api\/assets\/(upload|reference|storage|gc|([a-f0-9-]{36})\/(content|pin))$/u
+const reference = z.strictObject({ path: text(4096), conversationId: id.exactOptional() })
+const pin = z.strictObject({ pinned: z.boolean().exactOptional() })
+const scope = (conversationId?: string) => conversationId === undefined ? {} : { conversationId, projectId: conversationId === 'assistant' ? null : conversationId }
+
+async function assetRequest(route: RegExpExecArray, req: IncomingMessage, res: ServerResponse, assets: StudioAssetManager, check: () => void, signal: AbortSignal) {
+  const operation = route[3] ?? route[1], assetId = route[2]!
+  if (operation === 'storage') { send(res, 200, assets.storageStats()); return }
+  if (operation === 'gc') { send(res, 200, { ...assets.runGc(), stats: assets.storageStats() }); return }
+  if (operation === 'upload') {
+    const query = new URLSearchParams((req.url ?? '').split('?')[1])
+    const filename = text(255).parse(query.get('filename')), conversationId = id.optional().parse(query.get('conversationId') ?? undefined)
+    const data = await bytes(req, assets.maxFileBytes, true)
+    check()
+    const asset = assets.storeManagedBuffer({ buffer: data, filename, mimeType: req.headers['content-type'], direction: 'input', originChannel: 'web', ...scope(conversationId) })
+    if (asset.state !== 'available') throw new StudioError('STUDIO_ASSET_QUOTA', 'Insufficient managed storage quota for this upload.', 413)
+    send(res, 200, studioAssetSummary(asset)); return
+  }
+  if (operation === 'reference') {
+    const input = reference.parse(await body(req))
+    check()
+    send(res, 200, studioAssetSummary(assets.registerReference({ sourcePath: input.path, direction: 'input', originChannel: 'web', ...scope(input.conversationId) }))); return
+  }
+  if (operation === 'pin') {
+    const { pinned } = pin.parse(await body(req, true))
+    check()
+    send(res, 200, studioAssetSummary(assets.setPinned(assetId, pinned ?? !assets.get(assetId).pinned))); return
+  }
+  const { record, fd, contentDisposition } = assets.openContent(assetId, { descriptor: true })
+  let owned = true
+  try {
+    res.writeHead(200, { 'content-type': record.mimeType, 'content-length': record.sizeBytes, 'content-disposition': contentDisposition,
+      'x-content-type-options': 'nosniff', 'cache-control': 'no-store', 'content-security-policy': "sandbox; default-src 'none'" })
+    if (!record.sizeBytes) { res.end(); return }
+    const stream = createReadStream('', { fd, autoClose: true, start: 0, end: record.sizeBytes - 1 })
+    owned = false
+    await pipeline(stream, res, { signal })
+  } finally { if (owned) closeSync(fd) }
+}
+
 interface StudioHttpRuntime {
+  assets?: StudioAssetManager
   health(): StudioHealthStatus
   subscribe?(send: (event: StudioEvent) => void): () => void
   stopping?: AbortSignal
@@ -115,7 +167,10 @@ export function registerStudioHttp(ctx: Context, connection: BrowserConnection, 
   const admit = (request: IncomingMessage, response: ServerResponse): boolean => {
     const admission = connection.admit(request)
     if ('rejection' in admission) { send(response, admission.rejection, { error: 'Sign in to the local DSH Web host.' }); return false }
-    if (admission.peer.principal.kind !== 'owner' || admission.peer.id !== connection.browserPeer.id || request.headers[STUDIO_HEADER] !== '1') {
+    const origin = request.headers.origin
+    const expected = `${request.socket && 'encrypted' in request.socket && request.socket.encrypted ? 'https' : 'http'}://${request.headers.host}`
+    if (admission.peer.principal.kind !== 'owner' || admission.peer.id !== connection.browserPeer.id || request.headers[STUDIO_HEADER] !== '1'
+      || request.headers['sec-fetch-site'] === 'cross-site' || (origin !== undefined && origin !== expected)) {
       send(response, 403, { error: 'A same-origin Studio browser request is required.' }); return false
     }
     return true
@@ -134,7 +189,8 @@ export function registerStudioHttp(ctx: Context, connection: BrowserConnection, 
   heartbeat?.unref()
   const unregister = ctx.webServer.register({ path: '/agent-studio', kind: 'prefix', async handler(request, response) {
     const path = (request.url ?? STUDIO_API).split('?', 1)[0]
-    if (path !== STUDIO_API && path !== STUDIO_HEALTH && path !== STUDIO_EVENTS) { send(response, 404, { error: 'Studio endpoint not found.' }); return }
+    const asset = assetRoute.exec(path ?? '')
+    if (!asset && path !== STUDIO_API && path !== STUDIO_HEALTH && path !== STUDIO_EVENTS) { send(response, 404, { error: 'Studio endpoint not found.' }); return }
     if (!admit(request, response)) return
     if (path === STUDIO_EVENTS) {
       if (request.method !== 'GET') { send(response, 405, { error: 'Expected GET.' }, 'GET'); return }
@@ -150,12 +206,22 @@ export function registerStudioHttp(ctx: Context, connection: BrowserConnection, 
       send(response, 200, runtime.health())
       return
     }
-    if (request.method !== 'POST') { send(response, 405, { error: 'Expected POST.' }, 'POST'); return }
+    const expected = asset && (asset[1] === 'storage' || asset[3] === 'content') ? 'GET' : 'POST'
+    if (request.method !== expected) { send(response, 405, { error: `Expected ${expected}.` }, expected); return }
     if (!ready()) { send(response, 503, { error: 'Agent Studio is not available.' }); return }
     const abort = new AbortController()
     const closed = () => abort.abort()
     response.on('close', closed)
     try {
+      if (asset) {
+        if (!runtime?.assets) throw new StudioError('STUDIO_ASSET_UNAVAILABLE', 'Studio asset storage unavailable.', 503)
+        const signal = runtime.stopping ? AbortSignal.any([abort.signal, runtime.stopping]) : abort.signal
+        const check = () => { signal.throwIfAborted(); if (!ready()) throw new StudioError('STUDIO_UNAVAILABLE', 'Studio is unavailable.', 503) }
+        check()
+        const end = asset[1] === 'storage' ? undefined : runtime.beginWrite()
+        try { await assetRequest(asset, request, response, runtime.assets, check, signal) } finally { end?.() }
+        return
+      }
       const { op, input } = envelope.parse(await body(request))
       abort.signal.throwIfAborted()
       if (!ready()) throw new StudioError('STUDIO_UNAVAILABLE', 'Agent Studio is not available.', 503)
@@ -165,7 +231,7 @@ export function registerStudioHttp(ctx: Context, connection: BrowserConnection, 
       try { send(response, 200, await dispatch(operation, input, operations, abort.signal)) }
       finally { end?.() }
     } catch (error) {
-      if (abort.signal.aborted) return
+      if (abort.signal.aborted || response.headersSent) return
       if (error instanceof StudioError) send(response, error.status, { error: error.message, code: error.code })
       else if (error instanceof WorkspacePathError) send(response, 400, { error: error.message, code: error.code })
       else if (error instanceof StudioStoreError) {

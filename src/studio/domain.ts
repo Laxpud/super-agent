@@ -114,14 +114,21 @@ function taskCheckResult(value: unknown): StudioTaskSummary['checkResult'] {
 
 const excerpt = (text: string, limit: number) => text.length > limit ? `${text.slice(0, limit - 1).toWellFormed()}…` : text
 
+function outputLines(outputs: StudioTaskSummary['outputs']): string[] {
+  if (!outputs?.length) return []
+  return ['交付文件（在 Web Studio 查看/下载）：', ...outputs.slice(0, 16).map(a => `- ${excerpt(JSON.stringify(a.filename), 256)} · ${a.sizeBytes} B · ${a.storageMode}`),
+    ...(outputs.length > 16 ? [`- 另有 ${outputs.length - 16} 个文件。`] : [])]
+}
+
 /** 交付先给出宿主事实，再区分 Worker 原文。跨端摘要截取有限条目；任务 API 保留结构化明细。 */
-export function studioDeliverySummary(task: Pick<StudioTaskSummary, 'workspacePath' | 'permission'>, evidence: StudioCheckResult,
+export function studioDeliverySummary(task: Pick<StudioTaskSummary, 'workspacePath' | 'permission' | 'outputs'>, evidence: StudioCheckResult,
   workerText?: string): string {
   const omittedFiles = (evidence.omittedChangedFiles ?? 0) + Math.max(0, evidence.changedFiles.length - 16)
   const omittedChecks = (evidence.omittedChecks ?? 0) + Math.max(0, evidence.checks.length - 8)
   const host = [
     `宿主执行收据｜工作区：${excerpt(JSON.stringify(task.workspacePath), 4_096)}｜权限：${task.permission}`,
     `检查总体状态：${evidence.overallCheckStatus}`,
+    ...outputLines(task.outputs),
     '已观测的文件工具改动（相对于工作区）：',
     ...(evidence.changedFiles.length ? evidence.changedFiles.slice(0, 16).map(file => `- ${file.action} ${excerpt(JSON.stringify(file.path), 512)}`) : ['- 无']),
     ...(omittedFiles ? [`- 另有 ${omittedFiles} 项未在摘要中列出。`] : []),
@@ -144,7 +151,8 @@ export function studioTaskText(task: StudioTaskSummary): string {
   const stop = task.blockedReason
   const attempts = task.failureStreak ? `\n连续失败：${task.failureStreak}` : ''
   const block = stop ? `\n障碍：${stop.obstacle}\n${stop.attemptedPaths.join('\n')}\n恢复条件：${stop.resumeConditions}` : ''
-  return `${task.taskId}: ${task.status}${attempts}${block}${detail ? `\n\n${detail}` : ''}`
+  const outputs = detail?.includes('交付文件（在 Web Studio 查看/下载）：') ? '' : outputLines(task.outputs).join('\n')
+  return `${task.taskId}: ${task.status}${attempts}${block}${outputs ? `\n${outputs}` : ''}${detail ? `\n\n${detail}` : ''}`
 }
 
 function taskRow(row: Row): StudioTaskSummary {

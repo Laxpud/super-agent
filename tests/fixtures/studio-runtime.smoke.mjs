@@ -121,6 +121,7 @@ try {
     { id: 'web-runtime', config: { openBrowser: false, printUrl: false, surfaceContext: false } },
     { id: 'agent-default-model', config: { provider, model } },
     { id: 'agent-studio-managed-worker', disabled: false, config: { stateDir: join(fixture, 'studio'), studioCwd: workspace,
+      assetPolicy: { quotaMb: 8, maxFileMb: 1, retentionDays: 0 },
       advisorModel: { provider, model, reasoningEffort: high }, workerModelRoutes: [{ id: 'smoke-worker', provider, model: assistantModel, reasoningEffort: low }] } },
     ...['agent-studio-managed-worker-preset', 'agent-studio-assistant-preset', 'agent-studio-leader-preset']
       .map(id => ({ id, disabled: false })),
@@ -178,9 +179,10 @@ try {
       const newest = texts.findLast(text => plans.some(plan => plan.intent === text) || plannedMessages.includes(text)
         || text === greeting || text === taskRequest || text === readRequest)
       const proposal = plans.find(plan => plan.intent === newest)
+      const localKey = text => text.split('\n\nHost-verified task inputs', 1)[0]
       const local = options.messages.filter(message => message.role === 'user').findLast(message =>
-        contentText(message).some(text => workspacePlans.has(text)))
-      const localPlan = local && workspacePlans.get(contentText(local)[0])
+        contentText(message).some(text => workspacePlans.has(localKey(text))))
+      const localPlan = local && workspacePlans.get(localKey(contentText(local)[0]))
       const phase3Input = options.messages.filter(message => message.role === 'user').findLast(message =>
         contentText(message).some(text => phase3Plans.has(text)))
       const phase3 = phase3Input && phase3Plans.get(contentText(phase3Input)[0])
@@ -216,7 +218,7 @@ try {
           const [name, args] = steps[done]
           assert.ok(tools.includes(name), `The native ${isWorker ? 'Worker' : 'frontend'} exposes ${name}`)
           block = { type: 'tool-call', id: `offline-local-${localPlan.id}-${isWorker ? 'worker' : 'front'}-${done}`, name,
-            arguments: JSON.stringify(args) }
+            arguments: JSON.stringify(typeof args === 'function' ? args(contentText(local)[0]) : args) }
         } else {
           if (isWorker && localPlan.observe) localPlan.observe(contextText)
           if (localPlan.capture) workspaceReadbacks.set(localPlan.id, contextText)
@@ -532,6 +534,56 @@ try {
   assert.equal(statSync(notesPath, { bigint: true }).ctimeNs, beforeInvestigation.ctimeNs)
   assert.equal((await post('state', {})).projects.length, projectCount)
   process.stdout.write('OK local read-only Worker listed, read and searched native files; no shell, writes or automatic project\n')
+
+  // 只通过真实鉴权端点提供材料；Worker 必须从本次任务清单读取两个路径，不能从测试夹具推测 blob 位置。
+  const assetHttp = (path, method = 'GET', body, mime = 'application/json') => fetch(`${origin}/agent-studio/api/assets/${path}`, {
+    method, headers: { cookie, origin, 'x-agent-studio-request': '1', 'content-type': mime }, body, signal: AbortSignal.timeout(5_000),
+  })
+  const jsonAsset = async (...args) => (await checkStatus(await assetHttp(...args), 200, args[0])).json()
+  const uploaded = await jsonAsset('upload?filename=upload.txt&conversationId=assistant', 'POST', 'offline-upload-proof', 'text/plain')
+  assert.equal(uploaded.storageMode, 'managed')
+  const outsideInput = join(fixture, 'asset-reference.txt')
+  writeFileSync(outsideInput, 'offline-reference-proof')
+  const referenced = await jsonAsset('reference', 'POST', JSON.stringify({ path: outsideInput, conversationId }))
+  assert.equal(referenced.storageMode, 'reference')
+  const assetIds = [uploaded.assetId, referenced.assetId]
+  const assetRequest = `Inspect the attached files and deliver notes.txt from "${investigation}" as a snapshot.`
+  const inputPath = assetId => text => {
+    const input = JSON.parse(text.split('\n').at(-1)).find(asset => asset.assetId === assetId)
+    assert.ok(input?.readablePath)
+    return { file_path: input.readablePath }
+  }
+  plan(assetRequest, { id: 'assets', readOnly: true, frontend: [['studio_delegate_task', { workspacePath: investigation, assetIds }]],
+    worker: [['read', inputPath(uploaded.assetId)], ['read', inputPath(referenced.assetId)],
+      ['studio_register_artifact', { path: 'notes.txt', label: 'Smoke result', snapshot: true }]], result: 'Two inputs checked; snapshot delivered.' })
+  const assetMessage = await post('send', { conversationId, requestId: 'smoke-stage-b', text: assetRequest, assetIds })
+  await completed(assetMessage.id)
+  const assetTask = await findTask(conversationId, assetRequest, 'delivered')
+  assert.deepEqual(assetTask.inputs.map(item => item.assetId).sort(), [...assetIds].sort())
+  for (const [index, marker] of ['offline-upload-proof', 'offline-reference-proof'].entries()) {
+    const result = nativeResults.get(`offline-local-assets-worker-${index}`)
+    assert.equal(result?.isError, false, `Native read of ${marker} succeeded`)
+    assert.ok(JSON.stringify(result.content).includes(marker))
+  }
+  const [output] = assetTask.outputs
+  const artifactResult = nativeResults.get('offline-local-assets-worker-2')
+  assert.equal(artifactResult?.isError, false)
+  assert.equal(JSON.parse(artifactResult.value.text).assetId, output.assetId)
+  assert.equal(output.storageMode, 'managed')
+  const content = await assetHttp(`${output.assetId}/content`)
+  assert.equal(content.headers.get('x-content-type-options'), 'nosniff')
+  assert.equal(await content.text(), notes)
+  assert.equal((await jsonAsset(`${output.assetId}/pin`, 'POST', '{"pinned":true}')).pinned, true)
+  assert.equal((await jsonAsset('gc', 'POST')).expiredCount, 1)
+  assert.equal((await assetHttp(`${uploaded.assetId}/content`)).status, 410)
+  assert.equal((await jsonAsset('storage')).pinnedCount, 1)
+  assert.equal(await (await assetHttp(`${output.assetId}/content`)).text(), notes)
+  await jsonAsset(`${output.assetId}/pin`, 'POST', '{"pinned":false}')
+  assert.equal((await jsonAsset('gc', 'POST')).removedBlobs, 1)
+  assert.equal((await assetHttp(`${output.assetId}/content`)).status, 410)
+  assert.equal(readFileSync(notesPath, 'utf8'), notes)
+  assert.equal(readFileSync(outsideInput, 'utf8'), 'offline-reference-proof')
+  process.stdout.write('OK Stage B upload and external reference read by native Worker, registered output, nosniff, pin and GC without deleting originals\n')
 
   const projectPath = join(fixture, 'project')
   mkdirSync(projectPath)

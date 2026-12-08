@@ -1,11 +1,16 @@
 /** 分组呈现实际可配置项；所有依赖校验仍由宿主执行，前端只提前提示可修正的输入。 */
+import { useMemo, useState } from 'react'
 import type { StudioModel } from '../studio/protocol.ts'
-import { capabilities, costs, speeds, routeRoles, taskProfiles } from '../studio/settings-protocol.ts'
+import { capabilities, costs, DEFAULT_ASSET_POLICY, speeds, routeRoles, taskProfiles } from '../studio/settings-protocol.ts'
 import type { StudioConfiguration, WorkerModelRouteConfig } from '../studio/settings-protocol.ts'
 import { blankModel, ModelEditor, SettingSelect, SettingText, type ModelCatalog } from './settings-fields.tsx'
-import { Button, useStudio } from './ui.tsx'
+import { fetchAssetStorage, runAssetGc } from './api.ts'
+import { formatBytes } from './assets.tsx'
+import { createQuery, useQuery } from './query.ts'
+import { Button, FailureNotice, QueryStatus, useAction, useStudio } from './ui.tsx'
 
 const ROLES = ['assistant', 'leader'] as const
+const assetFields = [['quotaMb', 1, 1_048_576], ['maxFileMb', 1, 1024], ['retentionDays', 0, 36_500]] as const
 interface Fields { value: StudioConfiguration; change: (patch: Partial<StudioConfiguration>) => void; models?: ModelCatalog }
 const identifier = (id: string) => id.length <= 256 && /^[^\s\p{Cc}\p{Cf}\p{Cs}]+$/u.test(id)
 const filledModel = (model: StudioModel) => identifier(model.provider) && identifier(model.model)
@@ -23,6 +28,10 @@ export function normalizeConfiguration(value: StudioConfiguration): StudioConfig
 
 /** 只返回一条需要先修正的原因，区分类目以便从当前选项卡直达问题。 */
 export function configurationProblem(value: StudioConfiguration) {
+  const policy = value.assetPolicy
+  if (policy && assetFields.some(([key, min, max]) => !Number.isInteger(policy[key]) || policy[key] < min || policy[key] > max)) {
+    return { section: 'storage', key: 'assetPolicyInvalid' } as const
+  }
   const rows = value.workerModelRoutes
   const ids = new Set(rows.map(row => row.id))
   if (rows.length > 64 || ids.size !== rows.length || rows.some(row => !identifier(row.id) || !filledModel(row))
@@ -114,6 +123,35 @@ export function WorkerSettings({ value, models, change }: Fields) {
     {(['advisorModel', 'guardModel'] as const).map(key => <ModelEditor key={key} title={t(key)} value={value[key] ?? null}
       options={models} disableLabel={t('notSpecified')} change={model => change({ [key]: model })} />)}
   </section>
+}
+
+export function StorageSettings({ value, change, disabled, gcLocked }: Fields & { disabled: boolean; gcLocked: boolean }) {
+  const { t } = useStudio(), policy = value.assetPolicy ?? DEFAULT_ASSET_POLICY
+  const query = useMemo(() => createQuery(fetchAssetStorage, 10_000), []), result = useQuery(query), stats = result.data
+  const gc = useAction(), [receipt, setReceipt] = useState<{ count: number; size: string }>()
+  return <>
+    <section className="as-card as-fields"><h3>{t('assetPolicy')}</h3><p className="as-muted">{t('assetPolicyHint')}</p>
+      <fieldset className="as-setting-panel as-model-grid" disabled={disabled}>
+        {assetFields.map(([key, min, max]) => <label key={key}>{t(`assetPolicy.${key}`)}
+          <input type="number" min={min} max={max} step="1" required value={Number.isFinite(policy[key]) ? policy[key] : ''}
+            onChange={event => change({ assetPolicy: { ...policy, [key]: event.currentTarget.valueAsNumber } })} /></label>)}
+      </fieldset></section>
+    <section className="as-card as-fields"><h3>{t('assetStorageUsage')}</h3>
+      <QueryStatus query={result} reload={query.reload} />
+      {stats && <><strong>{formatBytes(stats.managedBytes)} / {formatBytes(stats.quotaBytes)}</strong>
+        <dl className="as-facts">{(['managedCount', 'referenceCount', 'pinnedCount', 'reclaimableCount'] as const).map(key => <div key={key}>
+          <dt>{t(`assetStorage.${key}`)}</dt><dd>{stats[key]}{key === 'reclaimableCount' && ` · ${formatBytes(stats.reclaimableBytes)}`}</dd></div>)}</dl></>}
+      <p className="as-muted">{t('assetGcHint')}</p>
+      <div className="as-actions"><Button disabled={!stats || gc.busy || gcLocked} onClick={() => void gc.run(async () => {
+        setReceipt(undefined)
+        try {
+          const result = await runAssetGc()
+          setReceipt({ count: result.expiredCount, size: formatBytes(result.freedBytes) }); query.reconcile(() => result.stats)
+        } catch (error) { query.reload(); throw error }
+      })}>{t('assetGc')}</Button></div>
+      {receipt && <p role="status" className="as-muted">{t('assetGcResult', receipt)}</p>}
+      {gc.failure !== undefined && <FailureNotice failure={gc.failure} />}
+    </section></>
 }
 
 export function AdvancedSettings({ value, change, models }: Fields) {

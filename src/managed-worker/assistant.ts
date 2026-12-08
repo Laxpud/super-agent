@@ -7,7 +7,7 @@ import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session'
 import type { ToolExecution, ToolExecutionResult, ToolOutputDefinition } from '@deepseek-ai/dsh-tools'
 import { studioTaskText } from '../studio/domain.ts'
 import { z } from 'zod'
-import { CONSULT_ADVISOR, FORWARD_PROJECT, LIST_PROJECTS, PREPARE_SELF_UPDATE, STUDIO_TEXT_LIMIT, WORKER_DELEGATE, WORKER_READ, type StudioModel, type StudioRole, type StudioWorkerPermission } from '../studio/protocol.ts'
+import { CONSULT_ADVISOR, FORWARD_PROJECT, LIST_PROJECTS, PREPARE_SELF_UPDATE, REGISTER_ARTIFACT, STUDIO_TEXT_LIMIT, WORKER_DELEGATE, WORKER_READ, type StudioModel, type StudioRole, type StudioWorkerPermission } from '../studio/protocol.ts'
 import { StudioError } from '../studio/pending.ts'
 import type { StudioSessions } from '../studio/sessions.ts'
 import { isStudioMessageContext, newStudioSessionId } from '../studio/source.ts'
@@ -19,7 +19,7 @@ import { runtimeFailure, type AttemptFailure } from './stop-loss.ts'
 import { StudioAdvisor, advisorArgs } from './advisor.ts'
 import { WorkerEvidence } from './worker-evidence.ts'
 import { evaluateWorkerToolCall, STUDIO_LIST_DIRECTORY, workerSandboxMatches, type WorkerGuardExecution, type WorkerSandboxPolicy } from './worker-guard.ts'
-import { canonicalizeWorkspaceRoot, listWorkspaceDirectory, verifyWorkspaceIdentity, WORKSPACE_LIST_LIMIT, WorkspacePathError,
+import { canonicalizeWorkspaceRoot, listWorkspaceDirectory, resolveWorkspaceTarget, verifyWorkspaceIdentity, WORKSPACE_LIST_LIMIT, WorkspacePathError,
   type WorkspaceBinding } from './workspace.ts'
 
 export const ASSISTANT_PRESET = 'agent-studio-assistant'
@@ -30,6 +30,7 @@ const boundedText = (max: number) => z.string().min(1).max(max).refine(value => 
 const delegateArgs = z.strictObject({
   workspacePath: boundedText(4_096).exactOptional().describe('Assistant: absolute directory explicitly stated by the owner. Leader: omit to use the project workspace.'),
   permission: z.enum(['read-only', 'workspace-write']).exactOptional().describe('Defaults to read-only. Workspace write requires a bound workspace and explicit owner confirmation.'),
+  assetIds: z.array(z.uuid()).max(32).exactOptional().describe('Optional input asset IDs from this conversation. Current message attachments are included automatically.'),
   routeId: boundedText(256).exactOptional(), taskProfile: z.enum(taskProfiles).exactOptional(), minCapability: z.enum(capabilities).exactOptional(),
   retryTaskId: z.uuid().exactOptional().describe('Resume this failed task when the owner names its ID or replies in its thread.'),
   newStrategy: boundedText(2_000).exactOptional().describe('Changed approach, not additional authorization.'),
@@ -38,6 +39,8 @@ const delegateArgs = z.strictObject({
   request: boundedText(STUDIO_TEXT_LIMIT).exactOptional().describe('Omit to use the current owner request. If supplied, it must match that request verbatim.'),
 })
 const taskArg = z.strictObject({ taskId: z.uuid() })
+const artifactArgs = z.strictObject({ path: boundedText(4_096), label: z.string().max(256).exactOptional(),
+  snapshot: z.boolean().exactOptional().describe('Request an independent copy instead of the default workspace reference. Oversize files remain references.') })
 const forwardArgs = z.strictObject({
   projectId: boundedText(256).describe('The exact ID of the existing project named by the owner.'),
   request: boundedText(STUDIO_TEXT_LIMIT).exactOptional().describe('Omit to forward the original owner text. If supplied, it must match verbatim.'),
@@ -63,7 +66,7 @@ const prompts: Record<StudioRole, string> = {
 3. If the owner explicitly assigns work to an existing project, use ${LIST_PROJECTS} to find its ID and ${FORWARD_PROJECT} to hand off the original request to its current Leader. Do not handle that work yourself, delegate it outside the project or propose a new project. Ask which project only if the name is ambiguous. If the project is archived, explain it needs to be reopened first.
 If an existing project is explicitly named as the destination, path 3 takes precedence. A registration is not a result. Use ${WORKER_READ} to read a known task result. Only propose a new project for owner confirmation when instructed.`,
   leader: `You are the current Leader of this Agent Studio project. Use the project objective and assignment to guide your work. Answer normal questions directly. For work requiring independent execution, call ${WORKER_DELEGATE} once without rewriting the user's request, and use ${WORKER_READ} to read the project's saved results. Do not confuse task registration with completion.`,
-  worker: 'You are an Agent Studio Worker for one controlled task. Use only the tools available for the assigned workspace and permission. Return your result with the files and checks actually used; report missing capabilities or denied actions without claiming they were performed. Never request wider sandbox permissions.',
+  worker: `You are an Agent Studio Worker for one controlled task. Use only the assigned inputs, workspace and permission. Use ${REGISTER_ARTIFACT} when available to deliver requested workspace files. Return your result with the files and checks actually used; report missing capabilities or denied actions without claiming they were performed. Never request wider sandbox permissions.`,
 }
 
 export interface StudioAgentHandle { agent: Agent; dispose(): Promise<void> }
@@ -222,6 +225,28 @@ Even on ACP routes with local tools, change Studio source through the explicit p
             return { text: JSON.stringify(listWorkspaceDirectory(workspace, path, this.store.protectedRoots, limit)) }
           },
         }))
+        if (workspace) disposers.push(agent.ctx.tools.register({ name: REGISTER_ARTIFACT,
+          description: 'Deliver a file from the bound workspace as a task output. Returns its asset ID, storage mode and size.',
+          parameters: z.toJSONSchema(artifactArgs), output: receipt,
+          execute: async (args, exec) => {
+            const execution = exec.agent === agent && this.ready(agent, 'worker') ? this.workerExecution(agent) : undefined
+            const denied = evaluateWorkerToolCall({ name: REGISTER_ARTIFACT, arguments: args, execution, signal: exec.signal,
+              parent: exec.parent, sandbox: this.workerSandbox(agent), protectedRoots: this.store.protectedRoots })
+            if (denied) throw new StudioError(denied.code, denied.reason)
+            if (!execution?.workspacePath) throw new Error('Artifact registration requires an active bound Worker.')
+            const { path, ...options } = artifactArgs.parse(args)
+            const sourcePath = resolveWorkspaceTarget(execution.workspacePath, path, { mode: 'read', protectedRoots: this.store.protectedRoots })
+            const { taskId } = execution.execution
+            const { record, downgradedToReference, reason } = this.store.write(() => {
+              if (!this.store.executionCurrent(execution.execution)) throw new Error('Worker execution is no longer active.')
+              const task = this.store.task(taskId)!
+              return this.store.assets.registerArtifact({ sourcePath, originChannel: 'workspace', taskId,
+                projectId: task.projectId, conversationId: task.conversationId, ...options })
+            })
+            return { text: JSON.stringify({ assetId: record.assetId, storageMode: record.storageMode, sizeBytes: record.sizeBytes,
+              ...(downgradedToReference && { downgradedToReference, reason }) }) }
+          },
+        }))
         return () => { for (const dispose of disposers.reverse()) dispose() }
       }
       if (role === 'assistant' || this.store.projects.currentLeader(agent.id)) disposers.push(agent.ctx.tools.register({ name: CONSULT_ADVISOR,
@@ -306,7 +331,7 @@ Even on ACP routes with local tools, change Studio source through the explicit p
             requesterBotId: leader?.leaderBotId ?? this.store.assistantBotId, workspacePath: workspace?.root ?? null,
             permission, requestText: source.requestText, routeId: selected.routeId, model: selected.model,
             ...(fields.retryTaskId && { retryTaskId: fields.retryTaskId }), ...(fields.newStrategy && { newStrategy: fields.newStrategy }),
-            ...(fields.newEvidence && { newEvidence: fields.newEvidence }),
+            ...(fields.newEvidence && { newEvidence: fields.newEvidence }), ...(fields.assetIds && { assetIds: fields.assetIds }),
             ...(fields.title !== undefined ? { title: fields.title.trim() } : {}),
             ...(leader ? { leader: { sessionId: agent.id, managementEpoch: leader.managementEpoch } } : {}),
           }, (taskId, signal) => this.runWorker(taskId, leader?.managementEpoch ?? null, selected,
@@ -433,7 +458,7 @@ Even on ACP routes with local tools, change Studio source through the explicit p
       execution = this.store.beginExecution(taskId, id, epoch, model, selected.routeId)
       if (!execution) return
       authority = { execution, signal, workspacePath: workspace?.root ?? null, permission: task.permission,
-        evidence: new WorkerEvidence(task.workspacePath, this.store.protectedRoots), ...(workspace ? { workspaceIdentity: workspace } : {}) }
+        allowedReadPaths: this.store.assets.readablePathsForTask(taskId), evidence: new WorkerEvidence(task.workspacePath, this.store.protectedRoots), ...(workspace ? { workspaceIdentity: workspace } : {}) }
       // 创建事件先使用同一份任务授权配置工具；只有策略校验通过后才交付模型输入。
       this.#authorities.set(id, authority)
       handle = await createStudioSession(this.ctx, id, WORKER_PRESET, { cwd: workspace?.root ?? this.cwd, model }, signal)

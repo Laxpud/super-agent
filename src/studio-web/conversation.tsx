@@ -1,6 +1,8 @@
 /** 主时间线、独立话题和跨分页的原消息入口。 */
 import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { ASSISTANT_CONVERSATION, STUDIO_TEXT_LIMIT, type StudioActivity, type StudioMessage, type StudioPending, type StudioResult } from '../studio/protocol.ts'
+import { registerAssetReference, uploadAsset } from './api.ts'
+import { AssetCard, formatBytes } from './assets.tsx'
 import { setSendKeyMode, useSendKeyMode } from './input-prefs.ts'
 import { Markdown } from './markdown.tsx'
 import { PendingCard } from './pending.tsx'
@@ -88,6 +90,7 @@ function Message({ message, group = 'single', quoteRole, inTopic = false, focuse
         <div className="as-bubble">
           {message.quote && <QuoteJump conversationId={message.conversationId} id={message.quote.messageId} text={message.quote.text} role={quoteRole} />}
           {children ?? (message.text && (message.role === 'user' ? <div className="as-message-text">{message.text}</div> : <Markdown text={message.text} t={t} />))}
+          {message.assets?.map(asset => <AssetCard key={asset.assetId} asset={asset} />)}
           {message.error && <p className="as-error">{message.error}</p>}
           {!!message.artifacts?.length && <div className="as-artifacts">
             {message.artifacts.map((artifact, index) => <details key={index} className="as-artifact">
@@ -126,6 +129,15 @@ function Composer({ address, refresh }: { address: Address; refresh: () => void 
   const draft = useSyncExternalStore(drafts.subscribe, () => drafts.get(address), () => drafts.get(address))
   const inputId = useId()
   const input = useRef<HTMLTextAreaElement>(null)
+  const picker = useRef<HTMLInputElement>(null), [showPath, setShowPath] = useState(false), [path, setPath] = useState('')
+  const addFiles = (files: File[]) => drafts.attach(address, files.map(file => ({ name: file.name,
+    load: () => uploadAsset(file, address.conversationId) })), t('assetLimit'))
+  const addPath = async () => {
+    if (!path.trim() || draft.attaching || draft.sending) return
+    if (await drafts.attach(address, [{ name: path, load: () => registerAssetReference(path.trim(), address.conversationId) }], t('assetLimit'))) {
+      setPath(''); setShowPath(false)
+    }
+  }
   const mode = useSendKeyMode(), switchLabel = t('changeSendKey', { mode: t(`sendKey.${mode}`) })
   const composingRef = useRef(false), compositionEndAtRef = useRef(-Infinity)
   useLayoutEffect(() => {
@@ -135,7 +147,12 @@ function Composer({ address, refresh }: { address: Address; refresh: () => void 
     if (draft.text) node.style.height = `${node.scrollHeight + node.offsetHeight - node.clientHeight}px`
   }, [draft.text])
   useEffect(() => { if (drafts.consumeFocus(address)) input.current?.focus() }, [address, draft.version, drafts])
-  return <form className="as-composer" onSubmit={async event => {
+  return <form className="as-composer" onDragOver={event => {
+    if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = draft.sending ? 'none' : 'copy' }
+  }} onDrop={event => {
+    if (!event.dataTransfer.files.length) return
+    event.preventDefault(); void addFiles(Array.from(event.dataTransfer.files))
+  }} onSubmit={async event => {
     event.preventDefault()
     if (await drafts.send(address, call)) refresh()
   }}>
@@ -148,9 +165,17 @@ function Composer({ address, refresh }: { address: Address; refresh: () => void 
       <Button onClick={() => drafts.edit(address, { reply: undefined })}>{t('clearReply')}</Button>
     </div>}
     {draft.failure !== undefined && <FailureNotice failure={draft.failure} summary={t('sendFailed')} />}
+    {draft.attachmentErrors?.map(({ name, failure }, index) => <FailureNotice key={index} failure={failure} summary={name ? t('assetAttachFailed', { name }) : undefined} />)}
     <label htmlFor={inputId} className="as-meta">{t('composer')}</label>
     <textarea ref={input} id={inputId} placeholder={t('composerPlaceholder')} rows={1} maxLength={STUDIO_TEXT_LIMIT}
       value={draft.text} onChange={event => drafts.edit(address, { text: event.currentTarget.value })}
+      onPaste={event => {
+        if (draft.sending) return
+        const images = Array.from(event.clipboardData.items ?? []).filter(item => item.kind === 'file' && item.type.startsWith('image/'))
+          .map(item => item.getAsFile()).filter((file): file is File => file !== null)
+        const files = images.length ? images : Array.from(event.clipboardData.files ?? []).filter(file => file.type.startsWith('image/'))
+        if (files.length) { if (!event.clipboardData.getData('text/plain')) event.preventDefault(); void addFiles(files) }
+      }}
       onCompositionStart={() => { composingRef.current = true }}
       onCompositionEnd={() => { composingRef.current = false; compositionEndAtRef.current = performance.now() }}
       onKeyDown={event => {
@@ -162,10 +187,26 @@ function Composer({ address, refresh }: { address: Address; refresh: () => void 
         event.preventDefault()
         if (!event.repeat) event.currentTarget.form?.requestSubmit()
       }} />
-    <div className="as-actions as-end">
+    {!!draft.assets?.length && <ul className="as-pending-assets" aria-label={t('assetAttachments')}>
+      {draft.assets.map(asset => <li key={asset.assetId}><strong>{asset.filename}</strong><span>{formatBytes(asset.sizeBytes)}</span>
+        <span className="as-pill">{t(asset.storageMode === 'reference' ? 'assetMode.reference' : 'assetUploadBadge')}</span>
+        <Button aria-label={t('assetRemove', { name: asset.filename })} disabled={draft.sending}
+          onClick={() => drafts.edit(address, { assets: draft.assets?.filter(item => item.assetId !== asset.assetId) })}>×</Button></li>)}
+    </ul>}
+    {!!draft.attaching && <p className="as-muted" role="status">{t('assetAttaching', { count: draft.attaching })}</p>}
+    {showPath && <div className="as-actions as-path-attach"><input aria-label={t('assetLocalPath')} placeholder={t('assetLocalPath')}
+      value={path} autoFocus disabled={draft.sending || !!draft.attaching} onChange={event => setPath(event.currentTarget.value)}
+      onKeyDown={event => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); void addPath() } }} />
+      <Button disabled={!path.trim() || draft.sending || !!draft.attaching} onClick={() => void addPath()}>{t('assetAddReference')}</Button></div>}
+    <div className="as-actions as-composer-tools">
+      <input hidden ref={picker} type="file" multiple aria-label={t('assetChoose')} disabled={draft.sending} onChange={event => {
+        const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ''; void addFiles(files)
+      }} />
+      <Button disabled={draft.sending} title={t('assetDropHint')} onClick={() => picker.current?.click()}>{t('assetChoose')}</Button>
+      <Button disabled={draft.sending} aria-expanded={showPath} onClick={() => setShowPath(!showPath)}>{t('assetAttachPath')}</Button>
       <Button className="as-send-mode" title={switchLabel} aria-label={switchLabel} onClick={() => setSendKeyMode(mode === 'enter' ? 'shift-enter' : 'enter')}>
         {t(`sendKey.${mode}`)}</Button>
-      <Button type="submit" primary disabled={draft.sending || !draft.text.trim()}>{t(draft.sending ? 'sending' : 'send')}</Button>
+      <Button type="submit" primary disabled={draft.sending || !!draft.attaching || (!draft.text.trim() && !draft.assets?.length)}>{t(draft.sending ? 'sending' : 'send')}</Button>
     </div>
   </form>
 }

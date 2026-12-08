@@ -51,6 +51,7 @@ export class StudioService {
     queueMicrotask(() => { this.updateQueued = false; if (!this.stopping.aborted) this.publish({ kind: 'update', scope: 'studio' }) })
   }
   private reactionDegraded = false
+  private mediaDegraded = false
   private ownerLookups = 0
 
   constructor(private readonly ctx: Context, private readonly domain: ManagedWorkerStore, cwd: string,
@@ -424,7 +425,7 @@ export class StudioService {
   }
 
   private task(id: string) {
-    const item = this.domain.task(id)
+    const item = this.domain.task(id, true)
     if (!item) throw new StudioError('TASK_NOT_FOUND', 'Studio task not found.', 404)
     return item
   }
@@ -495,7 +496,7 @@ export class StudioService {
     state: () => {
       this.refreshBlockers()
       return { projects: this.domain.studioProjects(), archivedProjects: this.domain.studioProjects('archived'), pendingCount: this.store.pendingCount(), settings: this.scoped(this.sessions.settings),
-        feishu: this.feishuState(), ...(this.reactionDegraded && { feishuReactionDegraded: true }), hiddenSessionIds: this.domain.studioHiddenIds() }
+        feishu: this.feishuState(), ...(this.reactionDegraded && { feishuReactionDegraded: true }), ...(this.mediaDegraded && { feishuMediaDegraded: true }), hiddenSessionIds: this.domain.studioHiddenIds() }
     },
     models: (_input, signal) => studioModelOptions(this.ctx, AbortSignal.any([signal, this.stopping])),
     settings: (input, signal) => this.saveSettings(input, signal),
@@ -616,7 +617,7 @@ export class StudioService {
       ? (item.kind === 'confirmation' && this.store.message(conversationId, item.id) ? item.id : item.messageId) ?? parent?.id
       : parent?.id
     const { message, created } = this.store.addUser({ requestId: input.id, conversationId, channel: 'feishu', text: input.text,
-      createdAt: input.sourceTimeMs, ...(replyTo ? { replyTo } : {}), feishu: { scope: input.scope, id: input.id,
+      ...(input.assetIds?.length && { assetIds: input.assetIds }), createdAt: input.sourceTimeMs, ...(replyTo ? { replyTo } : {}), feishu: { scope: input.scope, id: input.id,
         ...(input.threadId ? { threadId: input.threadId } : {}) } })
     if (!created) return Promise.resolve()
     if (item?.kind === 'question') {
@@ -633,7 +634,11 @@ export class StudioService {
     return Promise.resolve()
   }
 
-  readonly feishu: StudioFeishuPort = {
+  readonly feishu: StudioFeishuPort & {
+    assets(): ManagedWorkerStore['assets'] | undefined; mediaPermission(missing: boolean): void
+  } = {
+    assets: () => !this.stopping.aborted && !this.runtime?.sealed() && !this.runtime?.probation?.() && !this.runtime?.draining() ? this.domain.assets : undefined,
+    mediaPermission: missing => { if (missing !== this.mediaDegraded) { this.mediaDegraded = missing; this.changed() } },
     ledger: () => !this.runtime?.sealed() && !this.runtime?.probation?.() ? this.store : undefined,
     activate: (scope, at) => {
       if (!this.runtime?.draining() && !this.runtime?.probation?.()) return this.store.activateFeishu(scope, at)

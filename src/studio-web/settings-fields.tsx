@@ -6,7 +6,7 @@ import type { en } from './locales.ts'
 import { configurationEn as settingsErrorKeys } from './settings-locales.ts'
 import { Button, useStudio } from './ui.tsx'
 
-export const CONFIGURATION_SECTIONS = ['models', 'workers', 'feishu', 'advanced'] as const
+export const CONFIGURATION_SECTIONS = ['models', 'workers', 'feishu', 'storage', 'advanced'] as const
 export type SettingsSection = typeof CONFIGURATION_SECTIONS[number] | 'updates'
 export type ModelCatalog = StudioModelOption[]
 export const blankModel: StudioModel = { provider: '', model: '' }

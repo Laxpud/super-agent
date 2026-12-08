@@ -1,5 +1,11 @@
 /** 设置文案使用产品概念。宿主错误码只用于选择说明，不直接显示异常原文。 */
 export const configurationEn = {
+  'section.storage': 'Storage and artifacts', assetPolicy: 'Managed file policy', assetPolicyHint: 'Limits apply to managed copies. Path references do not count toward the storage quota.',
+  'assetPolicy.quotaMb': 'Managed storage quota (MB)', 'assetPolicy.maxFileMb': 'Single upload or snapshot limit (MB)', 'assetPolicy.retentionDays': 'Retention after task completion (days)',
+  assetPolicyInvalid: 'Use whole numbers: quota 1–1048576 MB, single file 1–1024 MB, retention 0–36500 days.',
+  assetStorageUsage: 'Managed storage usage', 'assetStorage.managedCount': 'Managed copies', 'assetStorage.referenceCount': 'References',
+  'assetStorage.pinnedCount': 'Pinned files', 'assetStorage.reclaimableCount': 'Reclaimable copies', assetGc: 'Clean up expired copies now',
+  assetGcHint: 'Cleanup uses the currently applied policy. Pinned copies and original files are not deleted.', assetGcResult: 'Cleaned up {count} copies; freed {size}.',
   configureFeishu: 'Configure Feishu', settingsNavigation: 'Settings categories', settingsConfigurationSections: 'Configuration categories',
   'section.models': 'Conversation', 'section.workers': 'Workers', 'section.feishu': 'Feishu', 'section.advanced': 'Advanced', 'section.updates': 'Updates',
   updateCurrent: 'Running version and health', updateRefreshStatus: 'Refresh status', updateUnknown: 'Not available',
@@ -89,7 +95,7 @@ export const configurationEn = {
   feishuReviewAndDisconnect: 'Review disconnection',
   workDirectory: 'New Assistant session directory', workDirectoryHint: 'Use an existing absolute path on the Host. Existing Sessions keep their directory.',
   initialModels: 'Initial values before conversation settings are saved', initialModelsHint: 'These seeds apply to a Studio database with no saved conversation model settings. They never replace a saved role model.',
-  inheritance: 'Use DSH default', stateDirectory: 'Studio data directory', stateDirectoryHint: 'Contains the Studio database. DSH Session logs and working directories are separate.',
+  inheritance: 'Use DSH default', stateDirectory: 'Studio data directory', stateDirectoryHint: 'Contains the Studio database and managed file copies. DSH Session logs and working directories are separate.',
   directoryTarget: 'New absolute directory', directoryTargetHint: 'The directory must not exist yet. Its parent must already exist and must not be a symbolic link or writable by other users.',
   directoryMode: 'What to put in the new directory', directoryChooseMode: 'Choose how to initialize', directoryCopy: 'Copy the current Studio database',
   directoryEmpty: 'Start with an empty Studio database', directoryCopyHint: 'The new location is checked before Studio opens it. The original stays in place as a backup.',
@@ -126,6 +132,12 @@ export const configurationEn = {
 } as const
 
 export const configurationZh: Record<keyof typeof configurationEn, string> = {
+  'section.storage': '存储与产物', assetPolicy: '受管文件存储策略', assetPolicyHint: '以下限制适用于受管副本。本机路径引用不占用受管配额。',
+  'assetPolicy.quotaMb': '受管存储总配额（MB）', 'assetPolicy.maxFileMb': '单文件上传或快照上限（MB）', 'assetPolicy.retentionDays': '任务完结后副本保留天数',
+  assetPolicyInvalid: '请输入整数：总配额 1–1048576 MB，单文件 1–1024 MB，保留期 0–36500 天。',
+  assetStorageUsage: '受管空间用量', 'assetStorage.managedCount': '受管副本', 'assetStorage.referenceCount': '路径引用',
+  'assetStorage.pinnedCount': '已固定文件', 'assetStorage.reclaimableCount': '可回收副本', assetGc: '立即清理过期副本',
+  assetGcHint: '按当前已生效的策略清理，不删除已固定的副本或原文件。', assetGcResult: '已清理 {count} 份副本，释放 {size}。',
   configureFeishu: '配置飞书', settingsNavigation: '设置分类', settingsConfigurationSections: '配置分类',
   'section.models': '对话', 'section.workers': 'Worker 派工', 'section.feishu': '飞书', 'section.advanced': '高级', 'section.updates': '更新',
   updateCurrent: '运行版本与健康状态', updateRefreshStatus: '刷新状态', updateUnknown: '暂无',
@@ -215,7 +227,7 @@ export const configurationZh: Record<keyof typeof configurationEn, string> = {
   feishuReviewAndDisconnect: '检查解除绑定',
   workDirectory: '新 Assistant 会话的工作目录', workDirectoryHint: '填写宿主上已存在的绝对路径。不会改变已有会话的目录。',
   initialModels: '尚未保存对话模型时的初始值', initialModelsHint: '只对没有保存过对话模型设置的 Studio 数据库生效，不覆盖已经保存的角色模型。',
-  inheritance: '使用 DSH 默认值', stateDirectory: 'Studio 数据目录', stateDirectoryHint: '这里只保存 Studio 数据库。DSH 会话日志和工作目录另行存放。',
+  inheritance: '使用 DSH 默认值', stateDirectory: 'Studio 数据目录', stateDirectoryHint: '这里保存 Studio 数据库和受管文件副本。DSH 会话日志和工作目录另行存放。',
   directoryTarget: '新的绝对目录', directoryTargetHint: '目标必须尚不存在。上级目录必须已存在、不是符号链接，且不能由其他用户写入。',
   directoryMode: '如何初始化新目录', directoryChooseMode: '请选择初始化方式', directoryCopy: '复制当前 Studio 数据库',
   directoryEmpty: '使用空的 Studio 数据库', directoryCopyHint: '确认副本可用后才启用新目录；原目录保留为备份。',

@@ -18,6 +18,17 @@ export type StudioEvent = { kind: 'update'; scope: 'studio'; conversationId?: st
 
 export interface StudioSource { sessionId: string; eventSeq: number }
 export interface StudioArtifact { title: string; text: string; source: StudioSource }
+/** 只公开用户文件与可展示的状态；受管目录、数据库列和内部读取地址不出现在浏览器协议中。 */
+export interface StudioAssetSummary {
+  assetId: string; direction: 'input' | 'output'; storageMode: 'managed' | 'reference'; originChannel: 'web' | 'feishu' | 'workspace' | 'worktree'
+  filename: string; mimeType: string; sizeBytes: number; sourcePath: string | null; label: string | null
+  pinned: boolean; state: 'available' | 'source_changed' | 'source_missing' | 'expired'; safeInline: boolean
+}
+export interface StudioAssetStorageStats {
+  managedBytes: number; quotaBytes: number; managedCount: number; referenceCount: number; pinnedCount: number; expiredCount: number
+  reclaimableBytes: number; reclaimableCount: number
+}
+export interface StudioAssetGcResult { expiredCount: number; removedBlobs: number; freedBytes: number }
 export interface StudioQuote { messageId: string; text: string }
 export interface StudioMessage {
   id: string
@@ -36,10 +47,12 @@ export interface StudioMessage {
   error?: string
   source?: StudioSource
   artifacts?: StudioArtifact[]
+  assets?: StudioAssetSummary[]
   feishuDelivery?: 'pending' | 'sent' | 'unconfirmed'
 }
 
 export const WORKER_DELEGATE = 'studio_delegate_task'
+export const REGISTER_ARTIFACT = 'studio_register_artifact'
 export const CONSULT_ADVISOR = 'studio_consult_advisor'
 export const WORKER_READ = 'studio_read_task'
 export const FORWARD_PROJECT = 'studio_forward_to_project'
@@ -85,6 +98,8 @@ export interface StudioConsultation {
 }
 export interface StudioBlockedReason { obstacle: string; attemptedPaths: string[]; resumeConditions: string }
 export interface StudioTaskSummary {
+  inputs?: StudioAssetSummary[]
+  outputs?: StudioAssetSummary[]
   consultations?: StudioPage<StudioConsultation>
   routeId?: string | null
   model?: StudioModel | null
@@ -210,6 +225,7 @@ export interface StudioState {
   settings: StudioSettings
   feishu: FeishuState
   feishuReactionDegraded?: boolean
+  feishuMediaDegraded?: boolean
   /** Implicit IDs are self-identifying. This list covers adopted native Sessions without a Studio-allocated ID. */
   hiddenSessionIds?: string[]
 }
@@ -253,6 +269,7 @@ export interface StudioRecordEvent {
 }
 export interface StudioPage<T> { items: T[]; next?: number }
 export interface StudioSend {
+  assetIds?: string[]
   conversationId: string
   requestId: string
   text: string

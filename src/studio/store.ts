@@ -1,13 +1,16 @@
+import { studioAssetSummary, type StudioAssetManager } from './assets.ts'
+import { StudioError } from './pending.ts'
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { studioRecordRole, studioRecords, studioSession } from './domain.ts'
 import {
   ASSISTANT_CONVERSATION, SELF_UPDATE_PENDING_ID, GUARD_PENDING_PREFIX, GUARD_PENDING_TEXT_HINT, STUDIO_PAGE_SIZE, STUDIO_TEXT_LIMIT,
-  type StudioArtifact, type StudioForwardStatus, type StudioForwardSummary, type StudioMessage, type StudioModel, type StudioPage, type StudioPending,
+  type StudioAssetSummary, type StudioArtifact, type StudioForwardStatus, type StudioForwardSummary, type StudioMessage, type StudioModel, type StudioPage, type StudioPending,
   type StudioSend, type StudioSessionRecord, type StudioSettings, type StudioSource,
 } from './protocol.ts'
 
 export interface StudioFeishuInput {
+  assetIds?: string[]
   scope: string
   id: string
   sourceTimeMs: number
@@ -18,6 +21,7 @@ export interface StudioFeishuInput {
 }
 
 export interface StudioFeishuDelivery {
+  outputs?: StudioAssetSummary[]
   id: string
   kind: 'message' | 'pending' | 'pending-update'
   text?: string
@@ -338,10 +342,13 @@ function confirmationNotice(item: StudioPending): string {
 /** Conversations and their outbox share the caller's connection, but own their synchronous write transactions. */
 export class StudioStore {
   constructor(private readonly db: DatabaseSync, private readonly assertActive: () => void, private readonly unifiedSessions = false,
-    private readonly assertReadable = assertActive, private readonly changed?: () => void) {
+    private readonly assertReadable = assertActive, private readonly changed?: () => void, private readonly assets?: StudioAssetManager) {
     this.write(() => {
       if (!unifiedSessions) db.exec(STUDIO_SCHEMA)
       db.exec(SEGMENT_SCHEMA + FEISHU_AUX_SCHEMA)
+      if (assets) db.exec(`CREATE TABLE IF NOT EXISTS studio_delivered_asset (
+        message_id TEXT NOT NULL REFERENCES agent_studio_message(id), asset_id TEXT NOT NULL REFERENCES studio_asset(asset_id),
+        PRIMARY KEY (message_id, asset_id)) STRICT`)
     }, false)
   }
 
@@ -398,6 +405,18 @@ export class StudioStore {
     })
   }
 
+  private deliveredAssets(messageId: string): StudioAssetSummary[] {
+    if (!this.assets) return []
+    return this.db.prepare('SELECT asset_id FROM studio_delivered_asset WHERE message_id=? ORDER BY rowid').all(messageId)
+      .map(row => studioAssetSummary(this.assets!.get(String(row.asset_id))))
+  }
+
+  private view(row: MessageRow): StudioMessage {
+    const message = decodeMessage(row)
+    const assets = row.role === 'user' ? this.assets?.list({ messageId: row.id, direction: 'input' }).map(studioAssetSummary) : this.deliveredAssets(row.id)
+    return assets?.length ? { ...message, assets } : message
+  }
+
   /** Store a user message and any eligible outbound delivery as one operation. Retries cannot change either. */
   addUser(input: UserInput): { message: StudioMessage; created: boolean } {
     return this.write(() => {
@@ -421,12 +440,12 @@ export class StudioStore {
         if (duplicate.conversation_id !== conversationId) {
           throw new StudioStoreError('REQUEST_CONFLICT', 'Studio request ID already belongs to another conversation')
         }
-        return { message: decodeMessage(duplicate), created: false }
+        return { message: this.view(duplicate), created: false }
       }
 
       const createdAt = input.createdAt ?? Date.now()
       requireTime(createdAt, 'message timestamp')
-      if (!input.text.trim() || input.text.length > STUDIO_TEXT_LIMIT || !input.text.isWellFormed() || input.text.includes('\0')) {
+      if ((!input.text.trim() && !input.assetIds?.length) || input.text.length > STUDIO_TEXT_LIMIT || !input.text.isWellFormed() || input.text.includes('\0')) {
         throw new Error('Studio message must contain valid, non-blank text within the text limit')
       }
       if (feishu) {
@@ -451,10 +470,20 @@ export class StudioStore {
         .run(id, conversationId, channel, input.text, createdAt, parent?.topic_id ?? parent?.id ?? null, parent?.id ?? null,
           quote?.id ?? null, quote ? quoteSnippet(quote.text) : null, channel === 'gui' ? requestId : null,
           feishu?.scope ?? null, feishu?.id ?? null, feishu?.threadId ?? null, feishu ? binding!.generation : null)
+      if (input.assetIds?.length) {
+        if (!this.assets) throw new StudioError('STUDIO_ASSET_UNAVAILABLE', 'Asset storage is unavailable.', 503)
+        for (const id of new Set(input.assetIds)) {
+          const item = this.assets.get(id, { verify: true })
+          if (item.direction !== 'input' || item.state !== 'available' || item.originChannel !== (channel === 'gui' ? 'web' : 'feishu')) {
+            throw new StudioError('STUDIO_ASSET_BINDING', 'An attached asset is not an available input for this channel.', 409)
+          }
+        }
+        this.assets.bindToMessage(input.assetIds, id, conversationId, conversationId === ASSISTANT_CONVERSATION ? null : conversationId)
+      }
       if (channel === 'gui' && conversationId === ASSISTANT_CONVERSATION && binding && createdAt >= binding.cutover) {
         this.enqueue(binding.generation, 'message', id, null, parent?.id)
       }
-      return { message: decodeMessage(this.messageRow(id)!), created: true }
+      return { message: this.view(this.messageRow(id)!), created: true }
     })
   }
 
@@ -478,6 +507,9 @@ export class StudioStore {
         VALUES (?, ?, 'user', 'studio', ?, ?, 'queued')`).run(messageId, projectId, origin.text, now)
       this.db.prepare(`INSERT INTO studio_project_forward VALUES (?, ?, ?, ?, ?, ?, ?, 'registered', ?)`)
         .run(forwardId, ASSISTANT_CONVERSATION, originMessageId, origin.channel, projectId, epoch, messageId, now)
+      for (const asset of this.assets?.list({ messageId: originMessageId, direction: 'input' }) ?? []) {
+        this.assets!.copyInput(asset.assetId, projectId, projectId, messageId)
+      }
       const forward = this.forwardByOrigin(originMessageId)!
       this.forwardNoticeInTx(forward, 'accepted', `已受理登记到项目「${forward.projectName}」。追踪号：${forwardId}。结果会回到这里。`)
       return { forward, message: this.message(projectId, messageId)!, created: true }
@@ -496,12 +528,12 @@ export class StudioStore {
   forwardById(id: string) { return this.readForward('forward_id', id) }
 
   /** 仅镜像路由结果，与原入口回复和出箱认领共享原子提交。 */
-  forwardNoticeInTx(route: ForwardRoute, key: string, text: string, status?: StudioForwardStatus, skipFeishu = false): boolean {
+  forwardNoticeInTx(route: ForwardRoute, key: string, text: string, status?: StudioForwardStatus, skipFeishu = false, outputTaskId?: string): boolean {
     this.requirePendingTransaction()
     if (!this.db.prepare(`INSERT INTO studio_project_forward_notice VALUES (?, ?) ON CONFLICT DO NOTHING`).run(route.forwardId, key).changes) return false
     if (status !== undefined) this.db.prepare(`UPDATE studio_project_forward SET status = ? WHERE forward_id = ?
       AND status IN ('registered', 'running', 'delegated')`).run(status, route.forwardId)
-    this.addReplyInTx(route.originMessageId, text, undefined, undefined, false, { skipFeishu, forwardOrigin: true })
+    this.addReplyInTx(route.originMessageId, text, undefined, undefined, false, { skipFeishu, forwardOrigin: true }, outputTaskId)
     return true
   }
 
@@ -530,7 +562,7 @@ export class StudioStore {
   message(conversationId: string, id: string): StudioMessage | undefined {
     this.assertReadable()
     const row = this.messageRow(id, conversationId)
-    return row && decodeMessage(row)
+    return row && this.view(row)
   }
 
   /** Fetch the newest matching page below the exclusive sequence, then display that page oldest first. */
@@ -538,7 +570,7 @@ export class StudioStore {
     this.assertReadable()
     const rows = this.db.prepare(`${MESSAGES} WHERE m.conversation_id = ? AND m.topic_id IS ? ${before === undefined ? '' : 'AND m.sequence < ?'}
       ORDER BY m.sequence DESC LIMIT ?`).all(conversationId, topicId ?? null, ...(before === undefined ? [] : [before]), STUDIO_PAGE_SIZE + 1) as unknown as MessageRow[]
-    return page(rows, decodeMessage, row => row.sequence, true)
+    return page(rows, row => this.view(row), row => row.sequence, true)
   }
 
   /** 即使长轮次的原请求已经翻出最新页，也保留该时间线的工作态；不跨话题选择。 */
@@ -680,12 +712,12 @@ export class StudioStore {
   }
 
   /** Use the Studio input for addressing, not the Session that supplied the new native output. */
-  addReply(requestMessageId: string, text: string, source?: StudioSource, artifacts?: StudioArtifact[], projectReceipt = false): StudioMessage {
-    return this.write(() => this.addReplyInTx(requestMessageId, text, source, artifacts, projectReceipt))
+  addReply(requestMessageId: string, text: string, source?: StudioSource, artifacts?: StudioArtifact[], projectReceipt = false, outputTaskId?: string): StudioMessage {
+    return this.write(() => this.addReplyInTx(requestMessageId, text, source, artifacts, projectReceipt, undefined, outputTaskId))
   }
 
   private addReplyInTx(requestMessageId: string, text: string, source?: StudioSource, artifacts?: StudioArtifact[], projectReceipt = false,
-    delivery?: { skipFeishu: boolean; forwardOrigin: boolean }): StudioMessage {
+    delivery?: { skipFeishu: boolean; forwardOrigin: boolean }, outputTaskId?: string): StudioMessage {
     const request = this.messageRow(requestMessageId)
     if (request?.role !== 'user') throw new Error('Studio input message not found')
     if (source) {
@@ -703,6 +735,9 @@ export class StudioStore {
       source_session_id, source_event_seq, artifacts) VALUES (?, ?, ?, 'studio', ?, ?, ?, ?, ?, ?, ?)`)
       .run(id, request.conversation_id, assistant ? 'assistant' : 'leader', text, createdAt, request.topic_id, request.id,
         source?.sessionId ?? null, source?.eventSeq ?? null, artifacts === undefined ? null : JSON.stringify(artifacts))
+    if (outputTaskId && this.assets) this.db.prepare(`INSERT OR IGNORE INTO studio_delivered_asset
+      SELECT ?, a.asset_id FROM studio_asset a JOIN studio_task t USING(task_id) WHERE a.task_id=? AND t.status='delivered' AND a.direction='output'`)
+      .run(id, outputTaskId)
     const binding = (assistant || projectReceipt) && text.trim() ? this.binding() : undefined
     // 项目原对话不镜像；只有宿主生成的执行收据可以独立投递，不猜测原消息在飞书的坐标。
     if (!delivery?.skipFeishu && binding && createdAt >= binding.cutover) {
@@ -714,7 +749,7 @@ export class StudioStore {
         if (anchor) this.enqueue(binding.generation, 'message', id, null, request.id)
       } else if (request.feishu_generation === binding.generation) this.enqueue(binding.generation, 'message', id, null, request.id)
     }
-    return decodeMessage(this.messageRow(id)!)
+    return this.view(this.messageRow(id)!)
   }
 
   /** 在调用方事务内写入一条独立的 Assistant 主动通知，并按当前飞书绑定入队投递。 */
@@ -1076,7 +1111,8 @@ export class StudioStore {
         if (row.kind === 'message') {
           const message = this.messageRow(row.message_id!)!
           const text = message.quote_text === null ? message.text : `引用：${message.quote_text}\n\n${message.text}`
-          delivery = { id: row.id, kind: row.kind, text, channel: message.channel === 'gui' ? 'gui' : 'studio',
+          const outputs = this.deliveredAssets(message.id)
+          delivery = { id: row.id, kind: row.kind, text, ...(outputs.length > 0 && { outputs }), channel: message.channel === 'gui' ? 'gui' : 'studio',
             ...(row.parent_remote !== null && { parentId: row.parent_remote, ...(message.topic_id === null ? { inThread: false } : {}) }) }
         } else {
           const pending = decodePending(this.pendingRow(row.pending_id!)!)

@@ -14,6 +14,8 @@ export interface FeishuBinding { appId: string; botOpenId: string; ownerOpenId: 
 export type FeishuMode = 'disabled' | 'conversation'
 export type FeishuConfiguration = { mode: 'disabled' } | { mode: 'conversation'; binding: FeishuBinding }
 export type { WorkerModelDefaultsConfig, WorkerModelRouteConfig }
+export interface StudioAssetPolicy { quotaMb: number; maxFileMb: number; retentionDays: number }
+export const DEFAULT_ASSET_POLICY: Readonly<StudioAssetPolicy> = Object.freeze({ quotaMb: 2048, maxFileMb: 50, retentionDays: 30 })
 export const STUDIO_DB = 'managed-worker.sqlite'
 
 /** 仅由部署层登记；不属于 StudioConfiguration，也不允许通过保存请求覆盖。 */
@@ -25,6 +27,7 @@ export interface StudioSelfUpdateConfig {
 }
 
 export interface StudioConfiguration {
+  assetPolicy?: StudioAssetPolicy
   stateDir: string
   studioCwd: string
   assistantModel: StudioModel | null

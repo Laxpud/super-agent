@@ -1,6 +1,7 @@
 /** 任务账本以对话和生命周期筛选；宿主收据与原请求和交付正文分开展示。 */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ASSISTANT_CONVERSATION, isStudioTaskActive, type StudioCheckResult, type StudioConsultation, type StudioPage, type StudioTaskScope, type StudioTaskSummary } from '../studio/protocol.ts'
+import { AssetCard } from './assets.tsx'
 import { StudioApiError } from './api.ts'
 import { snippet } from './drafts.ts'
 import { createQuery, nextPage, useQuery, type StudioQuery } from './query.ts'
@@ -150,6 +151,12 @@ function TaskDetail({ taskId, close, updated, stopped, refresh }: {
       {task.blockedReason && <section className="as-warning"><h4>{t('taskStatus.blocked')}</h4><p>{task.blockedReason.obstacle}</p>
         <strong>{t('attemptedPaths')}</strong><ul>{task.blockedReason.attemptedPaths.map((path, i) => <li key={i}>{path}</li>)}</ul>
         <strong>{t('resumeConditions')}</strong><p>{task.blockedReason.resumeConditions}</p></section>}
+      {(['inputs', 'outputs'] as const).map(key => task[key] && <section key={key} className="as-fields as-task-section">
+        <h4>{t(`assetSection.${key}`)}</h4>
+        {task[key].length ? task[key].map(asset => <AssetCard key={asset.assetId} asset={asset} onPinned={receipt => {
+          query.reconcile(current => current && { ...current, [key]: current[key]?.map(item => item.assetId === receipt.assetId ? receipt : item) })
+        }} />) : <p className="as-muted">{t('assetNone')}</p>}
+      </section>)}
       <CheckReceipt value={task.checkResult} />
       {task.consultations && <section className="as-fields as-task-section"><h4>{t('consultations')}</h4><ConsultationList entries={task.consultations.items} />
         {task.consultations.next && <MoreConsultations conversationId={task.conversationId} taskId={taskId} before={task.consultations.next} />}</section>}

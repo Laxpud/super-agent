@@ -6,7 +6,7 @@ import { StudioApiError } from './api.ts'
 import { createQuery, useQuery, type QuerySnapshot } from './query.ts'
 import { FeishuSettings, type VerifiedFeishu } from './settings-feishu.tsx'
 import { ConfigurationFailure, SettingSelect, SettingText, SettingsConfirm, type ModelCatalog, type SettingsSection } from './settings-fields.tsx'
-import { absolute, AdvancedSettings, configurationProblem, normalizeConfiguration, WorkerSettings } from './settings-sections.tsx'
+import { absolute, AdvancedSettings, configurationProblem, normalizeConfiguration, StorageSettings, WorkerSettings } from './settings-sections.tsx'
 import { Button, QueryStatus, useStudio } from './ui.tsx'
 
 interface Draft { revision: string; value: StudioConfiguration }
@@ -19,7 +19,7 @@ const unknownOutcome = (error: unknown) => !(error instanceof StudioApiError) ||
   || error.kind === 'timeout' || error.kind === 'badResponse'
   || (error.status >= 500 && !['STUDIO_MODELS_UNCONFIRMED', 'STUDIO_CREDENTIAL_UNCONFIRMED'].includes(error.code ?? ''))
 const FIELD_LABELS = {
-  stateDir: 'stateDirectory', studioCwd: 'workDirectory', assistantModel: 'role.assistant', leaderModel: 'role.leader',
+  assetPolicy: 'assetPolicy', stateDir: 'stateDirectory', studioCwd: 'workDirectory', assistantModel: 'role.assistant', leaderModel: 'role.leader',
   advisorModel: 'advisorModel', guardModel: 'guardModel', workerModelRoutes: 'workerRoutes', workerModelDefaults: 'workerDefault', defaultWorkerPermission: 'workerPermission', feishu: 'feishuMode',
 } as const satisfies Record<keyof StudioConfiguration, string>
 
@@ -151,6 +151,8 @@ export function HostSettings({ section, select, models, reloadOptions, dirtyChan
           change={feishu => change({ feishu })} verify={evidence => setVerified(evidence ? { evidence, revision: snapshot.revision } : undefined)}
           transient={setTransient} reload={query.reload} disabled={lockFields} />
       </div>
+      {section === 'storage' && <StorageSettings key={snapshot.config.stateDir} value={value} change={change} disabled={lockFields}
+        gcLocked={busy || checking || modelsBusy || !!outcome} />}
       {(section === 'workers' || section === 'advanced') && <fieldset className="as-setting-panel as-fields" disabled={lockFields}>
         {section === 'workers' ? <WorkerSettings value={value} change={change} models={models.data} />
           : <AdvancedSettings value={value} change={change} models={models.data} />}
