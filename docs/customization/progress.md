@@ -1,5 +1,16 @@
 # 定制进展与下一步
 
+## 2026-12-08 · V2 阶段 B（双端文件材料输入与受管产物/GC）完成记录
+
+按 [V2 设计与实施计划](requirements/v2-plan.md) 完成阶段 B 的离线实现与验证（未操作真实 DSH profile，未推送远端）：
+
+- **B.1 受管资产账本、双模式存储与 GC：**新增 [assets.ts](../../src/studio/assets.ts)，在 [store.ts](../../src/managed-worker/store.ts) 通过 `studio_schema_extension`（`'stage-b-1'`）幂等增量创建 `studio_asset` 账本；坚持引用优先（`reference`）与按需快照（`managed`，同文件系统优先安全硬链接并做内容去重 CAS 校验），绝不删除或覆写工作区原文件；实现配额与过期 LRU GC（保护 Pin、活跃任务及保留期内未归档对象），并在设置目录切换（[configuration.ts](../../src/studio/configuration.ts) 等）时同步保留并迁移托管 blob。
+- **B.2 HTTP 资产通道与存储治理：**在 [http.ts](../../src/studio/http.ts) 与 [service.ts](../../src/studio/service.ts) 补齐同源鉴权的文件上传、本机路径引用登记、安全预览/下载（`X-Content-Type-Options: nosniff` + 文件描述符与路径防篡改校验，禁用可执行 MIME 内联）、Pin 切换、存储统计读取与手动/定时 GC 触发。
+- **B.3 飞书双端媒体收发与优雅降级：**在 [feishu-sdk.ts](../../src/studio/feishu-sdk.ts) 与 [feishu.ts](../../src/studio/feishu.ts) 实现飞书私聊入站图片、文件与富文本附件的流式限额拉取与自动落盘关联；出站按图片/文件/敏感/超限规则自动分类，合格媒体直传回执并绑定出箱，敏感或超限交付物降级为安全摘要与 Web 取回提示，并在缺少飞书媒体读写权限时按绑定优雅降级而不阻断对话。
+- **B.4 Worker 只读材料放行与产物登记：**扩展 [worker-guard.ts](../../src/managed-worker/worker-guard.ts)、[index.ts](../../src/managed-worker/index.ts)、[assistant.ts](../../src/managed-worker/assistant.ts) 与 [sessions.ts](../../src/studio/sessions.ts)，按本次执行绑定的 `taskId` 精确放行输入材料的只读访问（支持无工作区的纯附件任务），开放 `studio_register_artifact` 工具登记并验证工作区交付物，且将最终产出单次关联到对应交付消息与任务回执。
+- **B.5 Web 端附件交互与设置管理：**新增 [assets.tsx](../../src/studio-web/assets.tsx)，扩展 [conversation.tsx](../../src/studio-web/conversation.tsx)、[drafts.ts](../../src/studio-web/drafts.ts)、[tasks.tsx](../../src/studio-web/tasks.tsx)、[settings-sections.tsx](../../src/studio-web/settings-sections.tsx) 与 [settings-feishu.tsx](../../src/studio-web/settings-feishu.tsx)，支持对话输入栏拖拽、粘贴、选文件上传与附加本机路径引用，在消息流与任务详情支持预览、安全下载与 Pin，并在设置页新增「存储与产物」配置/统计/手动 GC 及飞书媒体权限状态提示。
+- **离线验证：**`tsc --noEmit` 通过；Vitest **78/78 个测试文件、1,628/1,628 项测试**全部通过（含新增 [studio-assets.spec.ts](../../tests/studio-assets.spec.ts)、[studio-feishu-media.spec.ts](../../tests/studio-feishu-media.spec.ts)、[studio-stage-b.spec.ts](../../tests/studio-stage-b.spec.ts)、[studio-stage-b-feishu.spec.ts](../../tests/studio-stage-b-feishu.spec.ts)、[studio-stage-b-worker.spec.ts](../../tests/studio-stage-b-worker.spec.ts) 以及 [docs.spec.ts](../../tests/docs.spec.ts) 6/6、[class-docs.spec.ts](../../tests/class-docs.spec.ts) 1/1）；`tsdown` 3 组目标构建成功（上游验证基线）；离线隔离 Host smoke（[studio-runtime.smoke.mjs](../../tests/fixtures/studio-runtime.smoke.mjs)，DSH `0.2.2-rc.5`）**15/15 项通过**（上游验证基线）。阶段 C–D 待按计划依次推进。
+
 ## 2026-12-08 · V2 阶段 A（精细模型调度、Advisor 与止损）完成记录
 
 按 [V2 设计与实施计划](requirements/v2-plan.md) 完成阶段 A 的离线实现与验证（未操作真实 DSH profile，未推送远端）：

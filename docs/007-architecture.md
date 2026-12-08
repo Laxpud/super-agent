@@ -403,6 +403,7 @@ Approval drains existing work; the Linux controller holds a `flock` on the owner
 | `src/studio/protocol.ts` | Browser-safe conversation, task, project, pending-item and Session record contracts, with active and historical tool wire names |
 | `src/studio/source.ts` | Allocates native Studio Session IDs and marks exact owner input separately from supplemental context |
 | `src/studio/store.ts` | The shared timeline, model CAS, pending decisions and Feishu outbox; transaction-aware pending operations join a task transition without opening a nested transaction |
+| `src/studio/assets.ts` | Manages the Stage B SQLite asset ledger (`reference` metadata and `managed` content-addressed blobs), path and symlink verification, safe content descriptors, and quota/retention GC |
 | `src/studio/domain.ts` | Read-only projections of projects, task results and versioned check receipts, human blockers, and current or historical Session records |
 | `src/studio/sessions.ts` | Runs isolated role turns, binds one-use write consent to dispatch, answers guard interceptions without replay, and delivers results with native source coordinates |
 | `src/studio/owner-text.ts` | Recognizes bounded owner text queries, confirmation decisions, explicit task clearance and scoped stop or redirect commands |
@@ -432,6 +433,7 @@ Approval drains existing work; the Linux controller holds a `flock` on the owner
 | `src/studio-web/studio.tsx`, `conversation.tsx` | Sidebar navigation, Assistant and project timelines, inline pending cards, topics, quotes and result provenance |
 | `src/studio-web/events.ts` | Reads authenticated Studio SSE updates and activity hints, reconnecting independently of snapshot polling |
 | `src/studio-web/markdown.tsx` | Renders AI messages and artifacts as React elements with HTTP(S) links, literal HTML and copyable fenced code |
+| `src/studio-web/assets.tsx` | Renders timeline and task asset cards with on-demand text/image blob previews, safe binary downloads, and pinning |
 | `src/studio-web/tasks.tsx` | Unified task ledger by status scope and conversation, cursor paging, literal Host check receipts, direct stop and links to the read-only source or pending queue |
 | `src/studio-web/projects.tsx` | Project creation, archive navigation, epoch-checked management and Leader changes, and the project archive editor that becomes read only when archived |
 | `src/studio-web/preferences.tsx` | Global and project preferences, explicit creation, version-checked editing and confirmed forgetting |
@@ -518,6 +520,11 @@ Approval drains existing work; the Linux controller holds a `flock` on the owner
 | `tests/studio-v1-host.spec.ts` | Settings round trips and legacy projection, Worker model routing and failure classification, and the live Worker tool guard with workspace-write recorded |
 | `tests/studio-phase3-flows.spec.ts` | Populated V0/V1 to V2 migrations, exact owner forwarding and deduplicated replies, Feishu intake recovery, project epoch revocation, per-task stop, and scoped dynamic context in a real SQLite ledger |
 | `tests/studio-stage-a.spec.ts` | Stage A incremental SQLite migration, failure-streak stop-loss and strategy-change unlock, zero-tool Advisor isolation with bounded UTF-8 excerpts, and consultation HTTP reads |
+| `tests/studio-assets.spec.ts` | Stage B SQLite asset ledger (`stage-b-1`), content-addressed deduplicated storage, reference verification, task isolation, quota/retention GC, and safe delivery descriptors |
+| `tests/studio-feishu-media.spec.ts` | Feishu outbound media/summary classification, bounded streaming resource downloads, image/file uploads, and graceful permission degradation |
+| `tests/studio-stage-b.spec.ts` | Stage B policy validation, authenticated HTTP asset upload/reference/preview/download/pin/GC endpoints, and Feishu outbox artifact linkage |
+| `tests/studio-stage-b-feishu.spec.ts` | End-to-end Feishu inbound image/file/post intake into managed storage and outbound task artifact delivery or summary fallback |
+| `tests/studio-stage-b-worker.spec.ts` | Stage B Worker read-only material grants, `studio_register_artifact` workspace validation, single-receipt output linking, and zero-workspace attachment tasks |
 | `tests/studio-service.spec.ts`, `studio-feishu.spec.ts` | Shared conversation intake, page-scoped pending decisions, task blocker clearance, Card 2.0 size and reply receipts with offline network fixtures |
 | `tests/studio-feishu-message.spec.ts` | Feishu Card 2.0 local Markdown link sanitization and cross-card Markdown table splitting with repeated headers within the byte budget |
 | `tests/studio-markdown.spec.tsx` | Studio Markdown structure, copy feedback, literal HTML and local or unsafe link handling |
