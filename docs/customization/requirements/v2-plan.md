@@ -1,6 +1,6 @@
 # Agent Studio V2 设计与分阶段实施计划
 
-> **更新日期：** 2026-12-08　｜　**定位：** Agent Studio V2（日常增效与智能守卫）的详细架构设计、已拍板边界、分阶段实施路径与验收标准。　｜　**状态：** 阶段 A–B 已完成离线实现与验证，阶段 C–D 待实施（前置基线见 [V1 规格与验收](v1-scope.md)、[V1.1 设计计划](cross-channel-ux-and-hardening.md) 与 [终态蓝图](roadmap-and-blueprint.md)）。
+> **更新日期：** 2026-12-08　｜　**定位：** Agent Studio V2（日常增效与智能守卫）的详细架构设计、已拍板边界、分阶段实施路径与验收标准。　｜　**状态：** 阶段 A–C 已完成离线实现与验证，阶段 D 待实施（前置基线见 [V1 规格与验收](v1-scope.md)、[V1.1 设计计划](cross-channel-ux-and-hardening.md) 与 [终态蓝图](roadmap-and-blueprint.md)）。
 
 ## 1. 背景与目标
 
@@ -175,8 +175,8 @@ V1 与 V1.1 已经跑通了「Web + 飞书统一入口、本地工作区真实�
    - Guard 必须输出强校验 JSON 裁决：`{ decision: 'approve' | 'escalate' | 'deny', riskLevel: 'low' | 'medium' | 'high', summary: string, reason: string, authorizedByQuote?: string }`。解析失败、超时或模型不可用时一律**安全降级为 `escalate`**（转双端人工确认卡，绝不静默放行）。
    - **`approve`（代批放行）**：
      - 宿主为该**精确动作指纹 + 当前 `authorizationVersion`**签发一次性放行票据（单次消费，动作参数或授权版本一变立刻失效，绝不永久放宽整个 Worker 会话沙箱）。
-     - 若该动作属于 `read-only` 任务的合意修改或需要跨工作区/外部命令沙箱放宽，宿主在 `tools/execute` 层仅对该单次已签发动作注入受控提权参数或经宿主受控执行器放行，事后立即恢复原限制并完整计入 `worker-evidence.ts` 宿主收据（变更文件与命令输出同样留证）。
-     - **阶段 C 启动前必做技术核验**：实测当前运行宿主 DSH `0.2.2-rc.x` 的原生 `tools/execute` 对修改 `exec.arguments.sandbox_permissions` 及 `read-only` 会话内单次放宽沙箱的实际生效机制；若原生 `read-only` 沙箱在内核层拒绝单次参数提权，则采用预案——为受管 Worker 保留细粒度按调用授权模式（底层以任务级宿主拦截为默认门禁，未获第 1 层直通或 Guard/人工单次签发一律在 `tools/execute` 拦断），确保既遵守安全不降级、又能真实落地 `read-only` 按原话升级与工作区外单次放行。
+     - 若该动作属于 `read-only` 任务的合意修改或需要单次沙箱提权，在模型裁决 `approve` 后由 Worker 发起携带 `sandbox_permissions` 的全新单次调用，经 `tools/execute` 核验后由该 Worker 专属的原生 `approval/request` 应答器在精确调用栈内原子消费一次性票据（`allowed-once`），会话常驻沙箱保持不放宽（`read-only -> workspace-write -> read-only`），并完整计入 `worker-evidence.ts` 宿主收据（变更文件与命令输出同样留证）。
+     - **DSH `0.2.2-rc.5` 已实测机制与透明边界**：实测确认 DSH `0.2.2-rc.5` 会在进入工具钩子前冻结 `exec.arguments`，因此单次提权不能在钩子内改写参数，而是通过 Worker 自身发起带 `sandbox_permissions` 的全新调用 + Worker 专属 `approval/request` 应答器消费精确一次性票据（`allowed-once`）完成，绝不放宽常驻沙箱；同时由于 DSH `0.2.2-rc.5` 原生沙箱仅限制写入而不隔离进程读取，可静证路径范围的字面文件操作（`rm` / `cp` / `mv`）、有界 Python 与经校验的 `git commit` 在获用户授权时可由语义 Guard 自动代批放行，而无法在静态层排除对第 3 层受保护凭据间接读取的不透明任意 shell 脚本或管道命令，则透明 fail-closed 转人工确认（并在确认卡附上 Guard 风险摘要）。
    - **`escalate`（升级人工确认）**：
      - 挂起任务（`waiting_approval`），通过既有双端确认卡管道推送 Web 内嵌卡 + 飞书交互卡片，卡片内附上 Guard 的动作摘要与风险说明；用户点批准后签发该单次动作许可并继续，拒绝则记录为人工拒绝。
    - **`deny`（明确拒绝）**：
@@ -239,7 +239,7 @@ V1 与 V1.1 已经跑通了「Web + 飞书统一入口、本地工作区真实�
 1. **模块新增与改造边界**（实施时同步更新 [docs/007-architecture.md](../../007-architecture.md) 模块与测试索引表）：
    - **阶段 A**：扩展 `src/managed-worker/text-worker-model-policy.ts`、`src/managed-worker/assistant.ts`、`src/managed-worker/store.ts`、`src/studio/settings-*.ts`、`src/studio-web/settings.tsx`；新增 `src/managed-worker/advisor.ts` 与 `src/managed-worker/stop-loss.ts`。
    - **阶段 B**：新增 `src/studio/assets.ts`（受管资产存储、哈希去重与 GC）；扩展 `src/studio/http.ts`、`src/studio/feishu-sdk.ts`、`src/studio/feishu.ts`、`src/managed-worker/worker-guard.ts`、`src/studio-web/conversation.tsx`、`src/studio-web/tasks.tsx`。
-   - **阶段 C**：新增 `src/managed-worker/semantic-guard.ts`（权威上下文构造、只读补查、模型裁决与复核状态机）；扩展 `src/managed-worker/index.ts`、`src/managed-worker/worker-guard.ts`、`src/managed-worker/store.ts`、`src/studio-web/conversation.tsx`、`src/studio-web/settings.tsx`。
+   - **阶段 C**：新增 `src/managed-worker/semantic-guard.ts`（权威上下文构造、只读补查、模型裁决、审计与复核状态机）、`src/managed-worker/guard-runtime.ts`（三层分类派发桥与 Worker 专属单次原生审批应答）与 `src/studio-web/guard-audits.tsx`（审计条目呈现）；扩展 `src/managed-worker/index.ts`、`src/managed-worker/worker-guard.ts`、`src/managed-worker/store.ts`、`src/studio/store.ts`、`src/studio/domain.ts`、`src/studio/feishu.ts`、`src/studio-web/conversation.tsx`、`src/studio-web/tasks.tsx`、`src/studio-web/pending.tsx`、`src/studio-web/settings.tsx` 等。
    - **阶段 D**：新增 `src/managed-worker/workspace-concurrency.ts`（Git `worktree` 管理、可切换合并策略、非 Git 排他写锁与基线哈希守卫）；扩展 `src/managed-worker/assistant.ts`、`src/managed-worker/index.ts`、`src/studio/settings-*.ts`。
 2. **数据库与配置平滑升级**
    - 所有新增 SQLite 表（`studio_advisor_consultation`、`studio_asset`、`studio_guard_audit`、`studio_workspace_lock`）与列均通过版本化幂等迁移在启动时自动补齐，不破坏 V1 / V1.1 历史数据。
@@ -266,8 +266,8 @@ V1 与 V1.1 已经跑通了「Web + 飞书统一入口、本地工作区真实�
 | **阶段 B** | Web + 飞书双端材料输入 | Web 上传与本机路径引用均可绑定任务；飞书入站图片/文件自动落盘绑定；不可读或敏感路径明确拒绝并诚实回报；材料仅对获准任务的 Worker 只读可见，跨任务隔离。 | 已通过（离线） |
 | **阶段 B** | 受管产物双模式与 GC | 工作区产物默认 `reference` 零复制登记且 Studio 永不删原文件，原文件变更/缺失如实标示；跨端上传/临时目录/显式快照走 `managed` 内容去重且遵守单文件上限；配额/过期 GC 仅清理未 Pin 副本并保留元数据。 | 已通过（离线） |
 | **阶段 B** | 飞书产物回传与降级 | 合格图片与中小文件正常回传飞书；超限或敏感文件仅发摘要与 Web 取回入口；缺飞书资源读写权限时优雅降级不阻断对话。 | 已通过（离线） |
-| **阶段 C** | 语义 Guard 三层漏斗与代批 | 第 1 层确定性直通零模型调用；第 3 层硬红线（控制面/凭据、自举更新、已中止/撤销）永不放行；第 2 层覆盖工作区内高影响命令、工作区外路径、提权命令与符合用户原话修改意图的 `read-only` 升级，签发绑定指纹的单次许可；Worker 自述注入无法骗过 Guard。 | 待实施 |
-| **阶段 C** | 折叠提示、降级与纠错复核 | Guard 自动放行在 Web 展示极简折叠提示并在任务收据/审计表留痕；模型异常/超时安全降级为人工确认卡；`deny` 后仅在提供新证据/缩小范围/指出矛盾时允许有限次复核，达到设置上限后禁止继续复核。 | 待实施 |
+| **阶段 C** | 语义 Guard 三层漏斗与代批 | 第 1 层确定性直通零模型调用；第 3 层硬红线（控制面/凭据、自举更新、已中止/撤销）永不放行；第 2 层覆盖工作区内高影响命令、工作区外路径、提权命令与符合用户原话修改意图的 `read-only` 升级，签发绑定指纹的单次许可；Worker 自述注入无法骗过 Guard。 | 已通过（离线） |
+| **阶段 C** | 折叠提示、降级与纠错复核 | Guard 自动放行在 Web 展示极简折叠提示并在任务收据/审计表留痕；模型异常/超时安全降级为人工确认卡；`deny` 后仅在提供新证据/缩小范围/指出矛盾时允许有限次复核，达到设置上限后禁止继续复核。 | 已通过（离线） |
 | **阶段 D** | Git 并发 `worktree` 与合并切换 | 同仓库并发写任务自动隔离于独立 `worktree` + 分支，产物经受管快照保留不因清理丢失；默认自动快进/安全合并生效，冲突或目标分支脏文件重叠时中止合并保留分支并报告；设置切为 `keep-branch` 后保留分支与补丁不改主分支。 | 待实施 |
 | **阶段 D** | 非 Git 目录串行锁与基线保护 | 同非 Git 目录并发写任务串行排队不互相踩踏；任务期间用户手工改动目标文件时，Worker 写入前校验基线哈希并中止覆盖、清晰报告冲突。 | 待实施 |
 

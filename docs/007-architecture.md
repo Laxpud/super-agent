@@ -366,6 +366,8 @@ Approval drains existing work; the Linux controller holds a `flock` on the owner
 | `src/managed-worker/advisor.ts` | Runs a single-turn, zero-tool read-only Advisor session with bounded UTF-8 workspace excerpts and persists structured consultation records per conversation and task |
 | `src/managed-worker/workspace.ts` | Canonicalizes workspace bindings, rechecks directory identity, validates lexical and physical target containment, and lists direct entries without traversing external links |
 | `src/managed-worker/worker-guard.ts` | Enforces execution authority, permission-tier allowlists, native sandbox policy, and a restricted shell grammar; reports structured refusals with stable action fingerprints |
+| `src/managed-worker/semantic-guard.ts` | Builds authoritative Guard evidence, runs bounded read-only workspace inspections, validates flat JSON verdicts, manages the `stage-c-1` audit ledger and one-time tickets, and enforces bounded correction reviews |
+| `src/managed-worker/guard-runtime.ts` | Bridges Layer 2 proposals between Guard evaluation, bounded correction review locks, and Worker-scoped one-time native approval dispatch without altering standing sandbox policies |
 | `src/managed-worker/worker-evidence.ts` | Collects bounded, redacted file mutation and shell receipts from native tool results for one execution; computes check status without interpreting Worker prose |
 | `src/managed-worker/stop-loss.ts` | Computes failure and strategy hashes, merges check receipts across attempts, and atomically records failure streaks and blocked-task resume conditions from host evidence alone |
 | `src/managed-worker/text-worker-model-policy.ts` | Validates stable model route IDs and role defaults, accepts legacy model input aliases, and confirms the selected model before dispatch |
@@ -435,6 +437,7 @@ Approval drains existing work; the Linux controller holds a `flock` on the owner
 | `src/studio-web/markdown.tsx` | Renders AI messages and artifacts as React elements with HTTP(S) links, literal HTML and copyable fenced code |
 | `src/studio-web/assets.tsx` | Renders timeline and task asset cards with on-demand text/image blob previews, safe binary downloads, and pinning |
 | `src/studio-web/tasks.tsx` | Unified task ledger by status scope and conversation, cursor paging, literal Host check receipts, direct stop and links to the read-only source or pending queue |
+| `src/studio-web/guard-audits.tsx` | Renders chronological plain-text Semantic Guard audit entries with decision/risk pills, target summaries, reasons and owner authorization quotes for timeline strips and task details |
 | `src/studio-web/projects.tsx` | Project creation, archive navigation, epoch-checked management and Leader changes, and the project archive editor that becomes read only when archived |
 | `src/studio-web/preferences.tsx` | Global and project preferences, explicit creation, version-checked editing and confirmed forgetting |
 | `src/studio-web/records.tsx`, `pending.tsx` | Read-only current and historical Session records, shared confirmation actions and task blocker clearance |
@@ -525,6 +528,10 @@ Approval drains existing work; the Linux controller holds a `flock` on the owner
 | `tests/studio-stage-b.spec.ts` | Stage B policy validation, authenticated HTTP asset upload/reference/preview/download/pin/GC endpoints, and Feishu outbox artifact linkage |
 | `tests/studio-stage-b-feishu.spec.ts` | End-to-end Feishu inbound image/file/post intake into managed storage and outbound task artifact delivery or summary fallback |
 | `tests/studio-stage-b-worker.spec.ts` | Stage B Worker read-only material grants, `studio_register_artifact` workspace validation, single-receipt output linking, and zero-workspace attachment tasks |
+| `tests/studio-semantic-guard.spec.ts` | Stage C `stage-c-1` audit schema, evidence isolation, bounded read-only inspection, strict verdict parsing, one-time dispatch/native tickets, and bounded correction review limits |
+| `tests/studio-stage-c-settings.spec.ts` | Stage C Guard configuration defaults and legacy absence, validation of `guardMode`, `guardModel` and `guardMaxReviews`, and live catalog verification |
+| `tests/studio-stage-c-projections.spec.ts` | Stage C `guard_summary` pending column, explicit `agent_studio_delivery_task` linkage, Web timeline and task audit projections, and Feishu risk/footer rendering |
+| `tests/studio-stage-c.spec.ts` | End-to-end Stage C three-layer funnel: Layer 1 fast-allow, Layer 3 hard denials, Layer 2 semantic approvals with native one-time tickets, opaque-shell fail-closed escalation, and bounded correction reviews |
 | `tests/studio-service.spec.ts`, `studio-feishu.spec.ts` | Shared conversation intake, page-scoped pending decisions, task blocker clearance, Card 2.0 size and reply receipts with offline network fixtures |
 | `tests/studio-feishu-message.spec.ts` | Feishu Card 2.0 local Markdown link sanitization and cross-card Markdown table splitting with repeated headers within the byte budget |
 | `tests/studio-markdown.spec.tsx` | Studio Markdown structure, copy feedback, literal HTML and local or unsafe link handling |
