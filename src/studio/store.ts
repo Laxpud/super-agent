@@ -2,11 +2,11 @@ import { studioAssetSummary, type StudioAssetManager } from './assets.ts'
 import { StudioError } from './pending.ts'
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { studioRecordRole, studioRecords, studioSession } from './domain.ts'
+import { studioGuardAudits, studioRecordRole, studioRecords, studioSession } from './domain.ts'
 import {
   ASSISTANT_CONVERSATION, SELF_UPDATE_PENDING_ID, GUARD_PENDING_PREFIX, GUARD_PENDING_TEXT_HINT, STUDIO_PAGE_SIZE, STUDIO_TEXT_LIMIT,
-  type StudioAssetSummary, type StudioArtifact, type StudioForwardStatus, type StudioForwardSummary, type StudioMessage, type StudioModel, type StudioPage, type StudioPending,
-  type StudioSend, type StudioSessionRecord, type StudioSettings, type StudioSource,
+  type StudioAssetSummary, type StudioArtifact, type StudioForwardStatus, type StudioForwardSummary, type StudioGuardAuditSummary,
+  type StudioMessage, type StudioModel, type StudioPage, type StudioPending, type StudioSend, type StudioSessionRecord, type StudioSettings, type StudioSource,
 } from './protocol.ts'
 
 export interface StudioFeishuInput {
@@ -20,8 +20,12 @@ export interface StudioFeishuInput {
   threadId?: string
 }
 
+/** recordSessionId 由读取端根据任务关联补齐，不作为待办写入。 */
+export type StudioPendingInput = Omit<StudioPending, 'recordSessionId'>
+
 export interface StudioFeishuDelivery {
   outputs?: StudioAssetSummary[]
+  guardApprovals?: StudioGuardAuditSummary[]
   id: string
   kind: 'message' | 'pending' | 'pending-update'
   text?: string
@@ -121,7 +125,8 @@ export const STUDIO_SCHEMA = `
     state TEXT NOT NULL CHECK (state IN ('pending', 'resolved', 'expired')),
     created_at INTEGER NOT NULL,
     answer TEXT,
-    answered_by TEXT CHECK (answered_by IN ('gui', 'feishu'))
+    answered_by TEXT CHECK (answered_by IN ('gui', 'feishu')),
+    guard_summary TEXT
   ) STRICT;
   CREATE INDEX IF NOT EXISTS agent_studio_pending_page ON agent_studio_pending((state = 'pending'), sequence);
   CREATE INDEX IF NOT EXISTS agent_studio_pending_room ON agent_studio_pending(conversation_id, sequence);
@@ -224,6 +229,7 @@ interface MessageRow {
   resolved_session_id: string | null
   resolved_event_seq: number | null
   artifacts: string | null
+  output_task_id: string | null
   feishu_delivery: DeliveryState | null
   feishu_generation: number | null
 }
@@ -239,6 +245,7 @@ interface PendingRow {
   requester: string
   title: string
   detail: string
+  guard_summary: string | null
   options: string
   accepts_text: number
   mobile: StudioPending['mobile']
@@ -270,13 +277,14 @@ interface DeliveryRow {
 interface CandidateRow extends DeliveryRow { parent_remote: string | null; card_remote: string | null }
 
 // Count topic descendants, not links from automatic responses on the main timeline.
-const MESSAGES = `SELECT m.*, COALESCE(m.source_session_id, seg.source_session_id) AS resolved_session_id,
+const MESSAGES = `SELECT m.*, link.output_task_id, COALESCE(m.source_session_id, seg.source_session_id) AS resolved_session_id,
   COALESCE(m.source_event_seq, seg.source_event_seq) AS resolved_event_seq,
   (SELECT COUNT(*) FROM agent_studio_message child WHERE child.conversation_id = m.conversation_id AND child.topic_id = m.id) AS reply_count,
   (SELECT state FROM agent_studio_feishu_outbox WHERE message_id = m.id) AS feishu_delivery
-  FROM agent_studio_message m LEFT JOIN agent_studio_reply_segment seg ON seg.message_id = m.id`
+  FROM agent_studio_message m LEFT JOIN agent_studio_reply_segment seg ON seg.message_id = m.id
+    LEFT JOIN agent_studio_delivery_task link ON link.message_id = m.id`
 
-function decodeMessage(row: MessageRow): StudioMessage {
+function decodeMessage(row: MessageRow, guardApprovals?: StudioGuardAuditSummary[]): StudioMessage {
   const delivery = row.feishu_delivery
   return {
     id: row.id, sequence: row.sequence, conversationId: row.conversation_id, role: row.role, channel: row.channel,
@@ -290,6 +298,7 @@ function decodeMessage(row: MessageRow): StudioMessage {
       source: { sessionId: row.resolved_session_id, eventSeq: row.resolved_event_seq },
     }),
     ...(row.artifacts !== null && { artifacts: JSON.parse(row.artifacts) as StudioArtifact[] }),
+    ...(guardApprovals?.length ? { guardApprovals } : {}),
     ...(delivery !== null && { feishuDelivery: delivery === 'queued' || delivery === 'claimed' ? 'pending' : delivery }),
   }
 }
@@ -299,6 +308,7 @@ function decodePending(row: PendingRow): StudioPending {
     id: row.id, kind: row.kind, conversationId: row.conversation_id, requester: row.requester,
     title: row.title, detail: row.detail, options: JSON.parse(row.options) as string[], acceptsText: row.accepts_text === 1,
     mobile: row.mobile, state: row.state, createdAt: row.created_at,
+    ...(row.guard_summary ? { guardSummary: row.guard_summary } : {}),
     ...(row.topic_id !== null && { topicId: row.topic_id }), ...(row.message_id !== null && { messageId: row.message_id }),
     ...(row.task_id !== null && { taskId: row.task_id }), ...(row.answer !== null && { answer: row.answer }),
     ...(row.answered_by && { answeredBy: row.answered_by }),
@@ -346,6 +356,12 @@ export class StudioStore {
     this.write(() => {
       if (!unifiedSessions) db.exec(STUDIO_SCHEMA)
       db.exec(SEGMENT_SCHEMA + FEISHU_AUX_SCHEMA)
+      // 单独保存交付关联，保持已发布消息的原始列不变；没有明确任务来源的旧消息不建立关联。
+      db.exec(`CREATE TABLE IF NOT EXISTS agent_studio_delivery_task (
+        message_id TEXT PRIMARY KEY REFERENCES agent_studio_message(id), output_task_id TEXT NOT NULL) STRICT`)
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('agent_studio_pending') WHERE name = 'guard_summary'").get()) {
+        db.exec('ALTER TABLE agent_studio_pending ADD COLUMN guard_summary TEXT')
+      }
       if (assets) db.exec(`CREATE TABLE IF NOT EXISTS studio_delivered_asset (
         message_id TEXT NOT NULL REFERENCES agent_studio_message(id), asset_id TEXT NOT NULL REFERENCES studio_asset(asset_id),
         PRIMARY KEY (message_id, asset_id)) STRICT`)
@@ -411,8 +427,18 @@ export class StudioStore {
       .map(row => studioAssetSummary(this.assets!.get(String(row.asset_id))))
   }
 
-  private view(row: MessageRow): StudioMessage {
-    const message = decodeMessage(row)
+  taskGuardApprovals(taskId: string): StudioGuardAuditSummary[] {
+    this.assertReadable()
+    return studioGuardAudits(this.db, [taskId], true).get(taskId) ?? []
+  }
+
+  private approvals(row: MessageRow, byTask?: ReadonlyMap<string, StudioGuardAuditSummary[]>): StudioGuardAuditSummary[] {
+    if (!row.output_task_id) return []
+    return byTask ? byTask.get(row.output_task_id) ?? [] : this.taskGuardApprovals(row.output_task_id)
+  }
+
+  private view(row: MessageRow, byTask?: ReadonlyMap<string, StudioGuardAuditSummary[]>): StudioMessage {
+    const message = decodeMessage(row, this.approvals(row, byTask))
     const assets = row.role === 'user' ? this.assets?.list({ messageId: row.id, direction: 'input' }).map(studioAssetSummary) : this.deliveredAssets(row.id)
     return assets?.length ? { ...message, assets } : message
   }
@@ -570,7 +596,9 @@ export class StudioStore {
     this.assertReadable()
     const rows = this.db.prepare(`${MESSAGES} WHERE m.conversation_id = ? AND m.topic_id IS ? ${before === undefined ? '' : 'AND m.sequence < ?'}
       ORDER BY m.sequence DESC LIMIT ?`).all(conversationId, topicId ?? null, ...(before === undefined ? [] : [before]), STUDIO_PAGE_SIZE + 1) as unknown as MessageRow[]
-    return page(rows, row => this.view(row), row => row.sequence, true)
+    const taskIds = rows.slice(0, STUDIO_PAGE_SIZE).flatMap(row => row.output_task_id ? [row.output_task_id] : [])
+    const approvals = studioGuardAudits(this.db, taskIds, true)
+    return page(rows, row => this.view(row, approvals), row => row.sequence, true)
   }
 
   /** 即使长轮次的原请求已经翻出最新页，也保留该时间线的工作态；不跨话题选择。 */
@@ -725,7 +753,7 @@ export class StudioStore {
       const duplicate = this.messageBySource(source)
       if (duplicate) {
         if (duplicate.role === 'user' || duplicate.reply_to !== request.id) throw new Error('Studio reply source already belongs to another message')
-        return decodeMessage(duplicate)
+        return decodeMessage(duplicate, this.approvals(duplicate))
       }
     }
     const id = randomUUID()
@@ -735,6 +763,7 @@ export class StudioStore {
       source_session_id, source_event_seq, artifacts) VALUES (?, ?, ?, 'studio', ?, ?, ?, ?, ?, ?, ?)`)
       .run(id, request.conversation_id, assistant ? 'assistant' : 'leader', text, createdAt, request.topic_id, request.id,
         source?.sessionId ?? null, source?.eventSeq ?? null, artifacts === undefined ? null : JSON.stringify(artifacts))
+    if (outputTaskId) this.db.prepare('INSERT INTO agent_studio_delivery_task (message_id, output_task_id) VALUES (?, ?)').run(id, outputTaskId)
     if (outputTaskId && this.assets) this.db.prepare(`INSERT OR IGNORE INTO studio_delivered_asset
       SELECT ?, a.asset_id FROM studio_asset a JOIN studio_task t USING(task_id) WHERE a.task_id=? AND t.status='delivered' AND a.direction='output'`)
       .run(id, outputTaskId)
@@ -829,8 +858,10 @@ export class StudioStore {
     return page(rows, decodeSession, row => row.sequence)
   }
 
-  /** Persist each pending item once, including items from conversations whose timeline is not mirrored. */
-  addPending(item: StudioPending): StudioPending { return this.write(() => this.addPendingInTx(item)) }
+  /** 同一待办重复创建时返回原记录，包括已保存的 Guard 风险说明。 */
+  createPending(item: StudioPendingInput): StudioPending { return this.write(() => this.addPendingInTx(item)) }
+
+  addPending(item: StudioPending): StudioPending { return this.createPending(item) }
 
   /** 加入调用方的事务，使 Web 待办、会话通知与飞书出箱共享提交点；守卫应在调用前独立提交撤权。 */
   addPendingInTx(item: StudioPending): StudioPending {
@@ -844,9 +875,9 @@ export class StudioStore {
     }
     requireTime(item.createdAt, 'pending item timestamp')
     this.db.prepare(`INSERT INTO agent_studio_pending (id, kind, conversation_id, topic_id, message_id, task_id, requester,
-      title, detail, options, accepts_text, mobile, state, created_at, answer, answered_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      title, detail, guard_summary, options, accepts_text, mobile, state, created_at, answer, answered_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(item.id, item.kind, item.conversationId, item.topicId ?? null, item.messageId ?? null, item.taskId ?? null, item.requester,
-        item.title, item.detail, JSON.stringify(item.options), Number(item.acceptsText), item.mobile, item.state, item.createdAt,
+        item.title, item.detail, item.guardSummary || null, JSON.stringify(item.options), Number(item.acceptsText), item.mobile, item.state, item.createdAt,
         item.answer ?? null, item.answeredBy ?? null)
     if (item.kind === 'confirmation' && item.messageId) {
       const request = this.messageRow(item.messageId, item.conversationId)
@@ -1057,7 +1088,7 @@ export class StudioStore {
   findMessageByFeishuRemoteId(remoteId: string, scope?: string): StudioMessage | undefined {
     this.assertReadable()
     const binding = this.binding(scope), row = binding && this.feishuMessageRow(binding.generation, remoteId)
-    return row && decodeMessage(row)
+    return row && decodeMessage(row, this.approvals(row))
   }
 
   feishuMessage(scope: string, remoteId: string): StudioMessage | undefined {
@@ -1068,7 +1099,7 @@ export class StudioStore {
     this.assertReadable()
     const binding = this.binding(scope)
     const root = binding && this.threadRoot(binding.generation, threadId)
-    return root && decodeMessage(root)
+    return root && decodeMessage(root, this.approvals(root))
   }
 
   feishuQuestion(scope: string, remoteId: string): StudioPending | undefined {
@@ -1111,8 +1142,9 @@ export class StudioStore {
         if (row.kind === 'message') {
           const message = this.messageRow(row.message_id!)!
           const text = message.quote_text === null ? message.text : `引用：${message.quote_text}\n\n${message.text}`
-          const outputs = this.deliveredAssets(message.id)
-          delivery = { id: row.id, kind: row.kind, text, ...(outputs.length > 0 && { outputs }), channel: message.channel === 'gui' ? 'gui' : 'studio',
+          const outputs = this.deliveredAssets(message.id), guardApprovals = this.approvals(message)
+          delivery = { id: row.id, kind: row.kind, text, ...(outputs.length > 0 && { outputs }), ...(guardApprovals.length ? { guardApprovals } : {}),
+            channel: message.channel === 'gui' ? 'gui' : 'studio',
             ...(row.parent_remote !== null && { parentId: row.parent_remote, ...(message.topic_id === null ? { inThread: false } : {}) }) }
         } else {
           const pending = decodePending(this.pendingRow(row.pending_id!)!)

@@ -27,11 +27,13 @@ const ownModel = ({ provider, model, reasoningEffort }: StudioModel): StudioMode
   ...(reasoningEffort ? { reasoningEffort } : {}) })
 
 /** Project every supported option explicitly; internal references and unknown profile properties never cross HTTP. */
-export function studioConfiguration(config: StudioHostConfig & Pick<StudioConfiguration, 'assetPolicy'>): StudioConfiguration {
+export function studioConfiguration(config: StudioHostConfig & Pick<StudioConfiguration, 'assetPolicy' | 'guardMode' | 'guardMaxReviews'>): StudioConfiguration {
   const binding = config.feishuConversation
   const summary = binding && { appId: binding.appId, botOpenId: binding.botOpenId, ownerOpenId: binding.ownerOpenId, chatId: binding.chatId }
   return { stateDir: config.stateDir, studioCwd: config.studioCwd,
     ...(config.assetPolicy && { assetPolicy: { ...config.assetPolicy } }),
+    ...(config.guardMode !== undefined && { guardMode: config.guardMode }),
+    ...(config.guardMaxReviews !== undefined && { guardMaxReviews: config.guardMaxReviews }),
     assistantModel: config.assistantModel ? ownModel(config.assistantModel) : null,
     leaderModel: config.leaderModel ? ownModel(config.leaderModel) : null,
     ...(config.advisorModel && { advisorModel: ownModel(config.advisorModel) }), ...(config.guardModel && { guardModel: ownModel(config.guardModel) }),
@@ -56,7 +58,8 @@ const retired = ['textWorkerRoutes', 'textWorkerDefaults', 'textWorkerBounds', '
 function candidate(raw: Raw, base: StudioConfiguration, next: StudioConfiguration, credentialId: string, directory?: StudioDirectorySwitch): Raw {
   const result = { ...raw }
   for (const key of retired) delete result[key]
-  for (const field of ['stateDir', 'studioCwd', 'assistantModel', 'leaderModel', 'advisorModel', 'guardModel', 'workerModelRoutes', 'workerModelDefaults', 'defaultWorkerPermission', 'assetPolicy'] as const) {
+  for (const field of ['stateDir', 'studioCwd', 'assistantModel', 'leaderModel', 'advisorModel', 'guardModel', 'guardMode', 'guardMaxReviews',
+    'workerModelRoutes', 'workerModelDefaults', 'defaultWorkerPermission', 'assetPolicy'] as const) {
     if (!isDeepStrictEqual(next[field], base[field]) || (!Object.hasOwn(raw, field) && field.startsWith('workerModel'))) result[field] = next[field]
   }
   if (!Object.hasOwn(raw, 'defaultWorkerPermission')) result.defaultWorkerPermission = next.defaultWorkerPermission
@@ -86,6 +89,8 @@ async function verifyChanges(ctx: Context, base: StudioConfiguration, next: Stud
   for (const key of ['assistantModel', 'leaderModel', 'advisorModel', 'guardModel'] as const) {
     if (next[key] && !isDeepStrictEqual(next[key], base[key])) previous.delete(fingerprint(next[key]))
   }
+  // 从纯人工模式启用语义审查后，会实际使用已存模型；即使三元组未变，也要重新确认可用性。
+  if (base.guardMode === 'off' && next.guardMode === 'semantic' && next.guardModel) previous.delete(fingerprint(next.guardModel))
   for (const route of next.workerModelRoutes) {
     const prior = base.workerModelRoutes.find(entry => entry.id === route.id)
     const newlyDefault = Object.entries(next.workerModelDefaults).some(([key, id]) => id === route.id && base.workerModelDefaults[key as keyof typeof base.workerModelDefaults] !== id)
@@ -169,7 +174,7 @@ export class StudioConfigurationControl {
     edits.add(root)
     let nextCredential = this.initial.studioFeishuCredentialId ?? ''
     const oldBinding = feishuBinding(this.#base.feishu)
-    // 旧浏览器不认识新角色槽位；省略意味着保留，显式 null 才清除。
+    // 旧客户端可能省略 Guard 策略、模型槽位等可选字段。省略时保留现值，模型只有显式传 null 才清除。
     const config = { ...this.#base, ...input.config }
     if (!input.routingVersion) {
       const base = this.#base

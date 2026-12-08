@@ -76,9 +76,29 @@ export class StudioAdvisor {
     await confirmStudioModel(this.ctx, model, signal)
     check()
     const files = fields.workspaceFiles?.map(name => advisorExcerpt(root!, name, this.store.protectedRoots))
+    const advice = await this.isolatedTurn({ model, projectId: owner.projectId, systemPrompt: prompt,
+      userPrompt: JSON.stringify({ question: fields.question, contextSummary: fields.contextSummary, files }), signal, current: owner.current }, true)
+    if (!/结论[\s\S]+备选方案[\s\S]+风险点[\s\S]+建议下一步[\s\S]+/u.test(advice.text)) {
+      throw new StudioError('ADVISOR_INCOMPLETE', 'The Advisor did not provide the four required advice sections.')
+    }
+    await this.ctx.sessionPersistence.flush()
+    check()
+    const record: StudioConsultation = { consultationId: randomUUID(), conversationId, projectId: owner.projectId, taskId: fields.taskId ?? null,
+      requesterRole: owner.role, requesterSessionId: owner.sessionId, advisorSessionId: advice.id, model, question: fields.question, adviceText: advice.text, createdAt: Date.now() }
+    this.store.saveConsultation(record)
+    return advice.text
+  }
+
+  /** Guard 与 Advisor 共用零工具专家角色的准入、消息核验与销毁协议；每次使用全新会话，不共享任何模型历史。 */
+  async isolatedTurn(input: { model: StudioModel; projectId: string | null; systemPrompt: string; userPrompt: string;
+    signal: AbortSignal; current(): boolean }, confirmed = false): Promise<{ id: string; text: string }> {
+    const { signal, model } = input
+    if (!confirmed) await confirmStudioModel(this.ctx, model, signal)
+    const check = () => { signal.throwIfAborted(); if (!input.current()) throw new Error('Stale isolated model invocation.') }
+    check()
     const id = newStudioSessionId()
     // 先写角色再创建原生会话，避免 Assistant 空工具预设在创建事件中被当作所有者注册工具。
-    this.store.registerSession(id, 'advisor', null, owner.projectId)
+    this.store.registerSession(id, 'advisor', null, input.projectId)
     const handle = await this.ctx.agents.withoutInitiator(() => createStudioSession(this.ctx, id, ASSISTANT_PRESET, { cwd: this.cwd, model }, signal))
     const { agent } = handle
     let advice: string
@@ -88,10 +108,10 @@ export class StudioAdvisor {
       if (!sandbox()) throw new StudioError('STUDIO_SANDBOX_MISMATCH', 'Advisor requires the native read-only sandbox.')
       agent.ctx.tools.restrict({ allow: [] })
       agent.ctx.systemPrompt.suppressRuntimeContext()
-      agent.ctx.systemPrompt.section({ name: 'agent-studio-advisor', order: 10, complete: true, interpolate: false, text: prompt })
+      agent.ctx.systemPrompt.section({ name: 'agent-studio-advisor', order: 10, complete: true, interpolate: false, text: input.systemPrompt })
       const message = freezeMessage<UserMessage>({ id: MessageId(`studio-advice:${id}`), role: 'user', source: { kind: 'agent-studio', form: 'relay' },
-        content: [{ type: 'text', text: JSON.stringify({ question: fields.question, contextSummary: fields.contextSummary, files }) }] })
-      const lease: Lease = { message, current: () => !signal.aborted && owner.current() && sandbox() }
+        content: [{ type: 'text', text: input.userPrompt }] })
+      const lease: Lease = { message, current: () => !signal.aborted && input.current() && sandbox() }
       const done = Promise.withResolvers<string>()
       let answer = ''
       const remove = this.ctx.on('session/event', (session, e) => {
@@ -112,14 +132,7 @@ export class StudioAdvisor {
       try { if (agent.status === 'running') agent.cancel({ kind: 'hook', reason: 'Advisor consultation ended.' }) }
       finally { await handle.dispose() }
     }
-    if (!/结论[\s\S]+备选方案[\s\S]+风险点[\s\S]+建议下一步[\s\S]+/u.test(advice)) {
-      throw new StudioError('ADVISOR_INCOMPLETE', 'The Advisor did not provide the four required advice sections.')
-    }
-    await this.ctx.sessionPersistence.flush()
     check()
-    const record: StudioConsultation = { consultationId: randomUUID(), conversationId, projectId: owner.projectId, taskId: fields.taskId ?? null,
-      requesterRole: owner.role, requesterSessionId: owner.sessionId, advisorSessionId: id, model, question: fields.question, adviceText: advice, createdAt: Date.now() }
-    this.store.saveConsultation(record)
-    return advice
+    return { id, text: advice }
   }
 }

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { backup, DatabaseSync, type SQLOutputValue } from 'node:sqlite'
 import { studioActiveTasks, studioConsultations, studioArtifacts, studioBlockingItems, studioDeliverySummary, studioHiddenIds, studioPendingRecord, studioProject, studioProjects,
   studioSession, studioTask, studioTasks, studioTaskStatusLabel } from '../studio/domain.ts'
@@ -18,7 +19,9 @@ import { MemoryStore } from './memory-store.ts'
 import { ProjectArchiveStore } from './project-archive-store.ts'
 import { ProjectStore } from './project-store.ts'
 import { CURRENT_STUDIO_VERSION, unlinkIfPresent, V1_TABLES, V2_TABLES, validateForeignKeys, validateStudioDatabase } from './sqlite-state.ts'
-import type { WorkerGuardDenial } from './worker-guard.ts'
+import { StudioGuardAuditStore, buildGuardEvidenceBundle } from './semantic-guard.ts'
+import { readRouteControl } from '../studio/owner-text.ts'
+import type { SemanticProposal, WorkerGuardDenial } from './worker-guard.ts'
 import { canonicalizeWorkspaceRoot, protectedHostRoots } from './workspace.ts'
 
 const SCHEMA = `
@@ -363,10 +366,12 @@ export class ManagedWorkerStore {
   readonly #runId = randomUUID()
   #closed = false
   onStudioChange?: () => void
+  readonly auditStore: StudioGuardAuditStore
   readonly assets: StudioAssetManager
   readonly studio: StudioStore
   readonly projects: ProjectStore
   readonly protectedRoots: readonly string[]
+  readonly guardProtectedRoots: readonly string[]
   readonly memory: MemoryStore
   readonly projectArchive: ProjectArchiveStore
   readonly recoveredTasks: number
@@ -383,6 +388,9 @@ export class ManagedWorkerStore {
     // 宿主传入专用 stateDir；独立账本调用没有该配置，只保护数据库和伴随文件。
     const assetState = stateDir ?? `${dbPath}.state`
     this.protectedRoots = protectedHostRoots(stateDir ?? dbPath, [assetState, ...sidecars, ...hostRoots])
+    this.guardProtectedRoots = protectedHostRoots(stateDir ?? dbPath, [...this.protectedRoots,
+      ...['.gnupg','.kube','.netrc','.git-credentials','.npmrc','.pypirc','.docker/config.json','.config/gh','.config/gcloud'].map(p => join(homedir(), p)),
+      ...(process.env.DSH_PROFILE_DIR ? [process.env.DSH_PROFILE_DIR] : [])])
     this.#db = new DatabaseSync(dbPath)
     const db = this.#db
     try {
@@ -415,6 +423,7 @@ export class ManagedWorkerStore {
       const access = { db, write: <T>(fn: () => T) => this.write(fn), assertActive: () => this.assertActive(),
         expireTaskConfirmationsInTx: (taskId: string) => this.studio.expireTaskConfirmationsInTx(taskId),
         interruptProjectInTx: (projectId: string, epoch: number) => this.studio.interruptProjectInTx(projectId, epoch) }
+      this.auditStore = new StudioGuardAuditStore(db)
       this.assets = new StudioAssetManager({ db, stateDir: assetState, protectedRoots: () => this.protectedRoots, policy })
       this.studio = new StudioStore(db, access.assertActive, true, () => this.assertReadable(), () => this.onStudioChange?.(), this.assets)
       this.projects = new ProjectStore(access, this.protectedRoots)
@@ -851,15 +860,59 @@ export class ManagedWorkerStore {
     })
   }
 
+  /** 由派工的原生消息 ID 反查经过认证的入口原文；项目转发只接受已登记且正文相同的原始用户消息。 */
+  guardEvidence(execution: StudioExecution, proposedCall: SemanticProposal) {
+    if (!this.executionCurrent(execution)) throw new StudioError('STUDIO_EXECUTION_INACTIVE', 'Stale Guard execution.')
+    const t = this.task(execution.taskId)!, room = t.conversationId
+    const messageId = t.sourceMessageId?.startsWith(STUDIO_OWNER_PREFIX) ? t.sourceMessageId.slice(STUDIO_OWNER_PREFIX.length) : null
+    const source = messageId && this.studio.message(room, messageId)
+    const route = source && source.channel === 'studio' ? this.studio.forwardByProjectMessage(source.id) : undefined
+    const owner = route?.projectId === t.projectId && route ? this.studio.message(route.originConversationId, route.originMessageId) : source
+    const ownerRequestText = source && source.role === 'user' && owner && owner.role === 'user' && owner.channel !== 'studio'
+      && source.text === t.requestText && owner.text === source.text ? owner.text : ''
+    const ownerSupplements = this.#db.prepare(`SELECT m.id, m.conversation_id AS conversationId, m.role,
+      CASE WHEN m.channel = 'studio' THEN o.channel ELSE m.channel END AS channel, m.text, m.created_at AS createdAt
+      FROM agent_studio_message m LEFT JOIN studio_project_forward f ON f.project_message_id = m.id AND f.project_id = m.conversation_id
+      LEFT JOIN agent_studio_message o ON o.id = f.origin_message_id AND o.role = 'user' AND o.text = m.text
+      WHERE m.conversation_id = ? AND m.role = 'user' AND m.created_at > ? AND (m.channel IN ('gui','feishu') OR o.channel IN ('gui','feishu'))
+      ORDER BY m.sequence`).all(room, t.createdAt) as unknown as Pick<StudioMessage, 'id' | 'conversationId' | 'role' | 'channel' | 'text' | 'createdAt'>[]
+    const decisions = this.#db.prepare(`SELECT answer FROM agent_studio_pending WHERE task_id = ? AND state = 'resolved'
+      AND answered_by IN ('gui','feishu') ORDER BY sequence`).all(t.taskId)
+    const ownerRevocations = [...ownerSupplements.filter(m => readRouteControl(m.text) || /(?:撤销|禁止|不得|不要|不允许|\brevoke\b|\bdo not\b|\bdon't\b|\bno longer\b)/iu.test(m.text)).map(m => m.text),
+      ...decisions.map(r => `Recorded owner authorization decision: ${String(r.answer)}`)]
+      .map(text => ({ taskId: t.taskId, authorizationVersion: t.authorizationVersion, text }))
+    return buildGuardEvidenceBundle({ task: { ...t, messageId, executionEpoch: execution.executionEpoch }, proposedCall,
+      ownerRequestText, ownerSupplements, ownerRevocations, activePreferences: this.memory.forPrompt(t.projectId, -1).items })
+  }
+
+  /** 只记录这次拒绝；未到止损阈值的执行仍可改走安全路径或复核，不建立权限卡或改变任务版本。 */
+  recordSemanticDenial(execution: StudioExecution, fingerprint: string, receipt?: StudioCheckResult): boolean {
+    return this.write(() => {
+      if (!this.executionCurrent(execution)) return false
+      const task = this.task(execution.taskId)!, now = studioNow()
+      const reason = recordFailure(this.#db, task, execution.executionEpoch, { signature: `guard:${fingerprint}`, summary: 'Semantic Guard denied the proposed action.' }, receipt)
+      // 同一执行的第二次拒绝不能再把第一次已保存的文件变更当作新进展，否则会无限重置止损计数。
+      const merged = mergeReceipts(task.checkResult, receipt)
+      if (merged) this.#db.prepare('UPDATE studio_task SET check_result = ?, updated_at = ? WHERE task_id = ?').run(JSON.stringify(merged), now, task.taskId)
+      if (!reason) return false
+      this.#db.prepare(`UPDATE studio_task SET status = 'blocked', authorization_version = authorization_version + 1,
+        updated_at = ? WHERE task_id = ?`).run(now, task.taskId)
+      this.#db.prepare("UPDATE studio_task_execution SET ended_at = ?, outcome = 'blocked' WHERE task_id = ? AND execution_epoch = ?").run(now, task.taskId, execution.executionEpoch)
+      this.#notifyForwardTaskInTx(task.taskId)
+      return true
+    })
+  }
+
   /** 先原子撤权并结束执行；通知事务失败或达到待办上限时，已经提交的撤权不会回滚。 */
   recordGuardInterception(execution: StudioExecution, denial: WorkerGuardDenial, fingerprint: string, actionSummary: string,
-    source?: GuardInterceptionSource, checkResult?: StudioCheckResult): { recorded: boolean; pendingId?: string } {
+    source?: GuardInterceptionSource, checkResult?: StudioCheckResult, guardSummary?: string): { recorded: boolean; pendingId?: string } {
     if (denial.needsOwnerDecision !== true) return { recorded: false }
     const db = this.#db, version = execution.authorizationVersion + 1
     const revoked = this.write(() => {
       if (!this.executionCurrent(execution)) return false
       const task = this.task(execution.taskId)!, at = studioNow()
-      const reason = recordFailure(db, task, execution.executionEpoch, { signature: `guard:${fingerprint}`, summary: `${denial.code}: ${actionSummary}` }, checkResult)
+      // Guard 转人工（包括超时）不是 Worker 再次犯错；不能让旧拒绝计数吞掉本次确认卡。
+      const reason = guardSummary ? undefined : recordFailure(db, task, execution.executionEpoch, { signature: `guard:${fingerprint}`, summary: `${denial.code}: ${actionSummary}` }, checkResult)
       const receipt = mergeReceipts(task.checkResult, checkResult)
       const changed = db.prepare(`UPDATE studio_task SET status = ?, authorization_version = ?, updated_at = ?,
         result_summary = coalesce(?, result_summary), check_result = coalesce(?, check_result)
@@ -892,7 +945,7 @@ export class ManagedWorkerStore {
       const topicId = user?.topicId ?? user?.id
       this.studio.addPendingInTx({ id, kind: 'confirmation', taskId: task.taskId, conversationId,
         ...(user?.role === 'user' && (!source?.topicId || source.topicId === topicId) && { messageId: user.id, ...(topicId && { topicId }) }),
-        requester: 'Agent Studio', title: `Worker 操作已拦截（${denial.code}）`,
+        ...(guardSummary && { guardSummary }), requester: 'Agent Studio', title: `Worker 操作已拦截（${denial.code}）`,
         detail: `原因：${denial.reason}\n动作：${actionSummary.slice(0, 240).toWellFormed()}\n旧执行已撤权。解除等待不会重放该动作；如需继续，请另发合规范围的新请求。`,
         options: [...GUARD_PENDING_CHOICES], acceptsText: false, mobile: 'card', state: 'pending', createdAt: Date.now() })
       this.#notifyForwardTaskInTx(task.taskId, true)

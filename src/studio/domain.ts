@@ -2,7 +2,7 @@
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { z } from 'zod'
 import { ASSISTANT_CONVERSATION, isStudioInternalSession, STUDIO_ACTIVE_TASK_STATUSES, STUDIO_PAGE_SIZE, STUDIO_TEXT_LIMIT, type StudioArtifact, type StudioConsultation, type StudioCheckResult, type StudioPage,
-  type StudioPending, type StudioProjectSummary, type StudioRecordRole, type StudioSessionRecord, type StudioTaskScope, type StudioTaskStatus, type StudioTaskSummary } from './protocol.ts'
+  type StudioGuardAuditSummary, type StudioPending, type StudioProjectSummary, type StudioRecordRole, type StudioSessionRecord, type StudioTaskScope, type StudioTaskStatus, type StudioTaskSummary } from './protocol.ts'
 
 const at = (value: unknown) => typeof value === 'string' ? Date.parse(value) || 0 : 0
 const nullable = (value: unknown) => typeof value === 'string' ? value : null
@@ -177,17 +177,48 @@ function taskRow(row: Row): StudioTaskSummary {
     createdAt: at(row.created_at), updatedAt: at(row.updated_at), ...(source ? { source } : {}) }
 }
 
+/** 按本页任务一次读取公开收据字段；旧宿主未安装 Guard 表时，读投影不创建表，也不补造空收据。 */
+export function studioGuardAudits(db: DatabaseSync, taskIds: readonly string[], approvalsOnly = false): Map<string, StudioGuardAuditSummary[]> {
+  const byTask = new Map<string, StudioGuardAuditSummary[]>()
+  if (!taskIds.length || !db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'studio_guard_audit'").get()) return byTask
+  const rows = db.prepare(`SELECT audit_id, task_id, tool_name, target_summary, requested_mode, decision, risk_level, summary, reason,
+    authorized_by_quote, is_review, review_attempt, created_at FROM studio_guard_audit WHERE task_id IN (SELECT value FROM json_each(?))
+    ${approvalsOnly ? "AND decision = 'approve'" : ''} ORDER BY created_at ASC, rowid ASC`).iterate(JSON.stringify(taskIds))
+  for (const row of rows) {
+    const taskId = String(row.task_id), items = byTask.get(taskId) ?? []
+    items.push({ auditId: String(row.audit_id), taskId, toolName: String(row.tool_name), targetSummary: String(row.target_summary),
+      requestedMode: nullable(row.requested_mode), decision: row.decision as StudioGuardAuditSummary['decision'],
+      riskLevel: row.risk_level as StudioGuardAuditSummary['riskLevel'], summary: String(row.summary), reason: String(row.reason),
+      authorizedByQuote: nullable(row.authorized_by_quote), isReview: row.is_review === 1, reviewAttempt: Number(row.review_attempt), createdAt: Number(row.created_at) })
+    byTask.set(taskId, items)
+  }
+  return byTask
+}
+
+function attachTaskAudits(db: DatabaseSync, tasks: StudioTaskSummary[]): void {
+  const byTask = studioGuardAudits(db, tasks.map(task => task.taskId))
+  for (const task of tasks) {
+    const audits = byTask.get(task.taskId)
+    if (audits) task.guardAudits = audits
+  }
+}
+
 export function studioTask(db: DatabaseSync, id: string): StudioTaskSummary | undefined {
   const row = db.prepare(`${TASK_SELECT} WHERE t.task_id = ?`).get(id)
-  return row && taskRow(row)
+  if (!row) return
+  const task = taskRow(row)
+  attachTaskAudits(db, [task])
+  return task
 }
 
 const activeStatuses = `(${STUDIO_ACTIVE_TASK_STATUSES.map(status => `'${status}'`).join(', ')})`
 export function studioTasks(db: DatabaseSync, room?: string, before?: number, scope: StudioTaskScope = 'all', status?: StudioTaskStatus): StudioPage<StudioTaskSummary> {
   const scoped = scope === 'all' ? '' : `AND t.status ${scope === 'terminal' ? 'NOT ' : ''}IN ${activeStatuses}`
-  return page(db.prepare(`${TASK_SELECT} WHERE (? = 0 OR t.project_id IS ?) AND (? IS NULL OR t.rowid < ?)
+  const result = page(db.prepare(`${TASK_SELECT} WHERE (? = 0 OR t.project_id IS ?) AND (? IS NULL OR t.rowid < ?)
     AND (? IS NULL OR t.status = ?) ${scoped} ORDER BY t.rowid DESC LIMIT ${STUDIO_PAGE_SIZE + 1}`)
     .all(Number(room !== undefined), room === ASSISTANT_CONVERSATION ? null : room ?? null, before ?? null, before ?? null, status ?? null, status ?? null), taskRow)
+  attachTaskAudits(db, result.items)
+  return result
 }
 
 export const studioTaskStatusLabel: Record<StudioTaskStatus, string> = {

@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { DRAFT_DELEGATE, DRAFT_READ, STUDIO_API, STUDIO_EVENTS, STUDIO_HEADER, WORKER_DELEGATE, WORKER_READ, type StudioMessage, type StudioOp, type StudioPending, type StudioSessionRecord,
   type StudioState } from '../src/studio/protocol.ts'
-import { STUDIO_TASK_STATUSES, type StudioAssetSummary, type StudioAssetStorageStats, type StudioPreference, type StudioProjectArchive, type StudioProjectSummary, type StudioTaskSummary } from '../src/studio/protocol.ts'
+import { STUDIO_TASK_STATUSES, type StudioAssetSummary, type StudioAssetStorageStats, type StudioGuardAuditSummary, type StudioPreference, type StudioProjectArchive, type StudioProjectSummary, type StudioTaskSummary } from '../src/studio/protocol.ts'
 import type { ConfigurationSnapshot } from '../src/studio/settings-protocol.ts'
 import { apply } from '../src/studio-web/index.tsx'
 import { STUDIO_WEB_BUILD_ID } from '../src/studio-web/api.ts'
@@ -368,6 +368,62 @@ it('places pending cards once at their anchors or above the composer and refresh
   await click(count().closest('button')!)
   expect(node(`[data-pending-id="${confirmation.id}"]`).textContent).toContain('Project A')
   expect(node('[data-pending-id="self-update"]').textContent).toContain('Assistant')
+})
+
+it('keeps approvals collapsed below their message and shows every Guard decision in the task audit trail', async () => {
+  const approve: StudioGuardAuditSummary = { auditId: 'approved', taskId: 'task-1', toolName: 'edit', targetSummary: 'reports/draft.md',
+    requestedMode: null, decision: 'approve', riskLevel: 'low', summary: 'Update the draft', reason: 'The edit matches the named file.',
+    authorizedByQuote: 'Update <draft> only.', isReview: true, reviewAttempt: 1, createdAt: at }
+  const other: StudioGuardAuditSummary = { ...approve, auditId: 'second', toolName: 'read', targetSummary: '/materials/notes.md',
+    summary: 'Read the notes', reason: 'The owner named this file.', authorizedByQuote: null, isReview: false, reviewAttempt: 0 }
+  const guardAudits: StudioGuardAuditSummary[] = [
+    { ...other, auditId: 'denied', decision: 'deny', riskLevel: 'high', targetSummary: 'reports/', reason: 'The request covers only one file.' },
+    approve, other, { ...other, auditId: 'escalated', decision: 'escalate', riskLevel: 'medium', reason: 'The destination is unclear.' },
+  ]
+  const task: StudioTaskSummary = { taskId: approve.taskId, title: 'Prepare report', requestText: 'Update the draft.', status: 'delivered',
+    projectId: null, projectName: null, conversationId: 'assistant', workerSessionId: null, sourceSessionId: null, sourceMessageId: null,
+    assigneeBotId: null, requesterBotId: null, workspacePath: '/work', permission: 'workspace-write', authorizationVersion: 1,
+    resultSummary: null, checkResult: null, externalJob: null, artifacts: [], createdAt: at, updatedAt: at }
+  server(({ op }) => op === 'task' ? { ...task, guardAudits } : op === 'tasks' ? { items: [task] } : op === 'timeline' ? { items: [
+    message('ordinary', 'No decisions', { guardApprovals: [] }), message('report', 'Updated.', { role: 'assistant', guardApprovals: [approve, other] }),
+  ] } : undefined)
+  const panel = await render(slots().main)
+  expect(node('[data-message-id="ordinary"]', panel).querySelector('details')).toBeNull()
+  const disclosure = node<HTMLDetailsElement>('[data-message-id="report"] .as-bubble-wrap + details', panel), summary = node('summary', disclosure)
+  expect(disclosure.open).toBe(false); expect(summary.textContent).toBe('Guard auto-approved 2 actions')
+  await click(summary); expect(disclosure.open).toBe(true)
+  const actions = [...disclosure.querySelectorAll('li')]
+  expect(actions.map(action => node('code', action).textContent)).toEqual([approve.toolName, other.toolName])
+  expect(node('blockquote', actions[0]).textContent).toBe(approve.authorizedByQuote)
+  expect(actions[1]!.querySelector('blockquote')).toBeNull()
+  for (const text of [approve.targetSummary, en['guardRisk.low'], approve.summary, approve.reason, t('guardReviewAttempt', { count: 1 })]) {
+    expect(actions[0]!.textContent).toContain(text)
+  }
+  expect(node<HTMLTimeElement>('time', actions[0]).dateTime).toBe(new Date(at).toISOString())
+  await click(summary); expect(disclosure.open).toBe(false)
+  await click(en.tasks, panel); await click(node('.as-task-row', panel))
+  const trail = [...node('.as-task-detail', panel).querySelectorAll('section')].find(section => section.querySelector('h4')?.textContent === en.guardAudits)!
+  const rows = [...trail.querySelectorAll('li')]; expect(rows).toHaveLength(guardAudits.length)
+  for (const [index, entry] of guardAudits.entries()) {
+    for (const text of [en[`guardDecision.${entry.decision}`], en[`guardRisk.${entry.riskLevel}`], entry.toolName, entry.targetSummary, entry.reason]) {
+      expect(rows[index]!.textContent).toContain(text)
+    }
+    expect(rows[index]!.textContent!.includes(t('guardReviewAttempt', { count: 1 }))).toBe(entry.isReview)
+    expect(rows[index]!.querySelector('blockquote')?.textContent ?? null).toBe(entry.authorizedByQuote)
+  }
+})
+
+it('shows the Guard risk summary before answering either the inline confirmation or the standalone card', async () => {
+  const item = { ...confirmation, conversationId: 'assistant', guardSummary: 'The target lies outside the named workspace.' }
+  server(({ op }) => op === 'timeline' ? { items: [message(item.id, 'Notice', { role: 'assistant' })], pending: [item] }
+    : op === 'pending' ? { items: [item] } : undefined)
+  const panel = await render(slots().main)
+  for (const location of ['.as-bubble', '.as-detail']) {
+    if (location === '.as-detail') await click(en.pending, panel)
+    const card = node(`${location} [data-pending-id="${item.id}"]`, panel), box = node('.as-warning', card)
+    expect(box.textContent).toContain(en.guardRiskSummary); expect(box.textContent).toContain(item.guardSummary)
+    expect(box.compareDocumentPosition(button('Approve', card)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  }
 })
 
 it.each(['notice', 'source'] as const)('retains a resolved self-update confirmation at its %s anchor with the decision channel', async anchor => {
@@ -820,7 +876,7 @@ it('preserves model edits on a revision conflict, rebases explicitly, and sends 
 
   const tabs = node('.as-settings-nav')
   expect(Array.from(tabs.querySelectorAll('button'), item => item.textContent)).toEqual([
-    en['section.models'], en['section.workers'], en['section.feishu'], en['section.storage'], en['section.advanced'],
+    en['section.models'], en['section.workers'], en['section.security'], en['section.feishu'], en['section.storage'], en['section.advanced'],
   ])
   await click(en['section.workers'], tabs)
   const fields = Array.from(node('.as-config-view:not([hidden])').querySelectorAll<HTMLSelectElement>(':scope > fieldset select'))
@@ -1065,14 +1121,51 @@ it('edits route metadata, task defaults and independent role models in one revis
   const group = (legend: string) => [...form.querySelectorAll('fieldset')].find(el => el.querySelector(':scope > legend')?.textContent === legend)!
   await click(field<HTMLInputElement>('advisor', group(en.allowedRoles))); await click(field<HTMLInputElement>('reasoning', group(en.taskProfiles)))
   await change(field<HTMLSelectElement>(en.workerDefault, group(t('workerRole', { role: 'reasoning' }))), 'main')
-  for (const label of [en.advisorModel, en.guardModel]) {
-    await change(field<HTMLSelectElement>(en.provider, group(label)), 'p1'); await change(field<HTMLSelectElement>(en.model, group(label)), 'm1')
-  }
+  expect(group(en.guardModel)).toBeUndefined()
+  await change(field<HTMLSelectElement>(en.provider, group(en.advisorModel)), 'p1'); await change(field<HTMLSelectElement>(en.model, group(en.advisorModel)), 'm1')
+  await click(en['section.security'], node('.as-settings-nav', panel))
+  await change(field<HTMLSelectElement>(en.provider, group(en.guardModel)), 'p1'); await change(field<HTMLSelectElement>(en.model, group(en.guardModel)), 'm1')
   await click(en.applyConfig); await click(en.applyConfigConfirm, node('dialog'))
   expect(app.requests.find(r => r.op === 'saveConfiguration')?.input).toMatchObject({ routingVersion: 2, config: {
     advisorModel: { provider: 'p1', model: 'm1' }, guardModel: { provider: 'p1', model: 'm1' }, workerModelDefaults: { reasoning: 'main' },
     workerModelRoutes: [{ id: 'main', capabilityTier: 'strong', costTier: 'low', speedTier: 'fast', allowedRoles: ['worker', 'advisor'], taskProfiles: ['reasoning'] }],
   } })
+  const config = app.requests.find(r => r.op === 'saveConfiguration')!.input.config
+  expect(config).not.toHaveProperty('guardMode'); expect(config).not.toHaveProperty('guardMaxReviews')
+})
+
+it('edits Guard mode, model and bounded review limit, preserves zero, and can clear the model', async () => {
+  const snapshot: ConfigurationSnapshot = { revision: 'a'.repeat(64), writable: true, credentialsWritable: true,
+    config: { stateDir: '/state', studioCwd: '/work', assistantModel: null, leaderModel: null, workerModelRoutes: [], workerModelDefaults: {},
+      defaultWorkerPermission: 'read-only', feishu: { mode: 'disabled' } }, feishu: { state: 'disabled', credential: 'none' } }
+  const app = server(({ op, input }) => {
+    if (op === 'configuration') return snapshot
+    if (op === 'saveConfiguration') {
+      snapshot.config = input.config as ConfigurationSnapshot['config']; snapshot.revision = snapshot.revision === 'a'.repeat(64) ? 'b'.repeat(64) : 'c'.repeat(64)
+      return { revision: snapshot.revision }
+    }
+  })
+  const panel = await render(slots().main); await click(en.settings, panel); await click(en['section.security'], node('.as-settings-nav', panel))
+  const form = node('.as-config-view:not([hidden])', panel), model = node('.as-model-fields', form)
+  const mode = field<HTMLSelectElement>(en.guardMode, form), reviews = field<HTMLInputElement>(en.guardMaxReviews, form)
+  expect([...mode.options].map(el => el.value)).toEqual(['semantic', 'off']); expect(mode.value).toBe('semantic')
+  expect([reviews.value, reviews.min, reviews.max, reviews.step]).toEqual(['1', '0', '3', '1']); expect(button(en.applyConfig, form).disabled).toBe(true)
+  const provider = field<HTMLSelectElement>(en.provider, model)
+  expect(provider.value).toBe(''); await change(mode, 'off'); await change(provider, 'p1')
+  expect(button(en.applyConfig, form).disabled).toBe(true)
+  await change(field<HTMLSelectElement>(en.model, model), 'm1'); await change(field<HTMLSelectElement>(en.effort, model), 'high')
+  for (const invalid of ['4', '0.5', '-1', '']) {
+    await change(reviews, invalid); expect(button(en.applyConfig, form).disabled).toBe(true); expect(form.textContent).toContain(en.guardReviewsInvalid)
+  }
+  await change(reviews, '0'); await click(en.applyConfig, form)
+  const dialog = node('dialog', form)
+  for (const text of [en.guardMode, en['guardMode.off'], `${en.guardMaxReviews} · 0`, en.guardModel, 'p1 / m1 / high']) expect(dialog.textContent).toContain(text)
+  await click(en.applyConfigConfirm, dialog)
+  expect(snapshot.config).toMatchObject({ guardMode: 'off', guardMaxReviews: 0, guardModel: { provider: 'p1', model: 'm1', reasoningEffort: 'high' } })
+  expect(reviews.value).toBe('0'); await change(mode, 'semantic'); await change(provider, '')
+  await click(en.applyConfig, form); await click(en.applyConfigConfirm, node('dialog', form))
+  expect(app.requests.filter(req => req.op === 'saveConfiguration').at(-1)?.input).toMatchObject({ revision: 'b'.repeat(64),
+    config: { guardMode: 'semantic', guardMaxReviews: 0, guardModel: null } })
 })
 
 it('shows model and stop-loss evidence with a read-only Advisor source link', async () => {

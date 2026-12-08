@@ -4,6 +4,7 @@ import { ASSISTANT_CONVERSATION, isStudioTaskActive, type StudioCheckResult, typ
 import { AssetCard } from './assets.tsx'
 import { StudioApiError } from './api.ts'
 import { snippet } from './drafts.ts'
+import { GuardAudits } from './guard-audits.tsx'
 import { createQuery, nextPage, useQuery, type StudioQuery } from './query.ts'
 import { Button, FailureNotice, PageHeading, QueryStatus, Time, projectById, useAction, useStudio, type TasksView } from './ui.tsx'
 
@@ -158,6 +159,8 @@ function TaskDetail({ taskId, close, updated, stopped, refresh }: {
         }} />) : <p className="as-muted">{t('assetNone')}</p>}
       </section>)}
       <CheckReceipt value={task.checkResult} />
+      {!!task.guardAudits?.length && <section className="as-task-section"><h4>{t('guardAudits')}</h4>
+        <GuardAudits entries={task.guardAudits} /></section>}
       {task.consultations && <section className="as-fields as-task-section"><h4>{t('consultations')}</h4><ConsultationList entries={task.consultations.items} />
         {task.consultations.next && <MoreConsultations conversationId={task.conversationId} taskId={taskId} before={task.consultations.next} />}</section>}
       <section className="as-fields as-task-section"><h4>{t('resultSummary')}</h4>

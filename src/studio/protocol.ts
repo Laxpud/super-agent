@@ -29,6 +29,14 @@ export interface StudioAssetStorageStats {
   reclaimableBytes: number; reclaimableCount: number
 }
 export interface StudioAssetGcResult { expiredCount: number; removedBlobs: number; freedBytes: number }
+export type StudioGuardDecision = 'approve' | 'escalate' | 'deny'
+export type StudioGuardRiskLevel = 'low' | 'medium' | 'high'
+/** 对话与任务详情共享这份裁决摘要；动作参数、指纹和单次许可不进入展示协议。 */
+export interface StudioGuardAuditSummary {
+  auditId: string; taskId: string; toolName: string; targetSummary: string; requestedMode: string | null
+  decision: StudioGuardDecision; riskLevel: StudioGuardRiskLevel; summary: string; reason: string; authorizedByQuote: string | null
+  isReview: boolean; reviewAttempt: number; createdAt: number
+}
 export interface StudioQuote { messageId: string; text: string }
 export interface StudioMessage {
   id: string
@@ -48,12 +56,14 @@ export interface StudioMessage {
   source?: StudioSource
   artifacts?: StudioArtifact[]
   assets?: StudioAssetSummary[]
+  guardApprovals?: StudioGuardAuditSummary[]
   feishuDelivery?: 'pending' | 'sent' | 'unconfirmed'
 }
 
 export const WORKER_DELEGATE = 'studio_delegate_task'
 export const REGISTER_ARTIFACT = 'studio_register_artifact'
 export const CONSULT_ADVISOR = 'studio_consult_advisor'
+export const GUARD_REVIEW = 'studio_request_guard_review'
 export const WORKER_READ = 'studio_read_task'
 export const FORWARD_PROJECT = 'studio_forward_to_project'
 export const LIST_PROJECTS = 'studio_list_projects'
@@ -101,6 +111,7 @@ export interface StudioTaskSummary {
   inputs?: StudioAssetSummary[]
   outputs?: StudioAssetSummary[]
   consultations?: StudioPage<StudioConsultation>
+  guardAudits?: StudioGuardAuditSummary[]
   routeId?: string | null
   model?: StudioModel | null
   failureStreak?: number
@@ -246,6 +257,7 @@ export interface StudioPending {
   requester: string
   title: string
   detail: string
+  guardSummary?: string
   options: string[]
   acceptsText: boolean
   mobile: 'card' | 'topic' | 'unsupported'

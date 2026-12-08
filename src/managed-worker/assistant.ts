@@ -7,7 +7,7 @@ import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session'
 import type { ToolExecution, ToolExecutionResult, ToolOutputDefinition } from '@deepseek-ai/dsh-tools'
 import { studioTaskText } from '../studio/domain.ts'
 import { z } from 'zod'
-import { CONSULT_ADVISOR, FORWARD_PROJECT, LIST_PROJECTS, PREPARE_SELF_UPDATE, REGISTER_ARTIFACT, STUDIO_TEXT_LIMIT, WORKER_DELEGATE, WORKER_READ, type StudioModel, type StudioRole, type StudioWorkerPermission } from '../studio/protocol.ts'
+import { CONSULT_ADVISOR, GUARD_REVIEW, FORWARD_PROJECT, LIST_PROJECTS, PREPARE_SELF_UPDATE, REGISTER_ARTIFACT, STUDIO_TEXT_LIMIT, WORKER_DELEGATE, WORKER_READ, type StudioModel, type StudioRole, type StudioWorkerPermission } from '../studio/protocol.ts'
 import { StudioError } from '../studio/pending.ts'
 import type { StudioSessions } from '../studio/sessions.ts'
 import { isStudioMessageContext, newStudioSessionId } from '../studio/source.ts'
@@ -18,7 +18,8 @@ import { capabilities, taskProfiles } from '../studio/settings-protocol.ts'
 import { runtimeFailure, type AttemptFailure } from './stop-loss.ts'
 import { StudioAdvisor, advisorArgs } from './advisor.ts'
 import { WorkerEvidence } from './worker-evidence.ts'
-import { evaluateWorkerToolCall, STUDIO_LIST_DIRECTORY, workerSandboxMatches, type WorkerGuardExecution, type WorkerSandboxPolicy } from './worker-guard.ts'
+import { correctionArgs, type StudioGuardRuntime } from './guard-runtime.ts'
+import { evaluateWorkerToolCall, type SemanticProposal, STUDIO_LIST_DIRECTORY, workerSandboxMatches, type WorkerGuardExecution, type WorkerSandboxPolicy } from './worker-guard.ts'
 import { canonicalizeWorkspaceRoot, listWorkspaceDirectory, resolveWorkspaceTarget, verifyWorkspaceIdentity, WORKSPACE_LIST_LIMIT, WorkspacePathError,
   type WorkspaceBinding } from './workspace.ts'
 
@@ -184,6 +185,7 @@ export class StudioAssistant {
   readonly #toolEvidence = new WeakMap<Readonly<ToolExecution>, WorkerAuthority>()
 
   readonly advisor: StudioAdvisor
+  semantic?: StudioGuardRuntime
 
   constructor(private readonly ctx: Context, private readonly store: ManagedWorkerStore, private readonly sessions: StudioSessions,
     private readonly models: WorkerModelPolicy, private readonly ready: (agent: Agent, role: StudioRole) => boolean,
@@ -197,7 +199,9 @@ export class StudioAssistant {
   }
 
   private systemPrompt(agent: Agent, role: StudioRole): string {
-    if (role === 'worker') return prompts.worker
+    if (role === 'worker') return this.semantic && this.workerAuthority(agent)?.workspacePath
+      ? prompts.worker.replace('Never request wider sandbox permissions.', `The standing sandbox never changes. For an explicitly requested edit in a read-only task, propose the exact write/edit/bash with sandbox_permissions: workspace-write (danger-full-access for external mutations) and a nonblank justification. A denial is not permission. Only use ${GUARD_REVIEW} with concrete new evidence, narrowed scope or a specific contradiction; after approval repeat the exact reviewed call once.`)
+      : prompts.worker
     const project = role === 'leader' ? this.sessions.activeLeader(agent) : undefined
     const updateHint = this.canPresentSelfUpdate(agent, role)
       ? `Only when the owner explicitly instructs you to update Agent Studio itself, use ${PREPARE_SELF_UPDATE} instead of delegating or running commands. Questions such as “现在可以自举更新了吗” or “怎么实现的” are not update instructions; answer them without starting a precheck.`
@@ -213,6 +217,16 @@ Even on ACP routes with local tools, change Studio source through the explicit p
       disposers.push(agent.ctx.systemPrompt.section({ name: 'agent-studio-role', order: 10, complete: true, interpolate: false, text: () => this.systemPrompt(agent, role) }))
       if (role === 'worker') {
         const workspace = this.workerAuthority(agent)?.workspacePath
+        if (workspace && this.semantic) {
+          const semantic = this.semantic
+          disposers.push(semantic.installAnswerer(agent), agent.ctx.tools.register({ name: GUARD_REVIEW,
+            description: 'Request a bounded correction of a denied action. Approval applies only to the exact arguments supplied here.',
+            parameters: z.toJSONSchema(correctionArgs), output: receipt, execute: async (args, exec) => {
+              if (exec.agent !== agent || exec.parent !== undefined || !this.ready(agent, 'worker')) throw new StudioError('STUDIO_EXECUTION_INACTIVE', 'Inactive correction request.')
+              return { text: JSON.stringify(await semantic.review(agent, args, exec.signal)) }
+            },
+          }))
+        }
         if (workspace) disposers.push(agent.ctx.tools.register({ name: STUDIO_LIST_DIRECTORY,
           description: 'List direct entries in a verified workspace directory. External symlinks are identified but not opened.',
           parameters: z.toJSONSchema(directoryArgs), output: receipt,
@@ -386,7 +400,7 @@ Even on ACP routes with local tools, change Studio source through the explicit p
   }
 
   /** rc.5 可能先准备同批调用再执行。撤权后，同批先前获准的调用也不能再进入工具本体。 */
-  observeDispatch(exec: Readonly<ToolExecution>): void {
+  observeDispatch(exec: Readonly<ToolExecution>, approved?: SemanticProposal): void {
     const agent = exec.agent
     const authority = agent && this.#workers.get(agent)?.authority
     if (!agent || !authority || agent.session.id !== authority.execution.sessionId || !this.executionCurrent(agent)
@@ -394,7 +408,7 @@ Even on ACP routes with local tools, change Studio source through the explicit p
       throw new StudioError('STUDIO_EXECUTION_INACTIVE', 'The Worker execution is no longer authorized to dispatch tools.')
     }
     if (!observedTools.has(exec.name)) return
-    authority.evidence.trackCheck(exec)
+    authority.evidence.trackCheck(exec, approved)
     this.#toolEvidence.set(exec, authority)
   }
 
@@ -430,8 +444,8 @@ Even on ACP routes with local tools, change Studio source through the explicit p
     host.permissionPresets?.set?.(agent.session, permission)
     // setApprovalPolicy 是 rc.5 模块导出而非 Cordis 服务方法；等价的日志事件不会从 Context 误读未注入字段。
     if ((host.get as ((name: string) => unknown) | undefined)?.call(host, 'approval')) {
-      const session = agent.session as unknown as { append(type: 'approval/policy', data: { policy: 'never'; source: 'delegation' }): unknown }
-      session.append('approval/policy', { policy: 'never', source: 'delegation' })
+      const session = agent.session as unknown as { append(type: 'approval/policy', data: { policy: 'never' | 'ask'; source: 'delegation' }): unknown }
+      session.append('approval/policy', { policy: this.semantic && this.workerAuthority(agent)?.workspacePath ? 'ask' : 'never', source: 'delegation' })
     }
   }
 

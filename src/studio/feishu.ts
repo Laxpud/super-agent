@@ -218,6 +218,8 @@ function pendingCardStatus(pending: StudioPending, hasChoices: boolean) {
   return { template: 'grey', token: 'close_outlined', subtitle: cancelled ? '已取消' : '已拒绝', note: '已记录拒绝。' }
 }
 
+const guardRisk = (pending: StudioPending) => pending.kind === 'confirmation' && pending.guardSummary ? `Guard 风险说明：${pending.guardSummary}` : ''
+
 /** 卡片只使用事项摘要；自由文本不作为 Markdown，交互控件保留全部原始选项或完全不展示。 */
 function renderPending(pending: StudioPending, appId: string): object {
   const choices = pending.state === 'pending' && pending.mobile === 'card'
@@ -226,7 +228,7 @@ function renderPending(pending: StudioPending, appId: string): object {
   const context = pending.conversationId === ASSISTANT_CONVERSATION ? 'Assistant 对话' : `项目对话：${excerpt(pending.conversationId, 120)}`
   const who = `发起人：${excerpt(pending.requester, 120)}`
   const where = pending.taskId ? `${context}\n任务：${excerpt(pending.taskId, 120)}` : context
-  const { subtitle, template, token, note } = pendingCardStatus(pending, choices.length > 0)
+  const { subtitle, template, token, note } = pendingCardStatus(pending, choices.length > 0), risk = guardRisk(pending)
   const source = pending.answeredBy ? ` · 来自 ${pending.answeredBy === 'gui' ? 'GUI' : '飞书'}` : ''
   const resolution = pending.state === 'resolved' ? [subtitle + source, note].filter(Boolean).join('\n') : note
   // 将范围分段显示，不把原先用于限制卡片按钮的简短摘要当作完整确认信息。
@@ -244,7 +246,7 @@ function renderPending(pending: StudioPending, appId: string): object {
         { tag: 'column', width: 'weighted', weight: 1, padding: '8px', elements: [block(where), block(who)] },
       ] },
       ...(pending.kind === 'confirmation' ? [block(pending.title)] : []),
-      ...details.map(block),
+      ...(risk ? [block(risk)] : []), ...details.map(block),
       block(resolution),
       ...choices.map((value, index) => ({
         tag: 'button', text: plain(value), type: index === 0 ? 'primary_filled' : 'default', width: 'fill',
@@ -256,9 +258,26 @@ function renderPending(pending: StudioPending, appId: string): object {
 
 /** 正文超过卡片容量时直接发完整文字，不能让批准只覆盖一份截断的摘要。 */
 function confirmationText(item: StudioPending): string {
-  const { subtitle, note } = pendingCardStatus(item, false)
+  const { subtitle, note } = pendingCardStatus(item, false), risk = guardRisk(item)
   return `${subtitle} · ${item.requester}\n${item.title}（${item.id}）${item.taskId ? `\n任务：${item.taskId}` : ''}`
-    + (item.state === 'pending' ? `\n\n${item.detail}` : '') + (note ? `\n\n${note}` : '')
+    + (risk ? `\n\n${risk}` : '') + (item.state === 'pending' ? `\n\n${item.detail}` : '') + (note ? `\n\n${note}` : '')
+}
+
+type DeliveryCard = { body: { elements: unknown[] } }
+
+/** 先按原规则切分表格与围栏，末片才附 Guard 页脚；末片已满则整片改发文字，不截正文、不另发通知。 */
+function* deliveryParts(text: string, gui: boolean, approvals: number): Generator<{ card: DeliveryCard } | { text: string }> {
+  const cards = messageCards(text, gui)
+  if (!approvals) { for (const card of cards) yield { card }; return }
+  const parts = Array.from(cards), last = parts.pop()!
+  for (const card of parts) yield { card }
+  const footer = `已由 Guard 自动放行 ${approvals} 项动作，详见任务收据`
+  const card = { ...last, body: { elements: [...last.body.elements, block(footer)] } }
+  if (Buffer.byteLength(JSON.stringify(card)) <= CARD_CONTENT_BYTES) yield { card }
+  else {
+    const body = last.body.elements[0]!
+    yield { text: `${body.content ?? body.columns![0]!.elements[1]!.text.content}\n\n${footer}` }
+  }
 }
 
 /** 为一个已配置的所有者私聊管理长连接；输入和投递结果均由宿主账本登记。 */
@@ -631,25 +650,28 @@ export class StudioFeishuConversation {
     const key = `studio-${createHash('sha256').update(this.scope).update('\0').update(id).digest('hex').slice(0, 32)}`
     if (delivery.kind === 'message') {
       if (delivery.text === undefined) return
-      let first: string | undefined, firstCard: { body: { elements: unknown[] } } | undefined, index = 0
+      let first: string | undefined, firstCard: DeliveryCard | undefined, index = 0
       const generation = this.port.ledger()?.feishuBindingGeneration(this.scope)
       if (delivery.outputs?.length && generation === undefined) return
-      for (const card of messageCards(delivery.text, delivery.channel === 'gui')) {
+      for (const part of deliveryParts(delivery.text, delivery.channel === 'gui', delivery.guardApprovals?.length ?? 0)) {
         if (signal.aborted || !this.ready()) return
         const partKey = `${key}-${index}`
-        const receipt = parentId === undefined ? await this.sdk.sendCard(ownerOpenId, chatId, card, partKey, signal)
-          : await this.sdk.replyCard(chatId, parentId, card, partKey, signal, delivery.inThread)
+        const receipt = 'card' in part
+          ? parentId === undefined ? await this.sdk.sendCard(ownerOpenId, chatId, part.card, partKey, signal)
+            : await this.sdk.replyCard(chatId, parentId, part.card, partKey, signal, delivery.inThread)
+          : parentId === undefined ? await this.sdk.sendText(ownerOpenId, chatId, part.text, partKey, signal)
+            : await this.sdk.replyTextReceipt(chatId, parentId, part.text, partKey, signal, delivery.inThread)
         // 每片单独确权后才发送下一片。后片失败时整个投递不重发，但首片仍可挂回复和处理中表情。
         // 出箱已在 SQLite 一次性认领。若重放同一 UUID 又返回已入账首片，不能重新执行没有远端 UUID 的媒体发送。
         const ledger = this.port.ledger()
         if (!receipt || (index === 0 && delivery.outputs?.length && ledger?.findMessageByFeishuRemoteId(receipt, this.scope))
           || !ledger?.recordFeishuDeliveryPart(id, index, receipt)) return
         if (index++ === 0) {
-          first = receipt; firstCard = card
+          first = receipt; firstCard = 'card' in part ? part.card : undefined
           if (delivery.channel === 'gui') this.markProcessing(receipt, signal)
         }
       }
-      if (!delivery.outputs?.length || !first || !firstCard || generation === undefined) return first
+      if (!delivery.outputs?.length || !first || generation === undefined) return first
       const seen = new Set<string>(), summaries: string[] = []
       let uncertain = false
       for (const asset of delivery.outputs) {
@@ -663,8 +685,9 @@ export class StudioFeishuConversation {
       }
       for (const [page, text] of Array.from(summaryPages(summaries)).entries()) {
         if (!this.mediaActive(generation, signal)) return
-        if (page === 0) {
-          const card = { ...firstCard, body: { ...firstCard.body, elements: [...firstCard.body.elements, block(text)] } }
+        if (page === 0 && firstCard) {
+          const [body, ...footer] = firstCard.body.elements
+          const card = { ...firstCard, body: { ...firstCard.body, elements: [body, block(text), ...footer] } }
           if (Buffer.byteLength(JSON.stringify(card)) <= CARD_CONTENT_BYTES) {
             try { await this.sdk.patchCard(first, card, signal); continue }
             catch { /* 没有卡片更新权限时，以同一根消息下的文字分片交付摘要。 */ }

@@ -648,7 +648,12 @@ export class StudioService {
     },
     receive: (input, signal) => this.receiveFeishu(input, signal),
     answer: input => this.answerCard(input),
-    next: scope => { if (!this.runtime?.sealed() && !this.runtime?.probation?.()) { this.refreshBlockers(); return this.store.nextFeishu(scope) } },
+    next: scope => {
+      if (this.runtime?.sealed() || this.runtime?.probation?.()) return
+      this.refreshBlockers()
+      // 出箱认领时已投影交付消息的 Guard 放行记录或待办风险说明，传输层无需再查任务。
+      return this.store.nextFeishu(scope)
+    },
     onChange: listener => this.subscribe(event => { if (event.kind === 'update') listener() }),
     processing: (scope, remoteId) => this.store.processingFeishu(scope, remoteId),
     reactionPermission: missing => { if (missing !== this.reactionDegraded) { this.reactionDegraded = missing; this.changed() } },

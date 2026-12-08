@@ -3,10 +3,11 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { feishuBinding, sameBinding, type ConfigurationChange, type ConfigurationReceipt, type ConfigurationSnapshot,
   type DirectoryMode, type StudioConfiguration } from '../studio/settings-protocol.ts'
 import { StudioApiError } from './api.ts'
+import type { T } from './locales.ts'
 import { createQuery, useQuery, type QuerySnapshot } from './query.ts'
 import { FeishuSettings, type VerifiedFeishu } from './settings-feishu.tsx'
 import { ConfigurationFailure, SettingSelect, SettingText, SettingsConfirm, type ModelCatalog, type SettingsSection } from './settings-fields.tsx'
-import { absolute, AdvancedSettings, configurationProblem, normalizeConfiguration, StorageSettings, WorkerSettings } from './settings-sections.tsx'
+import { absolute, AdvancedSettings, configurationProblem, GuardSettings, normalizeConfiguration, StorageSettings, WorkerSettings } from './settings-sections.tsx'
 import { Button, QueryStatus, useStudio } from './ui.tsx'
 
 interface Draft { revision: string; value: StudioConfiguration }
@@ -20,8 +21,24 @@ const unknownOutcome = (error: unknown) => !(error instanceof StudioApiError) ||
   || (error.status >= 500 && !['STUDIO_MODELS_UNCONFIRMED', 'STUDIO_CREDENTIAL_UNCONFIRMED'].includes(error.code ?? ''))
 const FIELD_LABELS = {
   assetPolicy: 'assetPolicy', stateDir: 'stateDirectory', studioCwd: 'workDirectory', assistantModel: 'role.assistant', leaderModel: 'role.leader',
+  guardMode: 'guardMode', guardMaxReviews: 'guardMaxReviews',
   advisorModel: 'advisorModel', guardModel: 'guardModel', workerModelRoutes: 'workerRoutes', workerModelDefaults: 'workerDefault', defaultWorkerPermission: 'workerPermission', feishu: 'feishuMode',
 } as const satisfies Record<keyof StudioConfiguration, string>
+
+function changeLabel(key: keyof StudioConfiguration, config: StudioConfiguration, t: T) {
+  const label = t(FIELD_LABELS[key])
+  switch (key) {
+    case 'feishu': return `${label} · ${t(`mode.${config.feishu.mode}`)}`
+    case 'defaultWorkerPermission': return `${label} · ${t(`permission.${config.defaultWorkerPermission}`)}`
+    case 'guardMode': return config.guardMode ? `${label} · ${t(`guardMode.${config.guardMode}`)}` : label
+    case 'guardMaxReviews': return `${label} · ${config.guardMaxReviews}`
+    case 'guardModel': {
+      const model = config.guardModel
+      return `${label} · ${model ? [model.provider, model.model, model.reasoningEffort].filter(Boolean).join(' / ') : t('notSpecified')}`
+    }
+    default: return label
+  }
+}
 
 /** 普通设置、明确解绑和切换目录分别确认，避免一次提交夹带未检查的改动。 */
 export function HostSettings({ section, select, models, reloadOptions, dirtyChange, busyChange, modelsBusy, modelsDirty }: {
@@ -62,6 +79,7 @@ export function HostSettings({ section, select, models, reloadOptions, dirtyChan
   const problem = next && hostDirty ? configurationProblem(next) : undefined
   const available = !!snapshot?.writable && result.failure === undefined && !busy && !checking && !modelsBusy && !outcome && !stale
   const lockFields = !available
+  const modelSection = section === 'workers' || section === 'security' || section === 'advanced'
   const disconnect = !!(activeBinding && next?.feishu.mode === 'disabled')
   const changed = hostDirty || !!verificationId
   const dirty = !!(draft || verificationId || transient || path || mode || outcome)
@@ -142,7 +160,7 @@ export function HostSettings({ section, select, models, reloadOptions, dirtyChan
     {snapshot && value && <>
       {!snapshot.writable && <p className="as-warning" role="status">{t('readOnlyConfiguration')}</p>}
       {snapshot.profile && section === 'advanced' && <p className="as-muted">{t('configProfile', { name: snapshot.profile })}</p>}
-      {(section === 'workers' || section === 'advanced') && <div className="as-actions">
+      {modelSection && <div className="as-actions">
         <QueryStatus query={models} reload={reloadOptions} />
         {models.failure === undefined && <Button onClick={reloadOptions}>{t('reloadOptions')}</Button>}
       </div>}
@@ -153,9 +171,10 @@ export function HostSettings({ section, select, models, reloadOptions, dirtyChan
       </div>
       {section === 'storage' && <StorageSettings key={snapshot.config.stateDir} value={value} change={change} disabled={lockFields}
         gcLocked={busy || checking || modelsBusy || !!outcome} />}
-      {(section === 'workers' || section === 'advanced') && <fieldset className="as-setting-panel as-fields" disabled={lockFields}>
-        {section === 'workers' ? <WorkerSettings value={value} change={change} models={models.data} />
-          : <AdvancedSettings value={value} change={change} models={models.data} />}
+      {modelSection && <fieldset className="as-setting-panel as-fields" disabled={lockFields}>
+        {section === 'workers' && <WorkerSettings value={value} change={change} models={models.data} />}
+        {section === 'security' && <GuardSettings value={value} change={change} models={models.data} />}
+        {section === 'advanced' && <AdvancedSettings value={value} change={change} models={models.data} />}
       </fieldset>}
       {failure !== undefined && <ConfigurationFailure error={failure} />}
       {stale && <div className="as-warning"><span>{t('configConflict')}</span>
@@ -202,8 +221,7 @@ export function HostSettings({ section, select, models, reloadOptions, dirtyChan
           <SettingText label={t('directoryConfirm')} value={typed} maxLength={4096} change={setTyped} /></> : <div className="as-fields">
           <strong>{t('confirmChanges')}</strong><ul className="as-settings-changes">
             {(Object.keys(FIELD_LABELS) as Array<keyof StudioConfiguration>).filter(key => !equal(snapshot.config[key], confirm.input.config[key]))
-              .map(key => <li key={key}>{t(FIELD_LABELS[key])}{key === 'feishu' ? ` · ${t(`mode.${confirm.input.config.feishu.mode}`)}`
-                : key === 'defaultWorkerPermission' ? ` · ${t(`permission.${confirm.input.config.defaultWorkerPermission}`)}` : ''}</li>)}
+              .map(key => <li key={key}>{changeLabel(key, confirm.input.config, t)}</li>)}
             {confirm.input.verificationId && <li>{t('confirmCredentialWrite')}</li>}
           </ul></div>}
       </SettingsConfirm>}

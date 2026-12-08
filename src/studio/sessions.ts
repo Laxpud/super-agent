@@ -294,7 +294,7 @@ export class StudioSessions {
       }
       const evidence = ready.checkResult
       if (this.store.forwardByProjectMessage(message.id)) this.notifyForwardTask(task.taskId, ready.status === 'waiting_approval')
-      else if (ready.projectId && ((outputTaskId && ready.outputs?.length) || ready.blockedReason || (evidence && typeof evidence === 'object' && (evidence.changedFiles.length || evidence.checks.length)))) {
+      else if (ready.projectId && ((outputTaskId && (ready.outputs?.length || ready.guardAudits?.some(a => a.decision === 'approve'))) || ready.blockedReason || (evidence && typeof evidence === 'object' && (evidence.changedFiles.length || evidence.checks.length)))) {
         const summary = ready.blockedReason ? `${ready.blockedReason.obstacle} ${ready.blockedReason.resumeConditions}`
           : evidence && typeof evidence === 'object' ? studioDeliverySummary(ready, evidence) : `文件产物 ${ready.outputs?.length ?? 0} 项。`
         this.store.addReply(message.id, `项目任务 ${task.taskId}：${ready.status}\n\n${summary}`, undefined, undefined, true, outputTaskId)

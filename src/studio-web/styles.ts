@@ -230,6 +230,13 @@ body[data-ds-dark-theme] .as-studio {
 .as-studio .as-send-choices input { min-height: 0; }
 .as-studio .as-artifact { padding: 7px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; }
 .as-studio .as-artifact summary { cursor: pointer; }
+.as-studio .as-guard-disclosure { max-width: min(680px, 100%); margin-top: 3px; }
+.as-studio .as-guard-disclosure summary { cursor: pointer; padding: 3px 0; color: var(--dsw-alias-label-secondary); font-size: 12px; }
+.as-studio .as-guard-audits { margin: 0; padding: 0; list-style: none; font-size: 13px; }
+.as-studio .as-guard-audits li { display: grid; gap: 4px; padding: 8px 0; overflow-wrap: anywhere; }
+.as-studio .as-guard-audits li + li { border-top: 1px solid var(--dsw-alias-border-l2); }
+.as-studio .as-guard-audits figure { margin: 0; padding-inline-start: 8px; border-inline-start: 2px solid var(--dsw-alias-border-l2); }
+.as-studio .as-guard-audits blockquote { margin: 0; }
 .as-studio .as-artifact[open] :is(.as-message-text, .as-artifact-body) { margin: 6px 0; max-height: 22rem; overflow: auto; }
 .as-studio .as-search { display: flex; gap: 8px; }
 .as-studio .as-search input { flex: 1; }

@@ -3,6 +3,7 @@ import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
 import { ASSISTANT_CONVERSATION, STUDIO_TEXT_LIMIT, type StudioActivity, type StudioMessage, type StudioPending, type StudioResult } from '../studio/protocol.ts'
 import { registerAssetReference, uploadAsset } from './api.ts'
 import { AssetCard, formatBytes } from './assets.tsx'
+import { GuardAudits } from './guard-audits.tsx'
 import { setSendKeyMode, useSendKeyMode } from './input-prefs.ts'
 import { Markdown } from './markdown.tsx'
 import { PendingCard } from './pending.tsx'
@@ -101,6 +102,10 @@ function Message({ message, group = 'single', quoteRole, inTopic = false, focuse
           </div>}
         </div>
       </div>
+      {!!message.guardApprovals?.length && <details className="as-guard-disclosure">
+        <summary>{message.guardApprovals.length === 1 ? t('guardApprovedOne') : t('guardApprovedMany', { count: message.guardApprovals.length })}</summary>
+        <GuardAudits entries={message.guardApprovals} />
+      </details>}
       {(hasTools || hasStatus) && <div className="as-message-foot" data-has-status={hasStatus}>
         <div className="as-message-foot-row">
           {hasTools && <div className="as-message-tools"><div className="as-actions" role="group" aria-label={t('messageActions')}>

@@ -69,6 +69,8 @@ export function PendingCard({ item: snapshot, refresh, onAnswered, inMessage = f
       {item.taskId && <span>{t('task', { id: item.taskId })}</span>}
     </div>
     {item.detail && <p className="as-message-text">{item.detail}</p>}
+    {item.guardSummary && <div className="as-warning"><strong>{t('guardRiskSummary')}</strong>
+      <p className="as-message-text">{item.guardSummary}</p></div>}
     <div className="as-actions">
       <Button onClick={source}>{t(item.messageId || item.recordSessionId ? 'source' : item.topicId ? 'topic' : 'openConversation')}</Button>
       {item.state === 'pending' && <span className="as-pill" data-tone={item.kind !== 'confirmation' && item.mobile === 'unsupported' ? 'warn' : undefined}>

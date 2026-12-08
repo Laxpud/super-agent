@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
-import { lstatSync, realpathSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, sep } from 'node:path'
-import { REGISTER_ARTIFACT, type StudioWorkerPermission } from '../studio/protocol.ts'
+import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
+import { GUARD_REVIEW, REGISTER_ARTIFACT, type StudioWorkerPermission } from '../studio/protocol.ts'
 import { assertWorkspaceTraversal, resolveWorkspaceTarget, verifyWorkspaceIdentity, workspaceGitConfigSafe, WORKSPACE_LIST_LIMIT, WorkspacePathError,
   type WorkspaceIdentity, type WorkspaceTargetMode } from './workspace.ts'
 
@@ -44,9 +44,10 @@ const ALWAYS_FORBIDDEN = new Set(['apply_patch', 'job_output', 'job_kill', 'job_
 
 /** 工作区提供常规工具；只有持有任务授权的执行可登记产物。无工作区的材料任务只展示两个文件读取工具。 */
 export function workerToolAllowlist(workspacePath: string | null, permission: StudioWorkerPermission,
-  execution?: Pick<WorkerGuardExecution, 'active' | 'allowedReadPaths'>): string[] {
+  execution?: Pick<WorkerGuardExecution, 'active' | 'allowedReadPaths'>, semantic = false): string[] {
   if (execution && !execution.active) return []
   if (workspacePath === null) return execution?.allowedReadPaths?.length ? ['read', 'read_image'] : []
+  if (semantic && execution) return [...READ_TOOLS, ...WRITE_TOOLS, 'bash', REGISTER_ARTIFACT, GUARD_REVIEW]
   return [...READ_TOOLS, ...(execution ? [REGISTER_ARTIFACT] : []), ...(permission === 'workspace-write' ? [...WRITE_TOOLS, 'bash'] : [])]
 }
 
@@ -142,6 +143,155 @@ export function evaluateWorkerToolCall(input: WorkerGuardInput): WorkerGuardDeni
       ? deny('STUDIO_OUTSIDE_WORKSPACE', error.message, true) : invalid(error.message)
     return invalid('The workspace target could not be verified.')
   }
+}
+
+export interface SemanticProposal {
+  toolName: string; canonicalArgs: Record<string, unknown>; denyCode: WorkerGuardDenyCode; targetPaths: string[]
+  requestedSandboxMode: 'workspace-write' | 'danger-full-access' | null; isReadOnlyUpgrade: boolean; needsNativeApproval: boolean; manualReason?: string
+}
+export type GuardClassification = { kind: 'allow' } | { kind: 'deny'; refusal: WorkerGuardDenial } | { kind: 'review'; proposal: SemanticProposal }
+const hard = (code: WorkerGuardDenyCode, detail: string): GuardClassification => ({ kind: 'deny', refusal: deny(code, detail) })
+const bad = (detail: string) => hard('STUDIO_INVALID_ARGUMENTS', detail)
+export const inGuardRoot = (root: string, path: string) => { const r = relative(root, path); return !isAbsolute(r) && r.split(sep)[0] !== '..' }
+
+/** 跨工作区操作仍需逐段核验真实路径；不把含符号链接、硬链接、设备或保护目录的操作当作普通越界。 */
+export function verifiedGuardTarget(root: string, raw: string, mode: WorkspaceTargetMode, protectedRoots: readonly string[]): string {
+  const candidate = resolve(root, raw)
+  // 将相对路径拼在已验证的 cwd 后再逐段核验；不能先 normalize 掉 link/..，否则与内核的路径解析不一致。
+  const path = resolveWorkspaceTarget(parse(candidate).root, isAbsolute(raw) ? raw : `${root}${sep}${raw}`, { mode, protectedRoots })
+  const entry = lstatSync(path, { throwIfNoEntry: false })
+  if (raw.startsWith('~') || path !== candidate || entry?.isFile() && entry.nlink !== 1) throw new Error('Aliased file target.')
+  return path
+}
+
+const nativeKeys: Record<string, string[]> = { read: ['file_path', 'offset', 'limit'], read_image: ['file_path'],
+  write: ['file_path', 'content'], edit: ['file_path', 'old_string', 'new_string', 'replace_all'],
+  bash: ['command', 'description', 'workdir', 'timeoutMs', 'run_in_background'], glob: ['pattern', 'path'], grep: ['pattern', 'path', 'include'],
+  [STUDIO_LIST_DIRECTORY]: ['path', 'limit'], [REGISTER_ARTIFACT]: ['path', 'label', 'snapshot'] }
+
+/** 先隔离绝不能代批的形状，再对经路径/参数验证的拒绝分类；不向原生调用或会话写入任何沙箱参数。 */
+export function classifySemanticCall(input: WorkerGuardInput): GuardClassification {
+  const { name, arguments: args, execution: ex, protectedRoots } = input
+  if (!ex?.active || ex.signal.aborted || input.signal?.aborted) return hard('STUDIO_EXECUTION_INACTIVE', 'The bound execution is inactive.')
+  const root = ex.workspacePath
+  if (!root || input.parent !== undefined || !workerToolAllowlist(root, ex.permission, ex, true).includes(name)) return hard('STUDIO_TOOL_FORBIDDEN', 'Not a supported bound Worker tool.')
+  if (!workerSandboxMatches(input.sandbox, ex) || input.sandbox?.additionalWritableRoots?.length || input.sessionDirectoryMatches === false
+    || !verifyWorkspaceIdentity(root, ex.workspaceIdentity)) return hard('STUDIO_SANDBOX_MISMATCH', 'The standing sandbox or workspace identity changed.')
+  if (!isRecord(args)) return bad('Expected named arguments.')
+  if (name === GUARD_REVIEW) {
+    return isRecord(args.arguments) && nonblank(args.toolName) && nonblank(args.detail) && args.detail.length <= 4_000
+      && ['narrowed_scope','new_evidence','rule_or_fact_contradiction'].includes(String(args.basis)) && optional(args.priorActionFingerprint, nonblank)
+      && Object.keys(args).every(k => ['toolName','arguments','basis','detail','priorActionFingerprint'].includes(k)) ? { kind: 'allow' } : bad('Invalid correction review.')
+  }
+  const mutation = name === 'write' || name === 'edit' || name === 'bash'
+  const { sandbox_permissions: requested, justification, ...plain } = args
+  if (Object.keys(plain).some(k => !nativeKeys[name]?.includes(k))) return bad('Unexpected tool arguments.')
+  if ((requested !== undefined || justification !== undefined) && (!mutation || !nonblank(justification)
+    || requested !== 'workspace-write' && requested !== 'danger-full-access')) return bad('Provide a valid call-local sandbox mode and justification.')
+  const mode = requested as SemanticProposal['requestedSandboxMode'] | undefined
+  if (name === 'write' && !text(args.content) || name === 'edit' && (!text(args.old_string) || !args.old_string
+    || !text(args.new_string) || args.old_string === args.new_string || !optional(args.replace_all, x => typeof x === 'boolean'))) return bad('Invalid file mutation arguments.')
+  if (name === 'bash' && (!nonblank(args.description) || !nonblank(args.command) || !optional(args.timeoutMs, n => positive(n) && n <= 120_000)
+    || !optional(args.workdir, nonblank) || !optional(args.run_in_background, v => typeof v === 'boolean'))) return bad('Invalid shell arguments.')
+  if (name === 'bash' && args.run_in_background) return hard('STUDIO_TOOL_FORBIDDEN', 'Background shell jobs cannot be authorized.')
+  // 只用现行规则核验常规载荷。这里的分类副本不送执行器；实际策略仍是前面核实的只读/工作区可写策略。
+  const base = evaluateWorkerToolCall({ ...input, arguments: plain, execution: { ...ex, permission: 'workspace-write' }, sandbox: { ...input.sandbox, mode: 'workspace-write' } })
+  if (base && !['STUDIO_OUTSIDE_WORKSPACE', 'STUDIO_HIGH_IMPACT_FORBIDDEN'].includes(base.code)) return { kind: 'deny', refusal: { ...base, needsOwnerDecision: false } }
+  if (name === 'read' || name === 'read_image') {
+    try { if (nonblank(args.file_path) && isAssignedInput(args.file_path, ex.allowedReadPaths, protectedRoots)) return { kind: 'allow' } }
+    catch { return bad('Assigned input identity changed.') }
+  }
+  let targets: string[] = [], manualReason: string | undefined, shellReadOnly = false
+  try {
+    if (name === 'bash') {
+      const cwd = verifiedGuardTarget(root, String(args.workdir ?? root), 'dir', protectedRoots), cmd = String(args.command)
+      if (protectedRoots.some(p => cmd.includes(p)) || /(?:^|[\s"'=/])\.(?:ssh|dsh|aws|gnupg|kube|git-credentials|netrc|npmrc)(?:[\/\s'";]|$)|(?:\$\{?DSH_|\/proc\/|\/dev\/fd\/)/u.test(cmd)) return hard('STUDIO_TOOL_FORBIDDEN', 'Protected host location in shell proposal.')
+      if (/(?:^|[^&])&(?![&>])\s*(?:$|\n)|(?:^|\s)(?:nohup|disown|setsid)(?:\s|$)/u.test(cmd)) return hard('STUDIO_TOOL_FORBIDDEN', 'Detached shell jobs cannot be authorized.')
+      targets = [cwd]
+      if (base || mode || ex.permission === 'read-only') {
+        assertWorkspaceTraversal(cwd, protectedRoots)
+        // 无单次只读掩码的 rc.5 不能隔离任意脚本对凭据的读取。只把可界定的字面 shell 效果交给模型；不透明代码留给人工。
+        const argv = literalCommand(cmd)
+        shellReadOnly = !base && !!argv && ['pwd','ls','wc'].includes(argv[0]!)
+        const literalPython = /^python3?\s+-c\s+(?:"print\((?:[\d .+*\/-]+|'[\w .-]*')\)"|'print\((?:[\d .+*\/-]+|"[\w .-]*")\)')$/u.test(cmd)
+        if (argv && highImpactFileCommands.has(argv[0]!)) {
+          const operands = onlyFlags(argv.slice(1), argv[0] === 'rm' ? /^(?:-[rRfiIv]+|--recursive|--force)$/u : /^(?:-[fi]+|--force)$/u)
+          if (!operands?.length) manualReason = 'File flags or targets cannot be bounded before execution.'
+          else {
+            targets = operands.map(raw => {
+              const directory = lstatSync(resolve(cwd, raw), { throwIfNoEntry: false })?.isDirectory()
+              const target = verifiedGuardTarget(cwd, raw, directory ? 'dir' : 'create', protectedRoots)
+              if (directory) {
+                assertWorkspaceTraversal(target, protectedRoots)
+                if (argv[0] !== 'rm') manualReason = 'A directory copy or move has implicit or recursive targets.'
+              }
+              if (ex.allowedReadPaths?.some(p => inGuardRoot(target, p))) throw new Error('Assigned input is read-only.')
+              return target
+            })
+            if (argv[0] !== 'rm' && operands.length !== 2) manualReason = 'Copy or move requires exact source and destination files.'
+          }
+        } else if (argv?.[0] === 'git' && argv[1] === 'commit' && argv.length === 4 && argv[2] === '-m' && checkGitDirectory(cwd, root, protectedRoots)) {
+          // Git hooks 可执行任意代码；非空的可执行自定义 hook 不能借用提交授权。
+          const git = join(cwd, '.git')
+          if (pathPresent(git) ? !workspaceGitConfigSafe(root, git, protectedRoots) || !plainGitMetadata(git) : cwd !== root || pathPresent(join(cwd,'HEAD'))) manualReason = 'Git metadata, executable hooks or an implicit repository need manual inspection.'
+        } else if (argv?.[0] === 'curl' && argv.length === 3 && argv[1] === '-q' && /^https:\/\/[\w.-]+(?:\/[\w.\-/%?=:+]*)?$/u.test(argv[2]!)) {
+          shellReadOnly = true
+          // -q 必须是首个参数以禁用 .curlrc；这里只允许单一 HTTPS GET 到 stdout，无文件读写参数或重定向。
+        } else if (literalPython || argv?.length === 2 && /^python3?$/u.test(argv[0]!) && argv[1] === '--version') {
+          shellReadOnly = true
+          if (['sitecustomize', 'usercustomize'].some(s => ['.py', '.pyc', ''].some(suffix => pathPresent(join(cwd, s + suffix))))) manualReason = 'Python startup code in the working directory requires manual inspection.'
+        } else if (base || !argv || !['pwd','ls','wc','mkdir'].includes(argv[0]!)) {
+          // 不透明脚本、管道和联网程序仍经过二层裁决；没有进程读取隔离的宿主不能将模型同意转换为任意代码许可。
+          manualReason = 'This host cannot confine the indirect file effects of the proposed command. Manual confirmation is required.'
+        }
+      }
+    } else {
+      const file = ['write','edit','read','read_image'].includes(name), raw = file ? args.file_path : args.path ?? root
+      if (!nonblank(raw)) return bad('Expected an explicit path.')
+      const kind = name === 'write' ? 'create' : name === 'edit' ? 'write' : file || name === REGISTER_ARTIFACT ? 'read' : name === STUDIO_LIST_DIRECTORY ? 'dir' : 'search'
+      targets = [verifiedGuardTarget(root, raw, kind, protectedRoots)]
+      if (mutation && ex.allowedReadPaths?.includes(targets[0]!)) return hard('STUDIO_TOOL_FORBIDDEN', 'Assigned inputs are read-only.')
+      if (base && name === REGISTER_ARTIFACT) return hard('STUDIO_TOOL_FORBIDDEN', 'Only bound workspace files can be registered as task outputs.')
+      if (base && (name === STUDIO_LIST_DIRECTORY || name === 'grep' && lstatSync(targets[0]!).isDirectory())) manualReason = 'External directory enumeration or recursive content reads require manual inspection.'
+    }
+  } catch { return hard('STUDIO_TOOL_FORBIDDEN', 'Protected, aliased, missing or unverifiable target.') }
+  const readOnlyShell = name === 'bash' && ex.permission === 'read-only'
+  const upgrade = mutation && !shellReadOnly && ex.permission === 'read-only', externalWrite = mutation && !shellReadOnly && targets.some(p => !inGuardRoot(root, p))
+  if (upgrade && !mode || externalWrite && mode !== 'danger-full-access') return bad('This mutation requires an explicit call-local sandbox mode and nonblank justification.')
+  if (!base && !mode && !upgrade && !externalWrite && !readOnlyShell) return { kind: 'allow' }
+  return { kind: 'review', proposal: { toolName: name, canonicalArgs: args, targetPaths: targets, requestedSandboxMode: mode ?? null,
+    denyCode: externalWrite ? 'STUDIO_OUTSIDE_WORKSPACE' : upgrade || readOnlyShell ? 'STUDIO_READ_ONLY_VIOLATION' : base?.code ?? 'STUDIO_ESCALATION_FORBIDDEN',
+    isReadOnlyUpgrade: upgrade, needsNativeApproval: !!mode && mode !== ex.permission, ...(manualReason && { manualReason }) } }
+}
+
+/** Git 提交会隐式打开 index、对象库、引用及钩子；不接受指向别处的库、可执行 hook 与重定向工作树的配置。 */
+function plainGitMetadata(root: string): boolean {
+  if (['commondir','config.worktree','modules','objects/info/alternates','objects/info/http-alternates','info/grafts'].some(p => pathPresent(join(root, p)))) return false
+  const config = join(root, 'config')
+  if (pathPresent(config)) {
+    const fd = openSync(config, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      const stat = fstatSync(fd)
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size > 64 * 1024) return false
+      const bytes = Buffer.alloc(stat.size + 1), n = readSync(fd, bytes, 0, bytes.length, 0)
+      if (n !== stat.size) return false
+      const lines = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, n)).split(/\r?\n/u)
+      if (lines.some(line => !/^\s*(?:$|[#;]|\[(?:core|user|remote "[\w.-]+"|branch "[\w./-]+")\]\s*$|(?:repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|name|email|url|fetch|remote|merge)\s*=\s*[^\\\0]*$)/iu.test(line))) return false
+    } finally { closeSync(fd) }
+  }
+  const dirs = [root]; let budget = 2048
+  while (dirs.length) {
+    const path = dirs.pop()!, dir = opendirSync(path)
+    try {
+      for (let entry; (entry = dir.readSync());) {
+        if (--budget < 0) return false
+        const target = join(path, entry.name), stat = lstatSync(target)
+        if (stat.isDirectory()) dirs.push(target)
+        else if (!stat.isFile() || stat.nlink !== 1 || path === join(root,'hooks') && !entry.name.endsWith('.sample')) return false
+      }
+    } finally { dir.closeSync() }
+  }
+  return true
 }
 
 /** 递归排序 JSON 对象键，保证同一工具、参数与拒绝码不因键的传输顺序而重复登记。 */

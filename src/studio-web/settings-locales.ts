@@ -1,5 +1,11 @@
 /** 设置文案使用产品概念。宿主错误码只用于选择说明，不直接显示异常原文。 */
 export const configurationEn = {
+  'section.security': 'Security & Guard', guardMode: 'Guard mode', guardModel: 'Guard model', guardMaxReviews: 'Maximum review attempts',
+  'guardMode.semantic': 'Semantic Guard (default)', 'guardMode.off': 'Off — manual confirmation',
+  guardModeHint: 'Semantic Guard checks actions outside the safe baseline against your instructions. With Guard off, these actions need your confirmation. Hard limits still apply in both modes.',
+  guardModelHint: 'Choose a model for Guard. If no model is available, actions requiring review go to you for confirmation.',
+  guardReviewsHint: 'Allow 0–3 reviews of a denied action. The default is 1; choose 0 to disable reviews.',
+  guardReviewsInvalid: 'Enter a whole number from 0 to 3 for the review limit.',
   'section.storage': 'Storage and artifacts', assetPolicy: 'Managed file policy', assetPolicyHint: 'Limits apply to managed copies. Path references do not count toward the storage quota.',
   'assetPolicy.quotaMb': 'Managed storage quota (MB)', 'assetPolicy.maxFileMb': 'Single upload or snapshot limit (MB)', 'assetPolicy.retentionDays': 'Retention after task completion (days)',
   assetPolicyInvalid: 'Use whole numbers: quota 1–1048576 MB, single file 1–1024 MB, retention 0–36500 days.',
@@ -132,6 +138,12 @@ export const configurationEn = {
 } as const
 
 export const configurationZh: Record<keyof typeof configurationEn, string> = {
+  'section.security': '安全与 Guard', guardMode: 'Guard 模式', guardModel: 'Guard 模型', guardMaxReviews: '纠错复核次数上限',
+  'guardMode.semantic': '语义 Guard 代批（默认）', 'guardMode.off': '关闭，转人工确认',
+  guardModeHint: '语义 Guard 会根据你的指令审查超出安全基线的动作。关闭后，这些动作都需由你确认。两种模式均不能越过安全红线。',
+  guardModelHint: '为 Guard 选择独立模型。没有可用模型时，需要审查的动作会转交你确认。',
+  guardReviewsHint: '同一被拒动作可复核 0–3 次，默认 1 次。设为 0 即关闭复核。',
+  guardReviewsInvalid: '复核次数上限须为 0 到 3 之间的整数。',
   'section.storage': '存储与产物', assetPolicy: '受管文件存储策略', assetPolicyHint: '以下限制适用于受管副本。本机路径引用不占用受管配额。',
   'assetPolicy.quotaMb': '受管存储总配额（MB）', 'assetPolicy.maxFileMb': '单文件上传或快照上限（MB）', 'assetPolicy.retentionDays': '任务完结后副本保留天数',
   assetPolicyInvalid: '请输入整数：总配额 1–1048576 MB，单文件 1–1024 MB，保留期 0–36500 天。',

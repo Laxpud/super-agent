@@ -16,6 +16,9 @@ export type FeishuConfiguration = { mode: 'disabled' } | { mode: 'conversation';
 export type { WorkerModelDefaultsConfig, WorkerModelRouteConfig }
 export interface StudioAssetPolicy { quotaMb: number; maxFileMb: number; retentionDays: number }
 export const DEFAULT_ASSET_POLICY: Readonly<StudioAssetPolicy> = Object.freeze({ quotaMb: 2048, maxFileMb: 50, retentionDays: 30 })
+export type StudioGuardMode = 'off' | 'semantic'
+export const DEFAULT_GUARD_MODE: StudioGuardMode = 'semantic'
+export const DEFAULT_GUARD_MAX_REVIEWS = 1
 export const STUDIO_DB = 'managed-worker.sqlite'
 
 /** 仅由部署层登记；不属于 StudioConfiguration，也不允许通过保存请求覆盖。 */
@@ -34,6 +37,8 @@ export interface StudioConfiguration {
   leaderModel: StudioModel | null
   advisorModel?: StudioModel | null
   guardModel?: StudioModel | null
+  guardMode?: StudioGuardMode
+  guardMaxReviews?: number
   workerModelRoutes: WorkerModelRouteConfig[]
   workerModelDefaults: WorkerModelDefaultsConfig
   defaultWorkerPermission: StudioWorkerPermission

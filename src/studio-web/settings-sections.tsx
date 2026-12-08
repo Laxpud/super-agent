@@ -1,7 +1,7 @@
 /** 分组呈现实际可配置项；所有依赖校验仍由宿主执行，前端只提前提示可修正的输入。 */
 import { useMemo, useState } from 'react'
 import type { StudioModel } from '../studio/protocol.ts'
-import { capabilities, costs, DEFAULT_ASSET_POLICY, speeds, routeRoles, taskProfiles } from '../studio/settings-protocol.ts'
+import { capabilities, costs, DEFAULT_ASSET_POLICY, DEFAULT_GUARD_MAX_REVIEWS, DEFAULT_GUARD_MODE, speeds, routeRoles, taskProfiles } from '../studio/settings-protocol.ts'
 import type { StudioConfiguration, WorkerModelRouteConfig } from '../studio/settings-protocol.ts'
 import { blankModel, ModelEditor, SettingSelect, SettingText, type ModelCatalog } from './settings-fields.tsx'
 import { fetchAssetStorage, runAssetGc } from './api.ts'
@@ -37,7 +37,10 @@ export function configurationProblem(value: StudioConfiguration) {
   if (rows.length > 64 || ids.size !== rows.length || rows.some(row => !identifier(row.id) || !filledModel(row))
     || Object.values(value.workerModelDefaults).some(id => !rows.some(row => row.id === id && (row.allowedRoles?.includes('worker') ?? true)))) return { section: 'workers', key: 'workerPolicyInvalid' } as const
   if (!absolute(value.studioCwd)) return { section: 'advanced', key: 'configError.STUDIO_WORKSPACE_INVALID' } as const
-  if ([value.advisorModel, value.guardModel].some(model => model && !filledModel(model))) return { section: 'workers', key: 'modelChoice' } as const
+  if (value.advisorModel && !filledModel(value.advisorModel)) return { section: 'workers', key: 'modelChoice' } as const
+  if (value.guardModel && !filledModel(value.guardModel)) return { section: 'security', key: 'modelChoice' } as const
+  const reviews = value.guardMaxReviews
+  if (reviews !== undefined && (!Number.isInteger(reviews) || reviews < 0 || reviews > 3)) return { section: 'security', key: 'guardReviewsInvalid' } as const
   if ([value.assistantModel, value.leaderModel].some(model => model && !filledModel(model))) return { section: 'advanced', key: 'modelChoice' } as const
 }
 
@@ -120,8 +123,29 @@ export function WorkerSettings({ value, models, change }: Fields) {
         change({ workerModelDefaults: defaults })
       }} />
     </fieldset>)}
-    {(['advisorModel', 'guardModel'] as const).map(key => <ModelEditor key={key} title={t(key)} value={value[key] ?? null}
-      options={models} disableLabel={t('notSpecified')} change={model => change({ [key]: model })} />)}
+    <ModelEditor title={t('advisorModel')} value={value.advisorModel ?? null} options={models} disableLabel={t('notSpecified')}
+      change={advisorModel => change({ advisorModel })} />
+  </section>
+}
+
+export function GuardSettings({ value, models, change }: Fields) {
+  const { t } = useStudio()
+  // 缺省值仅用于显示，不能在打开设置或修改另一项时把它们写入旧配置草稿。
+  const mode = value.guardMode ?? DEFAULT_GUARD_MODE, reviews = value.guardMaxReviews ?? DEFAULT_GUARD_MAX_REVIEWS
+  return <section className="as-card as-fields"><h3>{t('section.security')}</h3>
+    <SettingSelect label={t('guardMode')} value={mode} change={guardMode => {
+      if (guardMode === 'semantic' || guardMode === 'off') change({ guardMode })
+    }}>
+      <option value="semantic">{t('guardMode.semantic')}</option><option value="off">{t('guardMode.off')}</option>
+    </SettingSelect>
+    <p className="as-muted">{t('guardModeHint')}</p>
+    <ModelEditor title={t('guardModel')} value={value.guardModel ?? null} options={models} disableLabel={t('notSpecified')}
+      change={guardModel => change({ guardModel })} />
+    <p className="as-muted">{t('guardModelHint')}</p>
+    <label className="as-setting-field">{t('guardMaxReviews')}
+      <input type="number" min="0" max="3" step="1" required value={Number.isFinite(reviews) ? reviews : ''}
+        onChange={event => change({ guardMaxReviews: event.currentTarget.valueAsNumber })} /></label>
+    <p className="as-muted">{t('guardReviewsHint')}</p>
   </section>
 }
 

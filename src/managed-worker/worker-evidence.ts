@@ -1,7 +1,7 @@
 import { isAbsolute, relative, sep } from 'node:path'
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import type { StudioChangedFile, StudioCheckResult, StudioCommandCheck } from '../studio/protocol.ts'
-import { isWorkerCheckCommand } from './worker-guard.ts'
+import { isWorkerCheckCommand, verifiedGuardTarget, type SemanticProposal } from './worker-guard.ts'
 import { resolveWorkspaceTarget } from './workspace.ts'
 
 const FILE_LIMIT = 64
@@ -46,6 +46,7 @@ export class WorkerEvidence {
   private readonly changedFiles: StudioChangedFile[] = []
   private readonly checks: StudioCommandCheck[] = []
   private readonly fileKeys = new Set<string>()
+  private readonly approved = new WeakMap<ObservedTool, SemanticProposal>()
   private readonly pendingChecks = new Map<ObservedTool, { command: string; workdir: string }>()
   private omittedChangedFiles = 0
   private omittedChecks = 0
@@ -54,12 +55,13 @@ export class WorkerEvidence {
   constructor(private readonly root: string | null, private readonly protectedRoots: readonly string[]) {}
 
   /** 在实际派发时登记待完成的检查；工作目录在执行前规范化，供缺少 cwd 的错误结果和手动停止的收据使用。 */
-  trackCheck(exec: ObservedTool): void {
+  trackCheck(exec: ObservedTool, approved?: SemanticProposal): void {
+    if (approved) this.approved.set(exec, approved)
     if (this.root === null || exec.name !== 'bash') return
     const args = record(exec.arguments)
-    if (typeof args?.command !== 'string' || !isWorkerCheckCommand(args.command)) return
+    if (typeof args?.command !== 'string' || (!approved && !isWorkerCheckCommand(args.command))) return
     try {
-      const workdir = resolveWorkspaceTarget(this.root, typeof args.workdir === 'string' ? args.workdir : undefined,
+      const workdir = approved ? verifiedGuardTarget(this.root, String(args.workdir ?? this.root), 'dir', this.protectedRoots) : resolveWorkspaceTarget(this.root, typeof args.workdir === 'string' ? args.workdir : undefined,
         { mode: 'dir', protectedRoots: this.protectedRoots, allowMissingDefaultRoot: true })
       this.pendingChecks.set(exec, { command: excerpt(args.command, 512), workdir })
     } catch { /* 无法确认工作目录时不生成宿主检查证据。 */ }
@@ -76,7 +78,12 @@ export class WorkerEvidence {
       if (typeof value?.path !== 'string' || !isAbsolute(value.path) || typeof value.after !== 'string'
         || (typeof value.before !== 'string' && value.before !== null) || value.before === value.after) return
       let path: string
-      try { path = relative(this.root, resolveWorkspaceTarget(this.root, value.path, { mode: 'write', protectedRoots: this.protectedRoots })).split(sep).join('/') }
+      try {
+        const target = this.approved.get(exec)?.targetPaths.includes(value.path)
+          ? verifiedGuardTarget(this.root, value.path, 'write', this.protectedRoots)
+          : resolveWorkspaceTarget(this.root, value.path, { mode: 'write', protectedRoots: this.protectedRoots })
+        path = relative(this.root, target).split(sep).join('/')
+      }
       catch { return }
       const key = `${exec.name}\0${path}`
       if (this.fileKeys.has(key)) return
@@ -87,7 +94,7 @@ export class WorkerEvidence {
     }
     if (!pending) return
     const foreground = value?.kind === 'foreground' ? value : undefined
-    const actualCwd = typeof foreground?.cwd === 'string' ? withinWorkspace(this.root, foreground.cwd, this.protectedRoots) : undefined
+    const actualCwd = this.approved.has(exec) && pending.workdir === foreground?.cwd ? pending.workdir : typeof foreground?.cwd === 'string' ? withinWorkspace(this.root, foreground.cwd, this.protectedRoots) : undefined
     const exitCode = typeof foreground?.exitCode === 'number' && Number.isSafeInteger(foreground.exitCode) ? foreground.exitCode : null
     const signal = typeof foreground?.signal === 'string' ? excerpt(foreground.signal, 80) : null
     const timedOut = foreground?.timedOut === true || value?.kind === 'promoted'

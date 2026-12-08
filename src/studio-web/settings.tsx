@@ -190,7 +190,9 @@ export function Settings({ section = 'models', dirtyChange, busyChange }: {
     </nav>
     <div className="as-config-view" hidden={section !== 'models'}>
       <InputPreferences />
-      <section className="as-card as-fields"><p>{t('routingHint')}</p><Button onClick={() => select('workers')}>{t('section.workers')}</Button></section>
+      <section className="as-card as-fields"><p>{t('routingHint')}</p><div className="as-actions">
+        <Button onClick={() => select('workers')}>{t('section.workers')}</Button>
+        <Button onClick={() => select('security')}>{t('section.security')}</Button></div></section>
       <DialogueModels models={models} reload={catalog.reload} locked={hostBusy || updatesBusy} dirtyChange={setModelDirty} busyChange={setModelBusy} />
       <section className="as-card as-fields">
         <div className="as-meta"><h3>{t('feishuConnection')}</h3>

@@ -12,7 +12,7 @@ import { currentPresetId } from '../infra/preset-names.ts'
 import { resolveLoadedBuildInfo } from '../studio/build-info.ts'
 import { isStudioLoopbackOrigin, openStudioHealthSocket } from '../studio/health.ts'
 import { StudioSelfUpdate } from '../studio/self-update.ts'
-import { DEFAULT_ASSET_POLICY, type StudioAssetPolicy, type StudioSelfUpdateConfig } from '../studio/settings-protocol.ts'
+import { DEFAULT_ASSET_POLICY, DEFAULT_GUARD_MAX_REVIEWS, DEFAULT_GUARD_MODE, type StudioGuardMode, type StudioAssetPolicy, type StudioSelfUpdateConfig } from '../studio/settings-protocol.ts'
 import { StudioConfigurationControl } from '../studio/configuration.ts'
 import { studioTaskText } from '../studio/domain.ts'
 import { FeishuConversationConfig, feishuSourceScope, validateFeishuInbox, type FeishuBindingConfig } from '../studio/feishu-binding.ts'
@@ -21,7 +21,7 @@ import { StudioFeishuConversation } from '../studio/feishu.ts'
 import { StudioFeishuSetup } from '../studio/feishu-setup.ts'
 import { registerStudioHttp } from '../studio/http.ts'
 import { StudioError } from '../studio/pending.ts'
-import { CONSULT_ADVISOR, FORWARD_PROJECT, isStudioInternalSession, LIST_PROJECTS, PREPARE_SELF_UPDATE, PROPOSE_PROJECT, REGISTER_ARTIFACT, WORKER_DELEGATE, WORKER_READ, type FeishuState,
+import { CONSULT_ADVISOR, GUARD_REVIEW, FORWARD_PROJECT, isStudioInternalSession, LIST_PROJECTS, PREPARE_SELF_UPDATE, PROPOSE_PROJECT, REGISTER_ARTIFACT, WORKER_DELEGATE, WORKER_READ, type FeishuState,
   type StudioModel, type StudioRole, type StudioWorkerPermission } from '../studio/protocol.ts'
 import { StudioService } from '../studio/service.ts'
 import { StudioCredentials } from '../studio/settings-credentials.ts'
@@ -35,7 +35,8 @@ import { ManagedWorkerStore } from './store.ts'
 import { LegacyWorkerDefaultsConfig, LegacyWorkerRouteConfig, migrateWorkerModels, WorkerModelDefaultsConfig, WorkerModelPolicy,
   WorkerModelRouteConfig } from './text-worker-model-policy.ts'
 import { summarizeGuardAction } from './worker-evidence.ts'
-import { evaluateWorkerToolCall, guardActionFingerprint, STUDIO_LIST_DIRECTORY, workerSandboxMatches, workerToolAllowlist, type WorkerSandboxPolicy } from './worker-guard.ts'
+import { StudioGuardRuntime } from './guard-runtime.ts'
+import { classifySemanticCall, type GuardClassification, type WorkerGuardDenial, evaluateWorkerToolCall, guardActionFingerprint, STUDIO_LIST_DIRECTORY, workerSandboxMatches, workerToolAllowlist, type WorkerSandboxPolicy } from './worker-guard.ts'
 import { verifyWorkspaceIdentity } from './workspace.ts'
 
 export const name = 'agent-studio-managed-worker'
@@ -49,6 +50,8 @@ export interface StudioHostConfig {
   leaderModel?: StudioModel
   advisorModel?: StudioModel | null
   guardModel?: StudioModel | null
+  guardMode?: StudioGuardMode
+  guardMaxReviews?: number
   workerModelRoutes: WorkerModelRouteConfig[]
   workerModelDefaults: WorkerModelDefaultsConfig
   defaultWorkerPermission: StudioWorkerPermission
@@ -56,6 +59,13 @@ export interface StudioHostConfig {
   studioFeishuCredentialId?: string
   studioDirectoryToken?: string
   selfUpdate?: StudioSelfUpdateConfig
+}
+
+/** 没有代批模型时保留 V1 原有的权限与工具展示；不借用普通 Worker 路由或宿主默认模型。 */
+export function semanticGuardModel(config: Pick<StudioHostConfig, 'guardMode' | 'guardModel' | 'workerModelRoutes'>): StudioModel | undefined {
+  if ((config.guardMode ?? DEFAULT_GUARD_MODE) !== 'semantic') return
+  const route = config.guardModel ?? config.workerModelRoutes.find(r => r.allowedRoles?.includes('guard'))
+  return route && { provider: route.provider, model: route.model, ...(route.reasoningEffort && { reasoningEffort: route.reasoningEffort }) }
 }
 
 const roleModel: s<StudioModel> = s.object({ provider: s.string().required(), model: s.string().required(), reasoningEffort: s.string() })
@@ -68,6 +78,8 @@ const hostFields = s.object({
   leaderModel: s.union([s.const(null), roleModel]),
   advisorModel: s.union([s.const(null), roleModel]),
   guardModel: s.union([s.const(null), roleModel]),
+  guardMode: s.union(['off' as const, 'semantic' as const]),
+  guardMaxReviews: s.natural().max(3),
   workerModelRoutes: s.union([s.const(null), s.array(WorkerModelRouteConfig).max(64)]),
   workerModelDefaults: s.union([s.const(null), WorkerModelDefaultsConfig]),
   defaultWorkerPermission: s.union(['read-only' as const, 'workspace-write' as const]).default('read-only')
@@ -102,6 +114,7 @@ export const Config: s<Record<string, unknown>, StudioHostConfig> = s.transform(
   return {
     stateDir: value.stateDir, studioCwd, defaultWorkerPermission: value.defaultWorkerPermission ?? 'read-only',
     advisorModel: value.advisorModel ?? null, guardModel: value.guardModel ?? null,
+    ...(value.guardMode != null && { guardMode: value.guardMode }), ...(value.guardMaxReviews != null && { guardMaxReviews: value.guardMaxReviews }),
     ...(value.assetPolicy && { assetPolicy: { quotaMb: value.assetPolicy.quotaMb!, maxFileMb: value.assetPolicy.maxFileMb!, retentionDays: value.assetPolicy.retentionDays! } }),
     ...migrateWorkerModels(value.workerModelRoutes ?? undefined, value.workerModelDefaults ?? undefined, value.textWorkerRoutes ?? undefined, value.textWorkerDefaults ?? undefined),
     ...(value.assistantModel ? { assistantModel: value.assistantModel } : {}),
@@ -118,7 +131,7 @@ interface CommandResult { kind: 'success' | 'error'; text: string }
 interface StudioScope { role: StudioRole; selfUpdate: boolean; consult: boolean; dispose(): void }
 const presets: Record<StudioRole, string> = { assistant: ASSISTANT_PRESET, leader: LEADER_PRESET, worker: WORKER_PRESET }
 const roleForPreset = (preset: string | null) => (Object.keys(presets) as StudioRole[]).find(role => presets[role] === preset)
-const studioTools = new Set([CONSULT_ADVISOR, WORKER_DELEGATE, WORKER_READ, LIST_PROJECTS, PREPARE_SELF_UPDATE, PROPOSE_PROJECT, FORWARD_PROJECT, STUDIO_LIST_DIRECTORY, REGISTER_ARTIFACT])
+const studioTools = new Set([CONSULT_ADVISOR, GUARD_REVIEW, WORKER_DELEGATE, WORKER_READ, LIST_PROJECTS, PREPARE_SELF_UPDATE, PROPOSE_PROJECT, FORWARD_PROJECT, STUDIO_LIST_DIRECTORY, REGISTER_ARTIFACT])
 const denied = 'Studio tool denied: INVALID_EXECUTION'
 const revokedWorker = { code: 'STUDIO_EXECUTION_INACTIVE', reason: 'Studio tool denied (STUDIO_EXECUTION_INACTIVE): Worker authorization was revoked.',
   needsOwnerDecision: false } as const
@@ -294,6 +307,18 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
   studio = service
   const sessions = service.sessions
   const assistant = new StudioAssistant(ctx, store, sessions, models, ready, cwd, config.selfUpdate?.repoPath, config.advisorModel)
+  const guardModel = semanticGuardModel(config)
+  if (guardModel) assistant.semantic = new StudioGuardRuntime({
+    store, model: guardModel, maxReviews: config.guardMaxReviews ?? DEFAULT_GUARD_MAX_REVIEWS,
+    execution: agent => !revokedExecutions.has(agent) && ready(agent, 'worker') && assistant.executionCurrent(agent) ? assistant.workerAuthority(agent)?.execution : undefined,
+    classify: (agent, call) => workerClassification(agent, call), observe: (exec, proposal) => assistant.observeDispatch(exec, proposal),
+    invoke: async (request, projectId) => (await assistant.advisor.isolatedTurn({ ...request, projectId, current: () => channelReady() && !writesPaused() })).text,
+    intercept: (agent, refusal, fp, summary) => intercept(agent, refusal, fp, '语义 Guard 转人工确认', summary),
+    denied(agent, fingerprint) {
+      const active = assistant.workerExecution(agent)
+      if (active && store.recordSemanticDenial(active.execution, fingerprint, active.evidence.result())) { revoke(agent); sessions.notifyForwardTask(active.execution.taskId) }
+    },
+  })
   const intake = new StudioProjectIntake(store, sessions)
   const projects = new StudioProjectControl(store, sessions, ready)
   if (binding && feishuSdk) channel = new StudioFeishuConversation(feishuSdk, binding, service.feishu, channelReady,
@@ -335,9 +360,9 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
     if (role !== 'worker') ctx.permissionPresets.set?.(agent.session, 'read-only')
     const authority = role === 'worker' ? assistant.workerAuthority(agent) : undefined
     const allow = authority ? workerToolAllowlist(authority.workspacePath, authority.permission,
-      { active: !authority.signal.aborted && store.executionCurrent(authority.execution), allowedReadPaths: authority.allowedReadPaths }) : []
+      { active: !authority.signal.aborted && store.executionCurrent(authority.execution), allowedReadPaths: authority.allowedReadPaths }, !!assistant.semantic) : []
     // rc.5 限制的是继承工具，原生 API 会拒绝传入 Agent 自己注册的工具名。
-    const inherited = allow.filter(name => name !== STUDIO_LIST_DIRECTORY && name !== REGISTER_ARTIFACT && (name !== 'bash' || process.platform !== 'win32'))
+    const inherited = allow.filter(name => name !== STUDIO_LIST_DIRECTORY && name !== REGISTER_ARTIFACT && name !== GUARD_REVIEW && (name !== 'bash' || process.platform !== 'win32'))
     const dispose: Array<() => void> = [agent.ctx.tools.restrict({ allow: inherited })]
     try {
       dispose.push(assistant.install(agent, role))
@@ -354,32 +379,47 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
     }
   }
 
-  function workerRefusal(agent: Agent, exec: Readonly<ToolExecution>) {
-    if (revokedExecutions.has(agent)) return revokedWorker
+  function workerClassification(agent: Agent, exec: Pick<ToolExecution, 'name' | 'arguments' | 'signal' | 'parent'>): GuardClassification {
+    if (revokedExecutions.has(agent)) return { kind: 'deny', refusal: revokedWorker }
     const execution = roleReady(agent, 'worker') ? assistant.workerExecution(agent) : undefined
     // 启动时的清单决定展示哪些工具；真正读取材料前重新核验任务归属、源文件指纹与 CAS 状态。
     if (execution?.active && execution.allowedReadPaths?.length && (exec.name === 'read' || exec.name === 'read_image')) {
       execution.allowedReadPaths = store.assets.readablePathsForTask(execution.execution.taskId)
     }
-    const refusal = evaluateWorkerToolCall({ name: exec.name, arguments: exec.arguments, parent: exec.parent, signal: exec.signal,
+    const input = { name: exec.name, arguments: exec.arguments, parent: exec.parent, signal: exec.signal,
       execution, sandbox: assistant.workerSandbox(agent), protectedRoots: store.protectedRoots,
-      sessionDirectoryMatches: !execution || sessionDirectoryMatches(agent, execution.workspacePath) })
-    if (refusal?.needsOwnerDecision && execution?.active) {
-      // 先吊销当前 Agent，再安排取消；之后的数据库、通知或取消失败都不能重新开放工具。
-      revokedExecutions.add(agent)
-      queueMicrotask(() => {
-        try { if (current(agent)) agent.cancel({ kind: 'hook', reason: 'Studio Worker authorization ended after a guard interception.' }) }
-        catch { ctx.logger.warn('Studio could not cancel the intercepted Worker') }
-        finally { wake() }
-      })
-      try {
-        const result = store.recordGuardInterception(execution.execution, refusal,
-          guardActionFingerprint(exec.name, exec.arguments, refusal.code), summarizeGuardAction(exec.name),
-          sessions.taskOrigin(execution.execution.taskId), execution.evidence.result())
-        if (result.recorded) sessions.notifyForwardTask(execution.execution.taskId, !!result.pendingId)
-      } catch { ctx.logger.warn('Studio could not persist the full Worker guard interception') }
-    }
-    return refusal
+      sessionDirectoryMatches: !execution || sessionDirectoryMatches(agent, execution.workspacePath) }
+    if (assistant.semantic && execution?.workspacePath) return classifySemanticCall({ ...input, protectedRoots: store.guardProtectedRoots })
+    const refusal = evaluateWorkerToolCall(input)
+    return refusal ? { kind: 'deny', refusal } : { kind: 'allow' }
+  }
+  function revoke(agent: Agent) {
+    revokedExecutions.add(agent)
+    store.auditStore.tickets.revokeAgent(agent.id)
+    queueMicrotask(() => {
+      try { if (current(agent)) agent.cancel({ kind: 'hook', reason: 'Studio Worker authorization ended after a guard interception.' }) }
+      catch { ctx.logger.warn('Studio could not cancel the intercepted Worker') }
+      finally { wake() }
+    })
+  }
+  function intercept(agent: Agent, refusal: WorkerGuardDenial, fingerprint: string, action: string, guardSummary?: string) {
+    const execution = assistant.workerExecution(agent)
+    if (!execution?.active || !refusal.needsOwnerDecision) return
+    revoke(agent)
+    try {
+      const result = store.recordGuardInterception(execution.execution, refusal, fingerprint, action,
+        sessions.taskOrigin(execution.execution.taskId), execution.evidence.result(), guardSummary)
+      if (result.recorded) sessions.notifyForwardTask(execution.execution.taskId, !!result.pendingId)
+    } catch { ctx.logger.warn('Studio could not persist the full Worker guard interception') }
+  }
+  function classifyOrIntercept(agent: Agent, exec: Readonly<ToolExecution>): GuardClassification {
+    const taskId = assistant.workerAuthority(agent)?.execution.taskId
+    if (taskId && store.auditStore.isReviewInFlight(taskId)) return { kind: 'deny', refusal: {
+      code: 'STUDIO_TOOL_FORBIDDEN', reason: 'No action may execute during a correction review.', needsOwnerDecision: false } }
+    const decision = workerClassification(agent, exec)
+    if (decision.kind === 'deny' && decision.refusal.needsOwnerDecision) intercept(agent, decision.refusal,
+      guardActionFingerprint(exec.name, exec.arguments, decision.refusal.code), summarizeGuardAction(exec.name))
+    return decision
   }
 
   // rc.5 支持结构化拒绝；仓库保留上游 Ticket 的旧版依赖声明，只在此适配 Studio 入口。
@@ -396,8 +436,9 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
       if (!role && !record && !isStudioInternalSession(agent.id)) return studioTools.has(exec.name) ? denied : undefined
       if (record?.role === 'advisor') return denied
       if (role === 'worker') {
-        const refusal = workerRefusal(agent, exec)
-        return refusal ? workerGuardResult(refusal) : undefined
+        const decision = classifyOrIntercept(agent, exec)
+        assistant.semantic?.observeProposal(agent, decision)
+        return decision.kind === 'deny' ? workerGuardResult(decision.refusal) : undefined
       }
       if (!role || exec.parent !== undefined || !ready(agent, role) || !sessions.canAsk(agent)) return denied
       if (exec.name === CONSULT_ADVISOR || exec.name === WORKER_READ || (role === 'assistant' && exec.name === LIST_PROJECTS)) return undefined
@@ -418,8 +459,9 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
       || sessions.isExistingTaskReply(agent))) throw new StudioError('EXPECTED_EXACT_OWNER_REQUEST', 'Studio forwarding requires the exact current Assistant owner request.')
     if (agent && revokedExecutions.has(agent)) throw new StudioError(revokedWorker.code, revokedWorker.reason)
     if (agent && (scopes.get(agent)?.role === 'worker' || inferred(agent) === 'worker' || assistant.workerAuthority(agent))) {
-      const refusal = workerRefusal(agent, exec)
-      if (refusal) throw new StudioError(refusal.code, refusal.reason)
+      const decision = classifyOrIntercept(agent, exec)
+      if (decision.kind === 'deny') throw new StudioError(decision.refusal.code, decision.refusal.reason)
+      if (assistant.semantic && assistant.workerAuthority(agent)?.workspacePath) return assistant.semantic.dispatch(agent, exec, decision, next)
       assistant.observeDispatch(exec)
     } else if (agent && (scopes.get(agent)?.role === 'leader' || inferred(agent) === 'leader') && !sessions.activeLeader(agent)) {
       throw new StudioError('STALE_LEADER', 'The current Leader binding changed.')
@@ -428,7 +470,7 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
   })
   toolEvents.on('tools/result', (exec, result) => { if (available) assistant.observeToolResult(exec, result); return undefined })
   ctx.on('agent/created', ({ agent }) => { if (available && !applyingSettings) configure(agent); return undefined })
-  ctx.on('agent/disposed', ({ agent }) => { sessions.disposed(agent); scopes.get(agent)?.dispose(); scopes.delete(agent) })
+  ctx.on('agent/disposed', ({ agent }) => { store.auditStore.tickets.revokeAgent(agent.id); sessions.disposed(agent); scopes.get(agent)?.dispose(); scopes.delete(agent) })
   ctx.on('agent-preset/selected', (id, selected) => {
     if (!roleForPreset(currentPresetId(selected))) return
     const agent = ctx.agents.get(id as SessionId)

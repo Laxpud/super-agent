@@ -16,6 +16,7 @@ const feishu = z.discriminatedUnion('mode', [z.strictObject({ mode: z.literal('d
 // 部署层的 selfUpdate 不属于可写配置草稿；严格对象也会拒绝回传只读的登记提示。
 const config = z.strictObject({ stateDir: path.min(1), studioCwd: path.min(1), assistantModel: model.nullable(), leaderModel: model.nullable(),
   advisorModel: model.nullable().exactOptional(), guardModel: model.nullable().exactOptional(),
+  guardMode: z.enum(['off', 'semantic']).exactOptional(), guardMaxReviews: z.int().min(0).max(3).exactOptional(),
   assetPolicy: z.strictObject({ quotaMb: z.int().positive().max(1_048_576), maxFileMb: z.int().positive().max(1024), retentionDays: z.int().nonnegative().max(36_500) }).exactOptional(),
   feishu, workerModelRoutes: z.array(model.extend({ id, capabilityTier: z.enum(capabilities).exactOptional(), costTier: z.enum(costs).exactOptional(),
     speedTier: z.enum(speeds).exactOptional(), allowedRoles: z.array(z.enum(routeRoles)).max(3).exactOptional(),

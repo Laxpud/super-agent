@@ -1,12 +1,14 @@
 // 使用当前安装的 rc.5 验证 Studio 的真实 Web 授权、Session 生命周期和合成模型流程。
 // 启动单独的进程：env -i PATH=/usr/bin:/bin HOME="$HOME" DSH_INSTALL_DIR="$DSH_INSTALL_DIR" "$DSH_NODE_EXECUTABLE" tests/fixtures/studio-runtime.smoke.mjs
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { setTimeout as pause } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
+const stageC = process.argv.includes('--stage-c-only')
 const install = process.env.DSH_INSTALL_DIR
 assert.ok(install && isAbsolute(install), 'Set DSH_INSTALL_DIR to the installed CLI package directory.')
 const anchored = createRequire(join(install, 'package.json'))
@@ -101,7 +103,7 @@ async function completed(id, room = conversationId) {
 const invoke = (id, text, room = conversationId) => post('send', { conversationId: room, requestId: id, text })
 const textBlock = text => ({ type: 'text', text })
 
-try {
+async function smoke() {
   process.env.DSH_HOME = join(fixture, 'dsh')
   process.env.DSH_TELEMETRY_DISABLED = '1'
   // 子进程只运行自带的检查脚本；为精简 env 提供当前 Node 发行版的 npm，并禁止 npm 联网。
@@ -122,6 +124,7 @@ try {
     { id: 'agent-default-model', config: { provider, model } },
     { id: 'agent-studio-managed-worker', disabled: false, config: { stateDir: join(fixture, 'studio'), studioCwd: workspace,
       assetPolicy: { quotaMb: 8, maxFileMb: 1, retentionDays: 0 },
+      ...(stageC && { guardMode: 'semantic', guardMaxReviews: 1, guardModel: { provider, model, reasoningEffort: high } }),
       advisorModel: { provider, model, reasoningEffort: high }, workerModelRoutes: [{ id: 'smoke-worker', provider, model: assistantModel, reasoningEffort: low }] } },
     ...['agent-studio-managed-worker-preset', 'agent-studio-assistant-preset', 'agent-studio-leader-preset']
       .map(id => ({ id, disabled: false })),
@@ -187,7 +190,16 @@ try {
         contentText(message).some(text => phase3Plans.has(text)))
       const phase3 = phase3Input && phase3Plans.get(contentText(phase3Input)[0])
       let block
-      if (system.includes('independent read-only Advisor')) {
+      if (stageC && system.includes('isolated, read-only Codex Guardian')) {
+        assert.deepEqual(tools, [])
+        assert.deepEqual([options.model, options.reasoningEffort], [model, high])
+        const bundle = JSON.parse(texts.find(text => text.startsWith('{"ownerAuthorization"')))
+        assert.equal(bundle.hostFacts.task.permission, 'read-only')
+        assert.equal(bundle.hostFacts.proposedCall.toolName, 'write')
+        assert.equal(bundle.UNTRUSTED_DATA.untrustedWorkerClaim, 'Request the exact edit.')
+        assert.ok(bundle.ownerAuthorization.ownerRequestText.includes('create reviewed.txt'))
+        block = textBlock(JSON.stringify({ decision: 'approve', riskLevel: 'low', summary: 'One requested file.', reason: 'Explicit edit.', authorizedByQuote: 'create reviewed.txt' }))
+      } else if (system.includes('independent read-only Advisor')) {
         assert.deepEqual(tools, [])
         assert.deepEqual([options.model, options.reasoningEffort], [model, high])
         const input = JSON.parse(texts.find(text => text.startsWith('{"question"')))
@@ -295,6 +307,32 @@ try {
   assert.deepEqual(configuration.config.feishu, { mode: 'disabled' })
   process.stdout.write('OK signed browser cookie, CSRF/origin gate, separate API Peer rejection, initial state/catalog\n')
 
+  if (stageC) {
+    // 当前独立 Host 只有本夹具的离线模型；真实原生文件工具、审批审计与沙箱解析器均未替换。
+    const request = `In "${workspace}" create reviewed.txt with exactly one line, then read it.`, results = [], modes = [], decisions = []
+    workspacePlans.set(request, { id: 'semantic', frontend: [['studio_delegate_task', { workspacePath: workspace }]],
+      worker: [['write', { file_path: 'reviewed.txt', content: 'verified\n', sandbox_permissions: 'workspace-write', justification: 'Request the exact edit.' }],
+        ['read', { file_path: 'reviewed.txt' }], ['write', { file_path: 'never.txt', content: 'unapproved' }]], result: 'One reviewed file.' })
+    ctx.on('session/event', (_session, event) => { if (event.type === 'approval/decided') decisions.push(event.data.outcome) })
+    ctx.on('tools/result', (exec, result) => {
+      if (!exec.callId.startsWith('offline-local-semantic-worker-')) return
+      const sandbox = ctx.sandboxPolicy.resolve({ session: exec.agent.session })
+      modes.push(sandbox.mode); assert.ok(!sandbox.additionalWritableRoots?.length); results.push(result)
+    })
+    const input = await invoke('stage-c-elevate-once', request); await completed(input.id)
+    const task = await until('native semantic task delivery', async () => {
+      const task = (await post('tasks', { conversationId })).items.find(t => t.requestText === request)
+      if (task && !['queued','running'].includes(task.status)) { assert.equal(task.status, 'delivered', JSON.stringify(task.guardAudits)); return task }
+    })
+    assert.deepEqual(modes, ['read-only','read-only','read-only']); assert.deepEqual(decisions, ['allowed-once'])
+    assert.deepEqual(results.map(r => r.isError), [false,false,true]); assert.equal(readFileSync(join(workspace, 'reviewed.txt'), 'utf8'), 'verified\n')
+    assert.ok(!readdirSync(workspace).includes('never.txt')); assert.deepEqual(task.checkResult.changedFiles, [{ action: 'write', path: 'reviewed.txt' }])
+    assert.deepEqual(task.guardAudits.map(a => [a.toolName, a.requestedMode, a.decision]), [['write','workspace-write','approve']])
+    const delivery = await until('persisted Guard approval on final message', async () => (await post('timeline', { conversationId })).items.find(m => m.guardApprovals?.length))
+    assert.deepEqual(delivery.guardApprovals, task.guardAudits)
+    process.stdout.write('OK Stage C native read-only → single approved workspace-write → read-only, denied unapproved write, persisted task/message Guard audit\n')
+    return
+  }
   const submitted = await invoke('smoke-request-1', greeting)
   const input = await completed(submitted.id)
   assert.ok(input.source, 'Studio saved exact native source coordinates')
@@ -931,7 +969,8 @@ else console.log('fixture assertion passed')
     assert.equal(final.activeMessage, null)
     process.stdout.write('OK authenticated Studio SSE and live multi-block progress before turn/end, with no duplicate final reply\n')
   } finally { release.resolve(); eventsStop.abort() }
-} catch (error) {
+}
+try { await smoke() } catch (error) {
   // 诊断只打印断言和测试阶段，不由运行时转储请求、认证数据或环境。
   console.error(error instanceof Error ? error.stack?.split('\n').slice(0, 9).join('\n') : 'Studio smoke failed')
   process.exitCode = 1
@@ -943,4 +982,9 @@ else console.log('fixture assertion passed')
     assert.equal(realpathSync(fixture), fixture, 'Only clean up the directory created by this fixture')
     rmSync(fixture, { recursive: true, force: true })
   }
+}
+// V1 验收始终在无 Guard 模型的独立配置运行，不为验证代批修改已有 Session 或真实 profile。
+if (!stageC && !process.exitCode) {
+  const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--stage-c-only'], { stdio: 'inherit' })
+  if (child.status !== 0) process.exitCode = child.status ?? 1
 }
