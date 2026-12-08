@@ -1,5 +1,14 @@
 # 定制进展与下一步
 
+## 2026-12-08 · V2 阶段 D（共享资源并发修改保护）完成与 V2 离线全量验收记录
+
+按 [V2 设计与实施计划](requirements/v2-plan.md) 完成阶段 D 的离线实现与验证，至此 V2 阶段 A–D 全部完成离线闭环（未操作真实 DSH profile，未推送远端）：
+
+- **D.1 Git 并发隔离与可切换合并：**新增 [workspace-concurrency.ts](../../src/managed-worker/workspace-concurrency.ts) 与 [workspace-dispatch.ts](../../src/managed-worker/workspace-dispatch.ts)，在 `studio_schema_extension`（`'stage-d-1'`，保持 `PRAGMA user_version = 2`）幂等增量创建 `studio_workspace_lock` 与 `studio_task_worktree`（含 `relative_subpath` 与 `cleanup_hold`）；同仓库并发写任务自动隔离于 `<stateDir>/worktrees/<taskId>` 与 `studio/task-*` 分支，支持子目录租约还原 `relative_subpath` 与 worktree 内 `.git` 双向身份/本地配置安全边界；清理工作树前强制校验产物已落入受管快照（`managed`），若快照失败则置 `cleanup_hold` 保留现场；默认 `auto-merge` 执行快进或三方合并（`--ff-only` / `--no-ff --commit -s ort`），遇冲突或主工作区脏改动重叠（`merge_conflict` / `dirty_overlap` / `branch_changed` / `detached_head`）立即中止回滚、保留分支与 `.patch` 受管产物并将任务标为 `blocked`；设置页可切换为 `keep-branch` 以保留分支与补丁。
+- **D.2 非 Git 与未提交初库串行写锁及基线防覆盖：**对普通目录及无提交基线（unborn HEAD）的 Git 仓库实施物理路径排他写锁，支持父子目录重叠检测与 FIFO 排队（不阻塞无关目录与 `read-only` 任务），通过 `concurrency.waitingOnTaskId` 投影排队状态并在前序锁释放或取消时由 `pump()` 自动唤醒；建立写入前磁盘基线指纹校验（`BaselineFileTracker`），拦截执行期间的外部修改/创建/删除并抛出 `STUDIO_CONCURRENT_MODIFICATION`，覆盖含语义 Guard 放行写入在内的全部写路径。
+- **D.3 Web 设置页与任务详情呈现：**扩展 [settings-schema.ts](../../src/studio/settings-schema.ts)、[settings-protocol.ts](../../src/studio/settings-protocol.ts)、[settings-sections.tsx](../../src/studio-web/settings-sections.tsx)、[settings-locales.ts](../../src/studio-web/settings-locales.ts) 与 [tasks.tsx](../../src/studio-web/tasks.tsx)，在 Web 设置页增加「并发写入与合并策略」（`gitConcurrentMergeMode`：`auto-merge` / `keep-branch`，遗留配置省略兼容且显式设置不被覆盖），并在任务详情展示并发模式、分支/基准提交、合并状态、冲突文件列表、补丁产物及目录排队等待信息。
+- **V2 离线全量验证：**`tsc --noEmit` 通过；Vitest **85/85 个测试文件、1,718/1,718 项测试**全部通过（含新增 [studio-workspace-concurrency.spec.ts](../../tests/studio-workspace-concurrency.spec.ts) 17 项、[studio-stage-d-settings.spec.ts](../../tests/studio-stage-d-settings.spec.ts) 4 项、[studio-stage-d.spec.ts](../../tests/studio-stage-d.spec.ts) 14 项，以及 [docs.spec.ts](../../tests/docs.spec.ts) 6/6、[class-docs.spec.ts](../../tests/class-docs.spec.ts) 1/1）；`tsdown` 3 组目标构建成功（上游验证基线）；离线隔离 Host smoke（[studio-runtime.smoke.mjs](../../tests/fixtures/studio-runtime.smoke.mjs)，DSH `0.2.2-rc.5`）**20/20 项通过**（上游验证基线）。下一步：经受控自举更新后按 [v2-plan.md](requirements/v2-plan.md#82-真实-super-agent-现场核验清单每阶段或全量收口后) 在真实 `super-agent` profile 做一次现场核验。
+
 ## 2026-12-08 · V2 阶段 C（三层漏斗语义 Guard 与有限纠错复核）完成记录
 
 按 [V2 设计与实施计划](requirements/v2-plan.md) 完成阶段 C 的离线实现与验证（未操作真实 DSH profile，未推送远端）：
