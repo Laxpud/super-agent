@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readlinkSync, readSync, realpathSync, statSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
 
@@ -61,8 +61,22 @@ export function protectedHostRoots(stateDir: string, extra: string[] = []): read
   return [...roots]
 }
 
+/** 该能力只由宿主从活动租约签发，不来自工具参数。保留完整保护清单以校验越界操作和材料读取。 */
+export interface WorktreeScope { worktreePath: string; effectiveWorkspacePath: string; commonGitDir: string }
+const worktreeScopes = new WeakMap<readonly string[], WorktreeScope>()
+export function worktreeProtectedRoots(roots: readonly string[], scope: WorktreeScope): readonly string[] {
+  const scoped = [...roots]
+  worktreeScopes.set(scoped, scope)
+  return scoped
+}
+export const worktreeScope = (roots: readonly string[]) => worktreeScopes.get(roots)
+function protectedTarget(root: string, target: string, roots: readonly string[]): boolean {
+  const scope = worktreeScope(roots)
+  return roots.some(host => within(host, target) && !(scope && root === scope.effectiveWorkspacePath
+    && within(host, scope.worktreePath) && within(root, target)))
+}
 function assertContained(root: string, target: string, protectedRoots: readonly string[]): void {
-  if (!within(root, target) || protectedRoots.some(hostRoot => within(hostRoot, target))) {
+  if (!within(root, target) || protectedTarget(root, target, protectedRoots)) {
     throw outside('The path is outside the authorized workspace or in a protected host location.')
   }
 }
@@ -80,8 +94,8 @@ export function canonicalizeWorkspaceRoot(input: string, protectedRoots: readonl
     if (dirname(root) === root || relative(home, root) === '' || relative(physicalHome, root) === '') {
       throw outside('The filesystem root or the user home directory cannot be a Studio workspace.')
     }
-    assertContained(parse(root).root, root, protectedRoots)
-    assertContained(parse(resolve(input)).root, resolve(input), protectedRoots)
+    assertContained(root, root, protectedRoots)
+    assertContained(resolve(input), resolve(input), protectedRoots)
     const stat = statSync(root)
     if (!stat.isDirectory()) throw invalid('The Studio workspace must be a directory.')
     return { root, dev: stat.dev, ino: stat.ino }
@@ -152,6 +166,11 @@ export function resolveWorkspaceTarget(root: string, rawTarget: string | undefin
   assertContained(root, candidate, protectedRoots)
   if (!verifyWorkspaceIdentity(root)) throw outside('The workspace directory has changed or is unavailable.')
   checkParentSegments(root, raw, protectedRoots)
+  if (worktreeScope(protectedRoots)?.effectiveWorkspacePath === root) {
+    // Git 管理指针只能由宿主创建和删除；拒绝多链接文件，不能把控制面文件别名当作任务文件。
+    const entry = existing(candidate)
+    if (parts(relative(root, candidate)).includes('.git') || entry?.isFile() && entry.nlink !== 1) throw outside('Protected worktree metadata or aliased file.')
+  }
 
   if (mode === 'create' || mode === 'write') {
     const segments = parts(relative(root, candidate))
@@ -187,6 +206,9 @@ export function resolveWorkspaceTarget(root: string, rawTarget: string | undefin
   if (!entry.isFile() && !entry.isDirectory() && !entry.isSymbolicLink()) throw invalid('Special files are not allowed in a Studio workspace.')
   const physical = physicalTarget(root, candidate, protectedRoots)
   const stat = existing(physical)
+  if (worktreeScope(protectedRoots)?.effectiveWorkspacePath === root && (parts(relative(root, physical)).includes('.git') || stat?.isFile() && stat.nlink !== 1)) {
+    throw outside('Protected worktree metadata or aliased file.')
+  }
   if (mode === 'read' && !stat?.isFile() || mode === 'dir' && !stat?.isDirectory()
     || mode === 'search' && !stat?.isFile() && !stat?.isDirectory()) {
     throw invalid(mode === 'read' ? 'The workspace target must be a regular file.' : mode === 'dir'
@@ -199,11 +221,37 @@ export function resolveWorkspaceTarget(root: string, rawTarget: string | undefin
 
 const GIT_CONFIG_LIMIT = 256 * 1024
 // include 可加载未检查的配置；命令型配置键按 Git 的大小写不敏感规则比对。
-const gitCommandKeys = /^(?:fsmonitor|external|sshcommand|textconv|smudge|clean|process|pager|editor|hookspath|command|helper|gpgprogram|program)$/iu
+const gitCommandKeys = /^(?:fsmonitor|external|sshcommand|driver|worktree|worktreeconfig|alternaterefscommand|attributesfile|excludesfile|textconv|smudge|clean|process|pager|editor|hookspath|command|helper|gpgprogram|program)$/iu
 
 /** 仅检查工作区内的真实 Git 目录和有界常规配置文件；不可确认时不允许启动 Git。 */
 export function workspaceGitConfigSafe(root: string, gitDir: string, protectedRoots: readonly string[]): boolean {
   try {
+    const scope = worktreeScope(protectedRoots)
+    if (scope && root === scope.effectiveWorkspacePath && gitDir === join(scope.worktreePath, '.git')) {
+      // gitfile、管理目录和回指必须共同匹配租约创建时核实的对象库；不接受另一个工作树的指针。
+      const bounded = (path: string) => {
+        const stat = lstatSync(path)
+        if (!stat.isFile() || stat.nlink !== 1 || stat.size > 16_384 || realpathSync.native(path) !== path) throw outside('Unsafe Git pointer.')
+        return readFileSync(path, 'utf8').replace(/\n$/u, '')
+      }
+      const pointer = /^gitdir: (.+)$/u.exec(bounded(gitDir))?.[1]
+      if (!pointer) return false
+      const admin = resolve(scope.worktreePath, pointer), common = scope.commonGitDir
+      if (realpathSync.native(admin) !== admin || dirname(admin) !== join(common, 'worktrees')
+        || resolve(admin, bounded(join(admin, 'commondir'))) !== common || resolve(admin, bounded(join(admin, 'gitdir'))) !== gitDir
+        || existing(join(admin, 'config.worktree'))) return false
+      // 原生 git status/add 可以更新索引并运行索引变动钩子；不可沿链接写出管理目录，或借钩子启动未检查的代码。
+      for (const base of [common, admin]) {
+        for (const item of ['HEAD','index','index.lock','logs','objects','refs','packed-refs','hooks']) {
+          const entry = existing(join(base, item))
+          if (entry && (!entry.isDirectory() && (!entry.isFile() || entry.nlink !== 1) || entry.isSymbolicLink())) return false
+        }
+      }
+      const hooks = join(common, 'hooks')
+      if (existing(hooks) && readdirSync(hooks).some(name => !name.endsWith('.sample') && (lstatSync(join(hooks, name)).mode & 0o111))) return false
+      if (['objects/info/alternates', 'objects/info/http-alternates', 'info/grafts'].some(path => existing(join(common, path)))) return false
+      return workspaceGitConfigSafe(dirname(common), common, protectedRoots)
+    }
     if (resolveWorkspaceTarget(root, gitDir, { mode: 'dir', protectedRoots }) !== gitDir
       || !existing(gitDir)?.isDirectory() || existing(join(gitDir, 'commondir')) || existing(join(gitDir, 'config.worktree'))) return false
     const path = join(gitDir, 'config')
@@ -255,7 +303,7 @@ export function listWorkspaceDirectory(root: string, rawPath: string | undefined
   const entries: WorkspaceDirectoryEntry[] = []
   for (const entry of readdirSync(path, { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
     const target = join(path, entry.name)
-    if (protectedRoots.some(protectedRoot => within(protectedRoot, target))) continue
+    if (protectedTarget(root, target, protectedRoots)) continue
     const kind = entry.isSymbolicLink() ? linkKind(root, path, target, protectedRoots)
       : entry.isDirectory() ? 'dir' : entry.isFile() ? 'file' : undefined
     if (kind) entries.push({ name: entry.name, kind })

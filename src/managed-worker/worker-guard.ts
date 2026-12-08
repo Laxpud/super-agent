@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
 import { GUARD_REVIEW, REGISTER_ARTIFACT, type StudioWorkerPermission } from '../studio/protocol.ts'
-import { assertWorkspaceTraversal, resolveWorkspaceTarget, verifyWorkspaceIdentity, workspaceGitConfigSafe, WORKSPACE_LIST_LIMIT, WorkspacePathError,
+import { assertWorkspaceTraversal, resolveWorkspaceTarget, verifyWorkspaceIdentity, workspaceGitConfigSafe, worktreeScope, WORKSPACE_LIST_LIMIT, WorkspacePathError,
   type WorkspaceIdentity, type WorkspaceTargetMode } from './workspace.ts'
 
 export type WorkerGuardDenyCode =
@@ -158,7 +158,9 @@ export const inGuardRoot = (root: string, path: string) => { const r = relative(
 export function verifiedGuardTarget(root: string, raw: string, mode: WorkspaceTargetMode, protectedRoots: readonly string[]): string {
   const candidate = resolve(root, raw)
   // 将相对路径拼在已验证的 cwd 后再逐段核验；不能先 normalize 掉 link/..，否则与内核的路径解析不一致。
-  const path = resolveWorkspaceTarget(parse(candidate).root, isAbsolute(raw) ? raw : `${root}${sep}${raw}`, { mode, protectedRoots })
+  const scope = worktreeScope(protectedRoots)
+  if (scope && !inGuardRoot(scope.effectiveWorkspacePath, candidate)) throw new Error('Isolated Worker cannot leave the assigned worktree.')
+  const path = resolveWorkspaceTarget(scope?.effectiveWorkspacePath ?? parse(candidate).root, isAbsolute(raw) ? raw : `${root}${sep}${raw}`, { mode, protectedRoots })
   const entry = lstatSync(path, { throwIfNoEntry: false })
   if (raw.startsWith('~') || path !== candidate || entry?.isFile() && entry.nlink !== 1) throw new Error('Aliased file target.')
   return path
@@ -189,6 +191,7 @@ export function classifySemanticCall(input: WorkerGuardInput): GuardClassificati
   if ((requested !== undefined || justification !== undefined) && (!mutation || !nonblank(justification)
     || requested !== 'workspace-write' && requested !== 'danger-full-access')) return bad('Provide a valid call-local sandbox mode and justification.')
   const mode = requested as SemanticProposal['requestedSandboxMode'] | undefined
+  if (worktreeScope(protectedRoots) && mode && mode !== ex.permission) return hard('STUDIO_ESCALATION_FORBIDDEN', 'An isolated worktree cannot request a broader sandbox.')
   if (name === 'write' && !text(args.content) || name === 'edit' && (!text(args.old_string) || !args.old_string
     || !text(args.new_string) || args.old_string === args.new_string || !optional(args.replace_all, x => typeof x === 'boolean'))) return bad('Invalid file mutation arguments.')
   if (name === 'bash' && (!nonblank(args.description) || !nonblank(args.command) || !optional(args.timeoutMs, n => positive(n) && n <= 120_000)
@@ -384,6 +387,7 @@ function checkShell(args: Record<string, unknown>, root: string, protectedRoots:
       if (checkRg(rest, checkPath)) return
       break
     case 'pnpm': case 'npm': case 'yarn': case 'npx': case 'vitest': case 'tsc': case 'eslint': case 'prettier':
+      if (worktreeScope(protectedRoots)) return restricted('Project scripts cannot be confined to the isolated worktree.')
       if (checkDevelopmentCommand(bin, rest, checkPath, cwd)) { assertWorkspaceTraversal(root, protectedRoots); return }
       return restricted('Only local check, test, typecheck, build or lint commands are allowed; installs, publishes and arbitrary runners are forbidden.')
     case 'mkdir': {
@@ -462,14 +466,14 @@ function pathPresent(path: string): boolean {
   catch (error) { return (error as NodeJS.ErrnoException).code !== 'ENOENT' }
 }
 
-/** Git 可沿父路径寻找仓库；只接受工作区内的真实仓库目录，不解析 gitfile 指向的工作树。 */
+/** Git 可沿父路径寻找仓库；只接受工作区内的真实仓库或宿主租约登记的 gitfile。 */
 function checkGitDirectory(cwd: string, root: string, protectedRoots: readonly string[]): boolean {
   const bare = (path: string) => ['HEAD', 'objects', 'refs'].every(entry => pathPresent(join(path, entry)))
   let inScope = true
   for (let dir = cwd; ; dir = dirname(dir)) {
     const dotGit = join(dir, '.git')
     if (pathPresent(dotGit) || bare(dir)) {
-      if (!inScope) return false
+      if (!inScope && worktreeScope(protectedRoots)?.worktreePath !== dir) return false
       const gitDir = pathPresent(dotGit) ? dotGit : dir
       return workspaceGitConfigSafe(root, gitDir, protectedRoots)
     }

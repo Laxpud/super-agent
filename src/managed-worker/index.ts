@@ -12,7 +12,7 @@ import { currentPresetId } from '../infra/preset-names.ts'
 import { resolveLoadedBuildInfo } from '../studio/build-info.ts'
 import { isStudioLoopbackOrigin, openStudioHealthSocket } from '../studio/health.ts'
 import { StudioSelfUpdate } from '../studio/self-update.ts'
-import { DEFAULT_ASSET_POLICY, DEFAULT_GUARD_MAX_REVIEWS, DEFAULT_GUARD_MODE, type StudioGuardMode, type StudioAssetPolicy, type StudioSelfUpdateConfig } from '../studio/settings-protocol.ts'
+import { DEFAULT_ASSET_POLICY, DEFAULT_GIT_CONCURRENT_MERGE_MODE, type StudioGitConcurrentMergeMode, DEFAULT_GUARD_MAX_REVIEWS, DEFAULT_GUARD_MODE, type StudioGuardMode, type StudioAssetPolicy, type StudioSelfUpdateConfig } from '../studio/settings-protocol.ts'
 import { StudioConfigurationControl } from '../studio/configuration.ts'
 import { studioTaskText } from '../studio/domain.ts'
 import { FeishuConversationConfig, feishuSourceScope, validateFeishuInbox, type FeishuBindingConfig } from '../studio/feishu-binding.ts'
@@ -50,6 +50,7 @@ export interface StudioHostConfig {
   leaderModel?: StudioModel
   advisorModel?: StudioModel | null
   guardModel?: StudioModel | null
+  gitConcurrentMergeMode?: StudioGitConcurrentMergeMode
   guardMode?: StudioGuardMode
   guardMaxReviews?: number
   workerModelRoutes: WorkerModelRouteConfig[]
@@ -78,6 +79,7 @@ const hostFields = s.object({
   leaderModel: s.union([s.const(null), roleModel]),
   advisorModel: s.union([s.const(null), roleModel]),
   guardModel: s.union([s.const(null), roleModel]),
+  gitConcurrentMergeMode: s.union(['auto-merge' as const, 'keep-branch' as const]),
   guardMode: s.union(['off' as const, 'semantic' as const]),
   guardMaxReviews: s.natural().max(3),
   workerModelRoutes: s.union([s.const(null), s.array(WorkerModelRouteConfig).max(64)]),
@@ -114,6 +116,7 @@ export const Config: s<Record<string, unknown>, StudioHostConfig> = s.transform(
   return {
     stateDir: value.stateDir, studioCwd, defaultWorkerPermission: value.defaultWorkerPermission ?? 'read-only',
     advisorModel: value.advisorModel ?? null, guardModel: value.guardModel ?? null,
+    ...(value.gitConcurrentMergeMode != null && { gitConcurrentMergeMode: value.gitConcurrentMergeMode }),
     ...(value.guardMode != null && { guardMode: value.guardMode }), ...(value.guardMaxReviews != null && { guardMaxReviews: value.guardMaxReviews }),
     ...(value.assetPolicy && { assetPolicy: { quotaMb: value.assetPolicy.quotaMb!, maxFileMb: value.assetPolicy.maxFileMb!, retentionDays: value.assetPolicy.retentionDays! } }),
     ...migrateWorkerModels(value.workerModelRoutes ?? undefined, value.workerModelDefaults ?? undefined, value.textWorkerRoutes ?? undefined, value.textWorkerDefaults ?? undefined),
@@ -306,12 +309,13 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
   })
   studio = service
   const sessions = service.sessions
-  const assistant = new StudioAssistant(ctx, store, sessions, models, ready, cwd, config.selfUpdate?.repoPath, config.advisorModel)
+  const assistant = new StudioAssistant(ctx, store, sessions, models, ready, cwd, config.selfUpdate?.repoPath, config.advisorModel,
+    config.gitConcurrentMergeMode ?? DEFAULT_GIT_CONCURRENT_MERGE_MODE)
   const guardModel = semanticGuardModel(config)
   if (guardModel) assistant.semantic = new StudioGuardRuntime({
     store, model: guardModel, maxReviews: config.guardMaxReviews ?? DEFAULT_GUARD_MAX_REVIEWS,
     execution: agent => !revokedExecutions.has(agent) && ready(agent, 'worker') && assistant.executionCurrent(agent) ? assistant.workerAuthority(agent)?.execution : undefined,
-    classify: (agent, call) => workerClassification(agent, call), observe: (exec, proposal) => assistant.observeDispatch(exec, proposal),
+    classify: (agent, call) => workerClassification(agent, call), observe: (exec, proposal) => { assistant.guardFileBaseline(exec, proposal); assistant.observeDispatch(exec, proposal) },
     invoke: async (request, projectId) => (await assistant.advisor.isolatedTurn({ ...request, projectId, current: () => channelReady() && !writesPaused() })).text,
     intercept: (agent, refusal, fp, summary) => intercept(agent, refusal, fp, '语义 Guard 转人工确认', summary),
     denied(agent, fingerprint) {
@@ -387,9 +391,9 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
       execution.allowedReadPaths = store.assets.readablePathsForTask(execution.execution.taskId)
     }
     const input = { name: exec.name, arguments: exec.arguments, parent: exec.parent, signal: exec.signal,
-      execution, sandbox: assistant.workerSandbox(agent), protectedRoots: store.protectedRoots,
+      execution, sandbox: assistant.workerSandbox(agent), protectedRoots: execution?.protectedRoots ?? store.protectedRoots,
       sessionDirectoryMatches: !execution || sessionDirectoryMatches(agent, execution.workspacePath) }
-    if (assistant.semantic && execution?.workspacePath) return classifySemanticCall({ ...input, protectedRoots: store.guardProtectedRoots })
+    if (assistant.semantic && execution?.workspacePath) return classifySemanticCall({ ...input, protectedRoots: execution.workspace.scope ? execution.protectedRoots : store.guardProtectedRoots })
     const refusal = evaluateWorkerToolCall(input)
     return refusal ? { kind: 'deny', refusal } : { kind: 'allow' }
   }
@@ -462,6 +466,7 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
       const decision = classifyOrIntercept(agent, exec)
       if (decision.kind === 'deny') throw new StudioError(decision.refusal.code, decision.refusal.reason)
       if (assistant.semantic && assistant.workerAuthority(agent)?.workspacePath) return assistant.semantic.dispatch(agent, exec, decision, next)
+      assistant.guardFileBaseline(exec)
       assistant.observeDispatch(exec)
     } else if (agent && (scopes.get(agent)?.role === 'leader' || inferred(agent) === 'leader') && !sessions.activeLeader(agent)) {
       throw new StudioError('STALE_LEADER', 'The current Leader binding changed.')

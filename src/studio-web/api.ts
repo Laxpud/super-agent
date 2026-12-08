@@ -1,6 +1,6 @@
 /** 浏览器只调用同源 Studio API；会话身份由宿主 Cookie 验证。 */
 import { STUDIO_API, STUDIO_HEADER, STUDIO_HEALTH, STUDIO_SELF_UPDATE_FAILURE_CODES, STUDIO_SELF_UPDATE_LOG_REFS, STUDIO_SELF_UPDATE_PHASES,
-  STUDIO_TASK_STATUSES, type StudioAssetGcResult, type StudioAssetStorageStats, type StudioAssetSummary, type StudioGuardAuditSummary, type StudioHealthStatus,
+  STUDIO_TASK_STATUSES, type StudioAssetGcResult, type StudioAssetStorageStats, type StudioAssetSummary, type StudioGitMergeMode, type StudioGuardAuditSummary, type StudioHealthStatus,
   type StudioInput, type StudioOp, type StudioRecordRole, type StudioResult, type StudioSend } from '../studio/protocol.ts'
 import { capabilities, costs, speeds, routeRoles, taskProfiles } from '../studio/settings-protocol.ts'
 import type { en, T } from './locales.ts'
@@ -37,6 +37,7 @@ const feishuState = (value: unknown) => choice(value, ['disabled', 'connecting',
 const binding = (value: unknown) => object(value) && [value.appId, value.botOpenId, value.ownerOpenId, value.chatId].every(text)
 const feishu = (value: unknown) => object(value) && (value.mode === 'disabled' ? value.binding === undefined
   : value.mode === 'conversation' && binding(value.binding))
+export const isGitMergeMode = (value: unknown): value is StudioGitMergeMode => value === 'auto-merge' || value === 'keep-branch'
 const permission = (value: unknown) => choice(value, ['read-only', 'workspace-write'])
 const revision = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value)
 const buildIdentity = (value: unknown) => object(value) && text(value.version) && text(value.buildId)
@@ -62,6 +63,7 @@ const defaults = (value: unknown) => object(value) && optional(value.assistant, 
 const configuration = (value: unknown) => object(value) && text(value.stateDir) && text(value.studioCwd) && feishu(value.feishu)
   && optional(value.advisorModel, nullableModel) && optional(value.guardModel, nullableModel)
   && optional(value.guardMode, v => choice(v, ['off', 'semantic'])) && optional(value.guardMaxReviews, v => whole(v) && Number(v) <= 3)
+  && optional(value.gitConcurrentMergeMode, isGitMergeMode)
   && nullableModel(value.assistantModel) && nullableModel(value.leaderModel) && items(value.workerModelRoutes, route)
   && defaults(value.workerModelDefaults) && permission(value.defaultWorkerPermission)
   && optional(value.assetPolicy, v => object(v) && positiveWhole(v.quotaMb) && positiveWhole(v.maxFileMb) && whole(v.retentionDays))
@@ -99,11 +101,15 @@ const checkReceipt = (value: unknown) => nullableText(value) || (object(value) &
 const consultation = (v: unknown) => object(v) && [v.consultationId, v.conversationId, v.requesterSessionId, v.advisorSessionId,
       v.question, v.adviceText].every(text) && nullableText(v.projectId) && nullableText(v.taskId) && choice(v.requesterRole, ['assistant', 'leader'])
       && model(v.model) && whole(v.createdAt)
+const concurrency = (v: unknown) => object(v) && choice(v.mode, ['git-worktree', 'dir-lock'])
+  && [v.branchName, v.baseCommit, v.mergeCommit, v.conflictReason, v.patchAssetId, v.waitingOnTaskId].every(field => optional(field, text))
+  && optional(v.targetBranch, nullableText) && optional(v.mergeMode, isGitMergeMode) && optional(v.conflictFiles, paths => items(paths, text))
+  && optional(v.mergeStatus, status => choice(status, ['active', 'no_changes', 'merged', 'kept_branch', 'conflict', 'aborted']))
 const task = (value: unknown) => object(value) && [value.taskId, value.conversationId, value.title, value.requestText].every(text)
   && [value.projectId, value.projectName, value.sourceSessionId, value.workerSessionId, value.sourceMessageId,
     value.requesterBotId, value.assigneeBotId, value.workspacePath, value.resultSummary].every(nullableText)
   && optional(value.inputs, assetList) && optional(value.outputs, assetList) && optional(value.consultations, v => object(v) && page(v, consultation))
-  && optional(value.guardAudits, list => items(list, guardAudit))
+  && optional(value.guardAudits, list => items(list, guardAudit)) && optional(value.concurrency, concurrency)
   && optional(value.routeId, nullableText) && optional(value.model, nullableModel) && optional(value.failureStreak, whole)
   && optional(value.blockedReason, v => v === null || (object(v) && text(v.obstacle) && items(v.attemptedPaths, text) && text(v.resumeConditions)))
   && checkReceipt(value.checkResult) && permission(value.permission) && whole(value.authorizationVersion)

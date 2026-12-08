@@ -3,7 +3,7 @@ import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirS
   renameSync, unlinkSync, writeFileSync, writeSync, type Stats } from 'node:fs'
 import { basename, dirname, isAbsolute, join, parse, win32 } from 'node:path'
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
-import { protectedHostRoots, resolveWorkspaceTarget, WorkspacePathError } from '../managed-worker/workspace.ts'
+import { protectedHostRoots, resolveWorkspaceTarget, worktreeProtectedRoots, type WorktreeScope, WorkspacePathError } from '../managed-worker/workspace.ts'
 import { StudioError } from './pending.ts'
 import { ASSISTANT_CONVERSATION, STUDIO_ACTIVE_TASK_STATUSES, type StudioAssetSummary, type StudioAssetStorageStats, type StudioAssetGcResult } from './protocol.ts'
 import { DEFAULT_ASSET_POLICY, type StudioAssetPolicy } from './settings-protocol.ts'
@@ -61,6 +61,7 @@ export function detectAssetMime(filename: string, providedMime?: string): string
   const provided = plainMime(providedMime ?? '')
   if (known && ACTIVE.has(known)) return known
   if (ACTIVE.has(provided)) return provided
+  if ((ext === 'patch' || ext === 'diff') && provided === 'text/x-diff') return provided
   if (known) return known
   return /^[a-z0-9][a-z0-9.+_-]*\/[a-z0-9][a-z0-9.+_-]*$/u.test(provided) ? provided : 'application/octet-stream'
 }
@@ -191,12 +192,12 @@ export class StudioAssetManager {
     const base = this.directory(join(this.root, 'blobs'))
     return join(this.directory(join(base, sha.slice(0, 2)), create), sha)
   }
-  private source<T>(input: string, fn: (file: Opened) => T, retained?: { fd?: number }): T {
+  private source<T>(input: string, fn: (file: Opened) => T, retained?: { fd?: number }, scope?: WorktreeScope): T {
     if (!isAbsolute(input)) throw invalid('Asset requires an absolute source path.')
     const roots = protectedHostRoots(this.options.stateDir, [dirname(this.root), ...this.options.protectedRoots(),
       ...(process.platform === 'linux' ? ['/proc', '/sys'] : [])])
     let path: string
-    try { path = resolveWorkspaceTarget(parse(input).root, input, { mode: 'read', protectedRoots: roots }) }
+    try { path = resolveWorkspaceTarget(scope?.effectiveWorkspacePath ?? parse(input).root, input, { mode: 'read', protectedRoots: scope ? worktreeProtectedRoots(roots, scope) : roots }) }
     catch (error) {
       if (error instanceof WorkspacePathError && error.code === 'STUDIO_OUTSIDE_WORKSPACE') {
         throw new StudioError('STUDIO_ASSET_PROTECTED', 'Asset path is in a protected or disallowed location.', 403)
@@ -278,16 +279,16 @@ export class StudioAssetManager {
   registerReference(input: RegisterReferenceInput): StudioAssetRecord {
     return this.source(input.sourcePath, f => this.fromFile(input, f, false))
   }
-  registerArtifact(input: RegisterArtifactInput): { record: StudioAssetRecord; downgradedToReference: boolean; reason?: string } {
+  registerArtifact(input: RegisterArtifactInput, scope?: WorktreeScope): { record: StudioAssetRecord; downgradedToReference: boolean; reason?: string } {
     return this.source(input.sourcePath, f => {
       const mandatory = input.forceManaged || input.originChannel === 'worktree'
       const downgrade = !mandatory && !!input.snapshot && f.stat.size > this.policy().max
       const managed = !!mandatory || (!!input.snapshot && !downgrade)
-      // 显式固定持久工作区交付物时必须防后续原地覆写；待清理目录则可优先硬链接，移除源目录项不会破坏 CAS。
-      const independent = !!input.snapshot && !mandatory
+      // 活动工作树仍可能原地修改同一文件；登记当时就分离 inode，不能等到清理后再固定字节。
+      const independent = !!scope || !!input.snapshot && !mandatory
       return { record: this.fromFile({ ...input, direction: 'output' }, f, managed, independent), downgradedToReference: downgrade,
         ...(downgrade ? { reason: 'File exceeds the snapshot size limit; registered a reference without copying.' } : {}) }
-    })
+    }, undefined, input.originChannel === 'worktree' && input.forceManaged ? scope : undefined)
   }
 
   private bind(ids: readonly string[], column: 'task_id' | 'message_id', target: string, room: string, project: string | null): void {

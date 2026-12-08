@@ -1,6 +1,10 @@
 /** 设置文案使用产品概念。宿主错误码只用于选择说明，不直接显示异常原文。 */
 export const configurationEn = {
   'section.security': 'Security & Guard', guardMode: 'Guard mode', guardModel: 'Guard model', guardMaxReviews: 'Maximum review attempts',
+  workspaceProtection: 'Workspace protection', gitConcurrentMergeMode: 'Git concurrent merge mode',
+  'gitConcurrentMergeMode.auto-merge': 'Auto fast-forward or 3-way merge (abort and keep branch on conflict)',
+  'gitConcurrentMergeMode.keep-branch': 'Keep task branch and patch for review',
+  gitConcurrentMergeHint: 'Automatic merging is the default. If a conflict stops the merge, task details show the retained branch and any conflicting files.',
   'guardMode.semantic': 'Semantic Guard (default)', 'guardMode.off': 'Off — manual confirmation',
   guardModeHint: 'Semantic Guard checks actions outside the safe baseline against your instructions. With Guard off, these actions need your confirmation. Hard limits still apply in both modes.',
   guardModelHint: 'Choose a model for Guard. If no model is available, actions requiring review go to you for confirmation.',
@@ -139,6 +143,10 @@ export const configurationEn = {
 
 export const configurationZh: Record<keyof typeof configurationEn, string> = {
   'section.security': '安全与 Guard', guardMode: 'Guard 模式', guardModel: 'Guard 模型', guardMaxReviews: '纠错复核次数上限',
+  workspaceProtection: '工作区保护', gitConcurrentMergeMode: 'Git 并发合并策略',
+  'gitConcurrentMergeMode.auto-merge': '自动快进/三方安全合并（冲突时中止合并并保留分支报告）',
+  'gitConcurrentMergeMode.keep-branch': '保留任务分支与补丁待审',
+  gitConcurrentMergeHint: '默认自动合并。若因冲突中止，可在任务详情中查看保留的分支和涉及的冲突文件。',
   'guardMode.semantic': '语义 Guard 代批（默认）', 'guardMode.off': '关闭，转人工确认',
   guardModeHint: '语义 Guard 会根据你的指令审查超出安全基线的动作。关闭后，这些动作都需由你确认。两种模式均不能越过安全红线。',
   guardModelHint: '为 Guard 选择独立模型。没有可用模型时，需要审查的动作会转交你确认。',

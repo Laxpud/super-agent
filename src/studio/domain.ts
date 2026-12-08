@@ -2,7 +2,7 @@
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { z } from 'zod'
 import { ASSISTANT_CONVERSATION, isStudioInternalSession, STUDIO_ACTIVE_TASK_STATUSES, STUDIO_PAGE_SIZE, STUDIO_TEXT_LIMIT, type StudioArtifact, type StudioConsultation, type StudioCheckResult, type StudioPage,
-  type StudioGuardAuditSummary, type StudioPending, type StudioProjectSummary, type StudioRecordRole, type StudioSessionRecord, type StudioTaskScope, type StudioTaskStatus, type StudioTaskSummary } from './protocol.ts'
+  type StudioTaskConcurrencySummary, type StudioGuardAuditSummary, type StudioPending, type StudioProjectSummary, type StudioRecordRole, type StudioSessionRecord, type StudioTaskScope, type StudioTaskStatus, type StudioTaskSummary } from './protocol.ts'
 
 const at = (value: unknown) => typeof value === 'string' ? Date.parse(value) || 0 : 0
 const nullable = (value: unknown) => typeof value === 'string' ? value : null
@@ -121,13 +121,14 @@ function outputLines(outputs: StudioTaskSummary['outputs']): string[] {
 }
 
 /** 交付先给出宿主事实，再区分 Worker 原文。跨端摘要截取有限条目；任务 API 保留结构化明细。 */
-export function studioDeliverySummary(task: Pick<StudioTaskSummary, 'workspacePath' | 'permission' | 'outputs'>, evidence: StudioCheckResult,
+export function studioDeliverySummary(task: Pick<StudioTaskSummary, 'workspacePath' | 'permission' | 'outputs' | 'concurrency'>, evidence: StudioCheckResult,
   workerText?: string): string {
   const omittedFiles = (evidence.omittedChangedFiles ?? 0) + Math.max(0, evidence.changedFiles.length - 16)
   const omittedChecks = (evidence.omittedChecks ?? 0) + Math.max(0, evidence.checks.length - 8)
   const host = [
     `宿主执行收据｜工作区：${excerpt(JSON.stringify(task.workspacePath), 4_096)}｜权限：${task.permission}`,
     `检查总体状态：${evidence.overallCheckStatus}`,
+    ...(task.concurrency?.mergeStatus === 'kept_branch' ? [`保留分支：${task.concurrency.branchName}（基线 ${task.concurrency.baseCommit}）。审阅补丁后可合并：git merge -- refs/heads/${task.concurrency.branchName}`] : []),
     ...outputLines(task.outputs),
     '已观测的文件工具改动（相对于工作区）：',
     ...(evidence.changedFiles.length ? evidence.changedFiles.slice(0, 16).map(file => `- ${file.action} ${excerpt(JSON.stringify(file.path), 512)}`) : ['- 无']),
@@ -195,7 +196,31 @@ export function studioGuardAudits(db: DatabaseSync, taskIds: readonly string[], 
   return byTask
 }
 
-function attachTaskAudits(db: DatabaseSync, tasks: StudioTaskSummary[]): void {
+/** 只查询本页的资源收据；旧数据库可只读打开，未使用隔离的任务不产生空字段。 */
+function attachTaskReceipts(db: DatabaseSync, tasks: StudioTaskSummary[]): void {
+  if (!tasks.length) return
+  const ids = JSON.stringify(tasks.map(t => t.taskId)), byId = new Map(tasks.map(t => [t.taskId, t]))
+  const has = (name: string) => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name)
+  if (has('studio_task_worktree')) for (const row of db.prepare(`SELECT task_id, branch_name, base_commit, target_branch, merge_mode,
+    merge_status, merge_commit, conflict_reason, conflict_files_json, patch_asset_id FROM studio_task_worktree
+    WHERE task_id IN (SELECT value FROM json_each(?))`).iterate(ids)) {
+    const files = json(row.conflict_files_json, null)
+    byId.get(String(row.task_id))!.concurrency = { mode: 'git-worktree', branchName: String(row.branch_name), baseCommit: String(row.base_commit),
+      targetBranch: nullable(row.target_branch), mergeMode: row.merge_mode as NonNullable<StudioTaskConcurrencySummary['mergeMode']>,
+      mergeStatus: row.merge_status as NonNullable<StudioTaskConcurrencySummary['mergeStatus']>, ...(typeof row.merge_commit === 'string' && { mergeCommit: String(row.merge_commit) }),
+      ...(typeof row.conflict_reason === 'string' && { conflictReason: String(row.conflict_reason) }), ...(Array.isArray(files) && { conflictFiles: files }),
+      ...(typeof row.patch_asset_id === 'string' && { patchAssetId: String(row.patch_asset_id) }) }
+  }
+  if (has('studio_workspace_lock')) for (const row of db.prepare(`SELECT task_id FROM studio_workspace_lock WHERE resource_kind='dir'
+    AND task_id IN (SELECT value FROM json_each(?))`).iterate(ids)) {
+    const task = byId.get(String(row.task_id))!
+    if (task.status === 'running') task.concurrency = { mode: 'dir-lock' }
+  }
+  if (has('studio_directory_wait')) for (const row of db.prepare(`SELECT task_id, waiting_on FROM studio_directory_wait
+    WHERE task_id IN (SELECT value FROM json_each(?))`).iterate(ids)) {
+    const task = byId.get(String(row.task_id))!
+    if (task.status === 'queued') task.concurrency = { mode: 'dir-lock', waitingOnTaskId: String(row.waiting_on) }
+  }
   const byTask = studioGuardAudits(db, tasks.map(task => task.taskId))
   for (const task of tasks) {
     const audits = byTask.get(task.taskId)
@@ -207,7 +232,7 @@ export function studioTask(db: DatabaseSync, id: string): StudioTaskSummary | un
   const row = db.prepare(`${TASK_SELECT} WHERE t.task_id = ?`).get(id)
   if (!row) return
   const task = taskRow(row)
-  attachTaskAudits(db, [task])
+  attachTaskReceipts(db, [task])
   return task
 }
 
@@ -217,7 +242,7 @@ export function studioTasks(db: DatabaseSync, room?: string, before?: number, sc
   const result = page(db.prepare(`${TASK_SELECT} WHERE (? = 0 OR t.project_id IS ?) AND (? IS NULL OR t.rowid < ?)
     AND (? IS NULL OR t.status = ?) ${scoped} ORDER BY t.rowid DESC LIMIT ${STUDIO_PAGE_SIZE + 1}`)
     .all(Number(room !== undefined), room === ASSISTANT_CONVERSATION ? null : room ?? null, before ?? null, before ?? null, status ?? null, status ?? null), taskRow)
-  attachTaskAudits(db, result.items)
+  attachTaskReceipts(db, result.items)
   return result
 }
 

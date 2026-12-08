@@ -107,7 +107,24 @@ export interface StudioConsultation {
   model: StudioModel; question: string; adviceText: string; createdAt: number
 }
 export interface StudioBlockedReason { obstacle: string; attemptedPaths: string[]; resumeConditions: string }
+export type StudioGitMergeMode = 'auto-merge' | 'keep-branch'
+export type StudioTaskMergeStatus = 'active' | 'no_changes' | 'merged' | 'kept_branch' | 'conflict' | 'aborted'
+/** 任务收据只展示分支、合并结果或锁等待对象，不暴露宿主管理的临时工作区路径。 */
+export interface StudioTaskConcurrencySummary {
+  mode: 'git-worktree' | 'dir-lock'
+  branchName?: string
+  baseCommit?: string
+  targetBranch?: string | null
+  mergeMode?: StudioGitMergeMode
+  mergeStatus?: StudioTaskMergeStatus
+  mergeCommit?: string
+  conflictReason?: string
+  conflictFiles?: string[]
+  patchAssetId?: string
+  waitingOnTaskId?: string
+}
 export interface StudioTaskSummary {
+  concurrency?: StudioTaskConcurrencySummary
   inputs?: StudioAssetSummary[]
   outputs?: StudioAssetSummary[]
   consultations?: StudioPage<StudioConsultation>

@@ -1,5 +1,5 @@
 /** 时间线与任务详情共用文件卡片；内容只在用户明确预览或下载时读取。 */
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type Ref } from 'react'
 import type { StudioAssetSummary } from '../studio/protocol.ts'
 import { fetchAssetContent, setAssetPinned, StudioApiError } from './api.ts'
 import { createQuery, useQuery } from './query.ts'
@@ -42,7 +42,9 @@ function AssetPreview({ asset }: { asset: StudioAssetSummary }) {
   </div>
 }
 
-export function AssetCard({ asset, onPinned }: { asset: StudioAssetSummary; onPinned?: (asset: StudioAssetSummary) => void }) {
+export function AssetCard({ asset, onPinned, mergePatchRef }: {
+  asset: StudioAssetSummary; onPinned?: (asset: StudioAssetSummary) => void; mergePatchRef?: Ref<HTMLDivElement>
+}) {
   const { t } = useStudio(), action = useAction()
   const [open, setOpen] = useState(false)
   const downloadRequest = useRef<AbortController | undefined>(undefined)
@@ -59,8 +61,10 @@ export function AssetCard({ asset, onPinned }: { asset: StudioAssetSummary; onPi
       document.body.append(link); link.click()
     } finally { link.remove(); setTimeout(() => URL.revokeObjectURL(url), 0) }
   })
-  return <div className="as-asset" role="group" aria-label={asset.filename}>
-    <div className="as-meta"><strong>{asset.filename}</strong><span>{formatBytes(asset.sizeBytes)}</span></div>
+  return <div className="as-asset" role="group" aria-label={asset.filename} ref={mergePatchRef}
+    tabIndex={mergePatchRef ? -1 : undefined} data-merge-patch={mergePatchRef ? true : undefined}>
+    <div className="as-meta"><strong>{asset.filename}</strong><span>{formatBytes(asset.sizeBytes)}</span>
+      {mergePatchRef && <span className="as-pill">{t('taskPatch')}</span>}</div>
     {asset.label && asset.label !== asset.filename && <span>{asset.label}</span>}
     {onPinned && asset.storageMode === 'reference' && asset.sourcePath && <code className="as-muted">{asset.sourcePath}</code>}
     <div className="as-meta"><span className="as-pill">{t(`assetMode.${asset.storageMode}`)}</span>

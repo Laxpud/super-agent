@@ -221,6 +221,7 @@ body[data-ds-dark-theme] .as-studio {
 .as-studio .as-pending-assets li { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 2px 5px; min-width: 0; max-width: 100%; font-size: 12px; overflow-wrap: anywhere; }
 .as-studio .as-pending-assets .as-button { padding: 1px 5px; min-height: 24px; }
 .as-studio .as-asset { display: grid; min-width: 0; grid-template-columns: minmax(0, 1fr); gap: 5px; padding: 7px 9px; overflow-wrap: anywhere; }
+.as-studio .as-asset[data-merge-patch] { border-inline-start: 3px solid var(--dsw-alias-border-selected); }
 .as-studio .as-asset .as-button { font-size: 12px; }
 .as-studio .as-asset-image { display: block; max-height: 22rem; max-width: 100%; object-fit: contain; }
 .as-studio .as-asset-preview pre { margin: 0; padding: 8px; max-height: 20rem; overflow: auto; background: var(--dsw-alias-bg-layer-2); border-radius: 6px; }

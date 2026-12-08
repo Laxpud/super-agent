@@ -7,7 +7,7 @@ import type { T } from './locales.ts'
 import { createQuery, useQuery, type QuerySnapshot } from './query.ts'
 import { FeishuSettings, type VerifiedFeishu } from './settings-feishu.tsx'
 import { ConfigurationFailure, SettingSelect, SettingText, SettingsConfirm, type ModelCatalog, type SettingsSection } from './settings-fields.tsx'
-import { absolute, AdvancedSettings, configurationProblem, GuardSettings, normalizeConfiguration, StorageSettings, WorkerSettings } from './settings-sections.tsx'
+import { absolute, AdvancedSettings, configurationProblem, GuardSettings, normalizeConfiguration, StorageSettings, WorkerSettings, WorkspaceProtectionSettings } from './settings-sections.tsx'
 import { Button, QueryStatus, useStudio } from './ui.tsx'
 
 interface Draft { revision: string; value: StudioConfiguration }
@@ -21,7 +21,7 @@ const unknownOutcome = (error: unknown) => !(error instanceof StudioApiError) ||
   || (error.status >= 500 && !['STUDIO_MODELS_UNCONFIRMED', 'STUDIO_CREDENTIAL_UNCONFIRMED'].includes(error.code ?? ''))
 const FIELD_LABELS = {
   assetPolicy: 'assetPolicy', stateDir: 'stateDirectory', studioCwd: 'workDirectory', assistantModel: 'role.assistant', leaderModel: 'role.leader',
-  guardMode: 'guardMode', guardMaxReviews: 'guardMaxReviews',
+  guardMode: 'guardMode', guardMaxReviews: 'guardMaxReviews', gitConcurrentMergeMode: 'gitConcurrentMergeMode',
   advisorModel: 'advisorModel', guardModel: 'guardModel', workerModelRoutes: 'workerRoutes', workerModelDefaults: 'workerDefault', defaultWorkerPermission: 'workerPermission', feishu: 'feishuMode',
 } as const satisfies Record<keyof StudioConfiguration, string>
 
@@ -31,6 +31,7 @@ function changeLabel(key: keyof StudioConfiguration, config: StudioConfiguration
     case 'feishu': return `${label} · ${t(`mode.${config.feishu.mode}`)}`
     case 'defaultWorkerPermission': return `${label} · ${t(`permission.${config.defaultWorkerPermission}`)}`
     case 'guardMode': return config.guardMode ? `${label} · ${t(`guardMode.${config.guardMode}`)}` : label
+    case 'gitConcurrentMergeMode': return config.gitConcurrentMergeMode ? `${label} · ${t(`gitConcurrentMergeMode.${config.gitConcurrentMergeMode}`)}` : label
     case 'guardMaxReviews': return `${label} · ${config.guardMaxReviews}`
     case 'guardModel': {
       const model = config.guardModel
@@ -173,7 +174,8 @@ export function HostSettings({ section, select, models, reloadOptions, dirtyChan
         gcLocked={busy || checking || modelsBusy || !!outcome} />}
       {modelSection && <fieldset className="as-setting-panel as-fields" disabled={lockFields}>
         {section === 'workers' && <WorkerSettings value={value} change={change} models={models.data} />}
-        {section === 'security' && <GuardSettings value={value} change={change} models={models.data} />}
+        {section === 'security' && <><GuardSettings value={value} change={change} models={models.data} />
+          <WorkspaceProtectionSettings value={value} change={change} /></>}
         {section === 'advanced' && <AdvancedSettings value={value} change={change} models={models.data} />}
       </fieldset>}
       {failure !== undefined && <ConfigurationFailure error={failure} />}

@@ -27,13 +27,14 @@ const ownModel = ({ provider, model, reasoningEffort }: StudioModel): StudioMode
   ...(reasoningEffort ? { reasoningEffort } : {}) })
 
 /** Project every supported option explicitly; internal references and unknown profile properties never cross HTTP. */
-export function studioConfiguration(config: StudioHostConfig & Pick<StudioConfiguration, 'assetPolicy' | 'guardMode' | 'guardMaxReviews'>): StudioConfiguration {
+export function studioConfiguration(config: StudioHostConfig & Pick<StudioConfiguration, 'assetPolicy' | 'guardMode' | 'guardMaxReviews' | 'gitConcurrentMergeMode'>): StudioConfiguration {
   const binding = config.feishuConversation
   const summary = binding && { appId: binding.appId, botOpenId: binding.botOpenId, ownerOpenId: binding.ownerOpenId, chatId: binding.chatId }
   return { stateDir: config.stateDir, studioCwd: config.studioCwd,
     ...(config.assetPolicy && { assetPolicy: { ...config.assetPolicy } }),
     ...(config.guardMode !== undefined && { guardMode: config.guardMode }),
     ...(config.guardMaxReviews !== undefined && { guardMaxReviews: config.guardMaxReviews }),
+    ...(config.gitConcurrentMergeMode !== undefined && { gitConcurrentMergeMode: config.gitConcurrentMergeMode }),
     assistantModel: config.assistantModel ? ownModel(config.assistantModel) : null,
     leaderModel: config.leaderModel ? ownModel(config.leaderModel) : null,
     ...(config.advisorModel && { advisorModel: ownModel(config.advisorModel) }), ...(config.guardModel && { guardModel: ownModel(config.guardModel) }),
@@ -59,7 +60,7 @@ function candidate(raw: Raw, base: StudioConfiguration, next: StudioConfiguratio
   const result = { ...raw }
   for (const key of retired) delete result[key]
   for (const field of ['stateDir', 'studioCwd', 'assistantModel', 'leaderModel', 'advisorModel', 'guardModel', 'guardMode', 'guardMaxReviews',
-    'workerModelRoutes', 'workerModelDefaults', 'defaultWorkerPermission', 'assetPolicy'] as const) {
+    'gitConcurrentMergeMode', 'workerModelRoutes', 'workerModelDefaults', 'defaultWorkerPermission', 'assetPolicy'] as const) {
     if (!isDeepStrictEqual(next[field], base[field]) || (!Object.hasOwn(raw, field) && field.startsWith('workerModel'))) result[field] = next[field]
   }
   if (!Object.hasOwn(raw, 'defaultWorkerPermission')) result.defaultWorkerPermission = next.defaultWorkerPermission

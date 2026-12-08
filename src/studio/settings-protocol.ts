@@ -1,6 +1,6 @@
 /** 设置页的浏览器契约。路径、绑定和模型都是宿主配置；密钥不进入任何快照或保存回执。 */
 import type { WorkerModelDefaultsConfig, WorkerModelRouteConfig } from '../managed-worker/text-worker-model-policy.ts'
-import type { FeishuState, StudioModel, StudioWorkerPermission } from './protocol.ts'
+import type { FeishuState, StudioGitMergeMode, StudioModel, StudioWorkerPermission } from './protocol.ts'
 
 export const capabilities = ['basic', 'standard', 'strong'] as const
 export const costs = ['low', 'medium', 'high'] as const
@@ -19,6 +19,8 @@ export const DEFAULT_ASSET_POLICY: Readonly<StudioAssetPolicy> = Object.freeze({
 export type StudioGuardMode = 'off' | 'semantic'
 export const DEFAULT_GUARD_MODE: StudioGuardMode = 'semantic'
 export const DEFAULT_GUARD_MAX_REVIEWS = 1
+export type StudioGitConcurrentMergeMode = StudioGitMergeMode
+export const DEFAULT_GIT_CONCURRENT_MERGE_MODE: StudioGitConcurrentMergeMode = 'auto-merge'
 export const STUDIO_DB = 'managed-worker.sqlite'
 
 /** 仅由部署层登记；不属于 StudioConfiguration，也不允许通过保存请求覆盖。 */
@@ -39,6 +41,7 @@ export interface StudioConfiguration {
   guardModel?: StudioModel | null
   guardMode?: StudioGuardMode
   guardMaxReviews?: number
+  gitConcurrentMergeMode?: StudioGitConcurrentMergeMode
   workerModelRoutes: WorkerModelRouteConfig[]
   workerModelDefaults: WorkerModelDefaultsConfig
   defaultWorkerPermission: StudioWorkerPermission

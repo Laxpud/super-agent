@@ -1,6 +1,6 @@
 /** 任务账本以对话和生命周期筛选；宿主收据与原请求和交付正文分开展示。 */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ASSISTANT_CONVERSATION, isStudioTaskActive, type StudioCheckResult, type StudioConsultation, type StudioPage, type StudioTaskScope, type StudioTaskSummary } from '../studio/protocol.ts'
+import { ASSISTANT_CONVERSATION, isStudioTaskActive, type StudioCheckResult, type StudioConsultation, type StudioPage, type StudioTaskConcurrencySummary, type StudioTaskScope, type StudioTaskSummary } from '../studio/protocol.ts'
 import { AssetCard } from './assets.tsx'
 import { StudioApiError } from './api.ts'
 import { snippet } from './drafts.ts'
@@ -71,6 +71,40 @@ function CheckReceipt({ value }: { value: StudioTaskSummary['checkResult'] }) {
   </section>
 }
 
+function ShortCommit({ sha }: { sha: string }) {
+  return <code title={sha} aria-label={sha}>{sha.slice(0, 8)}</code>
+}
+
+function ConcurrencyReceipt({ value, patchName, focusPatch }: {
+  value: StudioTaskConcurrencySummary; patchName?: string; focusPatch: () => void
+}) {
+  const { t } = useStudio()
+  if (value.mode === 'dir-lock') return value.waitingOnTaskId && <p><span className="as-pill" data-tone="warn">
+    {t('waitingOnWriter', { id: value.waitingOnTaskId })}</span></p>
+  const { mergeStatus, mergeCommit, conflictReason, conflictFiles } = value
+  const tone = mergeStatus === 'conflict' ? 'error' : mergeStatus === 'merged' ? 'success'
+    : mergeStatus === 'aborted' || mergeStatus === 'kept_branch' ? 'warn' : undefined
+  return <section className="as-fields as-task-section" aria-label={t('concurrencyTitle')}>
+    <div className="as-task-row-title"><h4>{t('concurrencyTitle')}</h4>
+      {mergeStatus && <span className="as-pill" data-tone={tone}><span className="as-dot" aria-hidden="true" />{t(`mergeStatus.${mergeStatus}`)}</span>}</div>
+    <dl className="as-facts">
+      {value.branchName && <div><dt>{t('taskBranch')}</dt><dd><code>{value.branchName}</code></dd></div>}
+      {value.mergeMode && <div><dt>{t('gitConcurrentMergeMode')}</dt><dd><code>{value.mergeMode}</code></dd></div>}
+      {value.targetBranch && <div><dt>{t('targetBranch')}</dt><dd><code>{value.targetBranch}</code></dd></div>}
+      {value.baseCommit && <div><dt>{t('baseCommit')}</dt><dd><ShortCommit sha={value.baseCommit} /></dd></div>}
+      {mergeStatus === 'merged' && mergeCommit && <div><dt>{t('mergeCommit')}</dt><dd><ShortCommit sha={mergeCommit} /></dd></div>}
+    </dl>
+    {mergeStatus === 'conflict' && <>
+      {conflictReason && <p className="as-message-text"><strong>{t('conflictReason')}: </strong>{conflictReason}</p>}
+      {!!conflictFiles?.length && <><strong>{t('conflictFiles')}</strong><ul className="as-task-files">
+        {conflictFiles.map(path => <li key={path}><code>{path}</code></li>)}</ul></>}
+    </>}
+    {value.patchAssetId && <div className="as-actions">{patchName
+      ? <Button onClick={focusPatch}>{t('viewTaskPatch', { name: patchName })}</Button>
+      : <span className="as-pill">{t('taskPatch')}: <code>{value.patchAssetId}</code></span>}</div>}
+  </section>
+}
+
 function ConsultationList({ entries }: { entries: StudioConsultation[] }) {
   const { t, open } = useStudio()
   return <>{entries.map(item => <details key={item.consultationId} className="as-artifact"><summary>{item.question}</summary>
@@ -107,6 +141,10 @@ function TaskDetail({ taskId, close, updated, stopped, refresh }: {
   const heading = useRef<HTMLHeadingElement>(null)
   useEffect(() => { heading.current?.focus() }, [])
   const task = result.data
+  // 收据从资产 ID 定位补丁卡片；跳转只移动焦点，不下载文件或改变宿主页面地址。
+  const patchCard = useRef<HTMLDivElement>(null)
+  const patchId = task?.concurrency?.mode === 'git-worktree' ? task.concurrency.patchAssetId : undefined
+  const patch = patchId ? task?.outputs?.find(asset => asset.assetId === patchId) : undefined
   useEffect(() => { if (task) updated(task) }, [task, updated])
   const sourceId = task?.workerSessionId || task?.sourceSessionId
   const focusSeq = task?.source?.sessionId === sourceId ? task?.source?.eventSeq : undefined
@@ -148,15 +186,17 @@ function TaskDetail({ taskId, close, updated, stopped, refresh }: {
         {isStudioTaskActive(task.status) && <Button disabled={action.busy} onClick={() => void stop()}>{t(action.busy ? 'stoppingTask' : 'stopTask')}</Button>}
         {(task.status === 'waiting_approval' || task.status === 'blocked') && <Button onClick={() => open({ kind: 'pending' })}>{t('pending')}</Button>}
       </div>
+      {task.concurrency && <ConcurrencyReceipt value={task.concurrency} patchName={patch?.filename} focusPatch={() => patchCard.current?.focus()} />}
       <section className="as-fields as-task-section"><h4>{t('originalRequest')}</h4><p className="as-message-text">{task.requestText}</p></section>
       {task.blockedReason && <section className="as-warning"><h4>{t('taskStatus.blocked')}</h4><p>{task.blockedReason.obstacle}</p>
         <strong>{t('attemptedPaths')}</strong><ul>{task.blockedReason.attemptedPaths.map((path, i) => <li key={i}>{path}</li>)}</ul>
         <strong>{t('resumeConditions')}</strong><p>{task.blockedReason.resumeConditions}</p></section>}
       {(['inputs', 'outputs'] as const).map(key => task[key] && <section key={key} className="as-fields as-task-section">
         <h4>{t(`assetSection.${key}`)}</h4>
-        {task[key].length ? task[key].map(asset => <AssetCard key={asset.assetId} asset={asset} onPinned={receipt => {
-          query.reconcile(current => current && { ...current, [key]: current[key]?.map(item => item.assetId === receipt.assetId ? receipt : item) })
-        }} />) : <p className="as-muted">{t('assetNone')}</p>}
+        {task[key].length ? task[key].map(asset => <AssetCard key={asset.assetId} asset={asset}
+          mergePatchRef={key === 'outputs' && asset.assetId === patchId ? patchCard : undefined} onPinned={receipt => {
+            query.reconcile(current => current && { ...current, [key]: current[key]?.map(item => item.assetId === receipt.assetId ? receipt : item) })
+          }} />) : <p className="as-muted">{t('assetNone')}</p>}
       </section>)}
       <CheckReceipt value={task.checkResult} />
       {!!task.guardAudits?.length && <section className="as-task-section"><h4>{t('guardAudits')}</h4>

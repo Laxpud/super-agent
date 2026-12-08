@@ -14,14 +14,15 @@ import { isStudioMessageContext, newStudioSessionId } from '../studio/source.ts'
 import { leaderDispatchWorkspace, studioPromptContext } from './project.ts'
 import type { ManagedWorkerStore, StudioExecution, StudioStopEvidence } from './store.ts'
 import { classifyProviderFailure, type WorkerModelPolicy } from './text-worker-model-policy.ts'
-import { capabilities, taskProfiles } from '../studio/settings-protocol.ts'
+import { capabilities, taskProfiles, DEFAULT_GIT_CONCURRENT_MERGE_MODE, type StudioGitConcurrentMergeMode } from '../studio/settings-protocol.ts'
 import { runtimeFailure, type AttemptFailure } from './stop-loss.ts'
 import { StudioAdvisor, advisorArgs } from './advisor.ts'
+import { WorkspaceDispatch, type DispatchWorkspace } from './workspace-dispatch.ts'
 import { WorkerEvidence } from './worker-evidence.ts'
 import { correctionArgs, type StudioGuardRuntime } from './guard-runtime.ts'
-import { evaluateWorkerToolCall, type SemanticProposal, STUDIO_LIST_DIRECTORY, workerSandboxMatches, type WorkerGuardExecution, type WorkerSandboxPolicy } from './worker-guard.ts'
+import { evaluateWorkerToolCall, inGuardRoot, type SemanticProposal, STUDIO_LIST_DIRECTORY, workerSandboxMatches, type WorkerGuardExecution, type WorkerSandboxPolicy } from './worker-guard.ts'
 import { canonicalizeWorkspaceRoot, listWorkspaceDirectory, resolveWorkspaceTarget, verifyWorkspaceIdentity, WORKSPACE_LIST_LIMIT, WorkspacePathError,
-  type WorkspaceBinding } from './workspace.ts'
+  type WorkspaceBinding, worktreeProtectedRoots } from './workspace.ts'
 
 export const ASSISTANT_PRESET = 'agent-studio-assistant'
 export const WORKER_PRESET = 'agent-studio-managed-worker'
@@ -164,7 +165,7 @@ export function ownerRequest(agent: Agent, exec: OwnerExecution, toolName: strin
   }
 }
 
-interface WorkerAuthority extends Omit<WorkerGuardExecution, 'active'> { execution: StudioExecution; evidence: WorkerEvidence }
+interface WorkerAuthority extends Omit<WorkerGuardExecution, 'active'> { execution: StudioExecution; evidence: WorkerEvidence; workspace: DispatchWorkspace; protectedRoots: readonly string[]; pendingArtifacts: Set<string> }
 const observedTools = new Set(['write', 'edit', 'bash'])
 interface WorkerTurn {
   authority: WorkerAuthority
@@ -184,12 +185,16 @@ export class StudioAssistant {
   readonly #workers = new Map<Agent, WorkerTurn>()
   readonly #toolEvidence = new WeakMap<Readonly<ToolExecution>, WorkerAuthority>()
 
+  readonly #baselineWrites = new WeakMap<Readonly<ToolExecution>, string>()
+  readonly #dispatch: WorkspaceDispatch
   readonly advisor: StudioAdvisor
   semantic?: StudioGuardRuntime
 
   constructor(private readonly ctx: Context, private readonly store: ManagedWorkerStore, private readonly sessions: StudioSessions,
     private readonly models: WorkerModelPolicy, private readonly ready: (agent: Agent, role: StudioRole) => boolean,
-    private readonly cwd: string, private readonly updateRepoPath?: string, advisorModel?: StudioModel | null) {
+    private readonly cwd: string, private readonly updateRepoPath?: string, advisorModel?: StudioModel | null,
+    mergeMode: StudioGitConcurrentMergeMode = DEFAULT_GIT_CONCURRENT_MERGE_MODE) {
+    this.#dispatch = new WorkspaceDispatch(store, mergeMode)
     this.advisor = new StudioAdvisor(ctx, store, cwd, () => advisorModel ?? models.advisorRoute())
   }
 
@@ -199,6 +204,7 @@ export class StudioAssistant {
   }
 
   private systemPrompt(agent: Agent, role: StudioRole): string {
+    if (role === 'worker' && this.workerAuthority(agent)?.workspace.lease) return `${prompts.worker} Use relative paths in this task’s isolated Git worktree; never use the owner's logical directory for file operations.`
     if (role === 'worker') return this.semantic && this.workerAuthority(agent)?.workspacePath
       ? prompts.worker.replace('Never request wider sandbox permissions.', `The standing sandbox never changes. For an explicitly requested edit in a read-only task, propose the exact write/edit/bash with sandbox_permissions: workspace-write (danger-full-access for external mutations) and a nonblank justification. A denial is not permission. Only use ${GUARD_REVIEW} with concrete new evidence, narrowed scope or a specific contradiction; after approval repeat the exact reviewed call once.`)
       : prompts.worker
@@ -216,7 +222,7 @@ Even on ACP routes with local tools, change Studio source through the explicit p
       disposers.push(agent.ctx.systemPrompt.suppressRuntimeContext())
       disposers.push(agent.ctx.systemPrompt.section({ name: 'agent-studio-role', order: 10, complete: true, interpolate: false, text: () => this.systemPrompt(agent, role) }))
       if (role === 'worker') {
-        const workspace = this.workerAuthority(agent)?.workspacePath
+        const live = this.workerAuthority(agent), workspace = live?.workspacePath, roots = live?.protectedRoots ?? this.store.protectedRoots
         if (workspace && this.semantic) {
           const semantic = this.semantic
           disposers.push(semantic.installAnswerer(agent), agent.ctx.tools.register({ name: GUARD_REVIEW,
@@ -233,10 +239,10 @@ Even on ACP routes with local tools, change Studio source through the explicit p
           execute: async (args, exec) => {
             const denied = evaluateWorkerToolCall({ name: STUDIO_LIST_DIRECTORY, arguments: args, signal: exec.signal, parent: exec.parent,
               execution: exec.agent === agent && this.ready(agent, role) ? this.workerExecution(agent) : undefined,
-              sandbox: this.workerSandbox(agent), protectedRoots: this.store.protectedRoots })
+              sandbox: this.workerSandbox(agent), protectedRoots: roots })
             if (denied) throw new Error(denied.reason)
             const { path, limit } = directoryArgs.parse(args)
-            return { text: JSON.stringify(listWorkspaceDirectory(workspace, path, this.store.protectedRoots, limit)) }
+            return { text: JSON.stringify(listWorkspaceDirectory(workspace, path, roots, limit)) }
           },
         }))
         if (workspace) disposers.push(agent.ctx.tools.register({ name: REGISTER_ARTIFACT,
@@ -245,18 +251,20 @@ Even on ACP routes with local tools, change Studio source through the explicit p
           execute: async (args, exec) => {
             const execution = exec.agent === agent && this.ready(agent, 'worker') ? this.workerExecution(agent) : undefined
             const denied = evaluateWorkerToolCall({ name: REGISTER_ARTIFACT, arguments: args, execution, signal: exec.signal,
-              parent: exec.parent, sandbox: this.workerSandbox(agent), protectedRoots: this.store.protectedRoots })
+              parent: exec.parent, sandbox: this.workerSandbox(agent), protectedRoots: roots })
             if (denied) throw new StudioError(denied.code, denied.reason)
             if (!execution?.workspacePath) throw new Error('Artifact registration requires an active bound Worker.')
             const { path, ...options } = artifactArgs.parse(args)
-            const sourcePath = resolveWorkspaceTarget(execution.workspacePath, path, { mode: 'read', protectedRoots: this.store.protectedRoots })
+            const sourcePath = resolveWorkspaceTarget(execution.workspacePath, path, { mode: 'read', protectedRoots: roots })
             const { taskId } = execution.execution
+            if (execution.workspace.lease) execution.pendingArtifacts.add(sourcePath)
             const { record, downgradedToReference, reason } = this.store.write(() => {
               if (!this.store.executionCurrent(execution.execution)) throw new Error('Worker execution is no longer active.')
               const task = this.store.task(taskId)!
-              return this.store.assets.registerArtifact({ sourcePath, originChannel: 'workspace', taskId,
-                projectId: task.projectId, conversationId: task.conversationId, ...options })
+              return this.store.assets.registerArtifact({ sourcePath, taskId, originChannel: execution.workspace.scope ? 'worktree' : 'workspace',
+                forceManaged: !!execution.workspace.scope, projectId: task.projectId, conversationId: task.conversationId, ...options }, execution.workspace.scope)
             })
+            execution.pendingArtifacts.delete(sourcePath)
             return { text: JSON.stringify({ assetId: record.assetId, storageMode: record.storageMode, sizeBytes: record.sizeBytes,
               ...(downgradedToReference && { downgradedToReference, reason }) }) }
           },
@@ -399,6 +407,32 @@ Even on ACP routes with local tools, change Studio source through the explicit p
     if (authority) return { ...authority, active: this.executionCurrent(agent) }
   }
 
+  /** 所有确定性或语义授权均已通过后，紧贴原生工具入口校验文件指纹。 */
+  guardFileBaseline(exec: Readonly<ToolExecution>, approved?: SemanticProposal): void {
+    const mutation = exec.name === 'write' || exec.name === 'edit'
+    if (!mutation && exec.name !== 'read') return
+    const authority = exec.agent && this.#workers.get(exec.agent)?.authority
+    if (!authority || !exec.agent || !this.executionCurrent(exec.agent)) throw new StudioError('STUDIO_EXECUTION_INACTIVE', 'Stale file dispatch.')
+    const raw = (exec.arguments as { file_path?: string }).file_path
+    if (typeof raw !== 'string' || !authority.workspacePath) return
+    const assigned = !mutation && authority.allowedReadPaths?.includes(raw)
+    // 已分配的 CAS 材料只读、不可改写；工作区和获准的外部文件仍要记录本次任务的基线。
+    if (assigned && this.store.guardProtectedRoots.some(root => inGuardRoot(root, raw))) return
+    const path = approved?.targetPaths[0] ?? (assigned ? raw : resolveWorkspaceTarget(authority.workspacePath, raw,
+      { mode: mutation ? exec.name === 'write' ? 'create' : 'write' : 'read', protectedRoots: authority.protectedRoots }))
+    if (!this.#dispatch.baselineTarget(authority.workspace, authority.execution, path, mutation, !!approved)) return
+    const { taskId, authorizationVersion } = authority.execution, { baselines } = this.store.concurrency
+    if (!mutation) return baselines.recordBaseline(taskId, path)
+    const conflict = baselines.verifyBeforeWrite(taskId, path)
+    if (conflict) {
+      const code = 'STUDIO_CONCURRENT_MODIFICATION', detail = `${code}: ${conflict.reason}: ${conflict.filePath}`
+      this.store.markTaskBlocked(taskId, authorizationVersion, detail, { obstacle: detail, attemptedPaths: [path],
+        resumeConditions: 'Review the external edit and explicitly start a new attempt against the current file.' }, authority.evidence.result())
+      throw new StudioError(code, detail, 409)
+    }
+    this.#baselineWrites.set(exec, path)
+  }
+
   /** rc.5 可能先准备同批调用再执行。撤权后，同批先前获准的调用也不能再进入工具本体。 */
   observeDispatch(exec: Readonly<ToolExecution>, approved?: SemanticProposal): void {
     const agent = exec.agent
@@ -421,6 +455,9 @@ Even on ACP routes with local tools, change Studio source through the explicit p
     const { execution, evidence } = seen
     if (!agent || agent.session.id !== execution.sessionId || this.#workers.get(agent)?.authority !== seen
       || !this.store.executionCurrent(execution)) return
+    const path = this.#baselineWrites.get(exec)
+    if (path && !result.isError) this.store.concurrency.baselines.recordTaskWrite(execution.taskId, path)
+    this.#baselineWrites.delete(exec)
     evidence.observe(exec, result)
   }
 
@@ -451,7 +488,7 @@ Even on ACP routes with local tools, change Studio source through the explicit p
 
   private async runWorker(taskId: string, epoch: number | null, selected: { routeId: string | null; model: StudioModel }, request: string,
     workspace: WorkspaceBinding | null, caller: AbortSignal): Promise<void> {
-    const signal = AbortSignal.any([caller, AbortSignal.timeout(WORKER_TIMEOUT_MS)])
+    let signal = caller
     let handle: StudioAgentHandle | undefined
     let execution: StudioExecution | undefined
     let outcome = 'worker-interrupted'
@@ -463,16 +500,23 @@ Even on ACP routes with local tools, change Studio source through the explicit p
       const task = this.store.task(taskId)
       if (!task || task.status !== 'queued') return
       taskVersion = task.authorizationVersion
-      const model = await this.models.pin(selected.model, signal)
-      signal.throwIfAborted()
       if ((workspace?.root ?? null) !== task.workspacePath || (workspace && !verifyWorkspaceIdentity(workspace.root, workspace))) {
         throw new WorkspacePathError('STUDIO_WORKSPACE_INVALID', 'The saved workspace path now points to a different directory; bind it again.')
       }
+      const logical = workspace
+      const managed = await this.#dispatch.prepare(task, logical, caller)
+      // 排队不消耗 Worker 执行时限；等待结束后再次核对路径、任务和取消信号。
+      signal = AbortSignal.any([caller, AbortSignal.timeout(WORKER_TIMEOUT_MS)])
+      const model = await this.models.pin(selected.model, signal)
+      signal.throwIfAborted()
+      if (logical && !verifyWorkspaceIdentity(logical.root, logical)) throw new WorkspacePathError('STUDIO_WORKSPACE_INVALID', 'The approved workspace changed during dispatch.')
+      workspace = managed.binding
+      const roots = managed.scope ? worktreeProtectedRoots(this.store.guardProtectedRoots, managed.scope) : this.store.protectedRoots
       const id = newStudioSessionId()
       execution = this.store.beginExecution(taskId, id, epoch, model, selected.routeId)
       if (!execution) return
-      authority = { execution, signal, workspacePath: workspace?.root ?? null, permission: task.permission,
-        allowedReadPaths: this.store.assets.readablePathsForTask(taskId), evidence: new WorkerEvidence(task.workspacePath, this.store.protectedRoots), ...(workspace ? { workspaceIdentity: workspace } : {}) }
+      authority = { execution, signal, workspace: managed, pendingArtifacts: new Set(), protectedRoots: roots, workspacePath: workspace?.root ?? null, permission: task.permission,
+        allowedReadPaths: this.store.assets.readablePathsForTask(taskId), evidence: new WorkerEvidence(workspace?.root ?? null, roots), ...(workspace ? { workspaceIdentity: workspace } : {}) }
       // 创建事件先使用同一份任务授权配置工具；只有策略校验通过后才交付模型输入。
       this.#authorities.set(id, authority)
       handle = await createStudioSession(this.ctx, id, WORKER_PRESET, { cwd: workspace?.root ?? this.cwd, model }, signal)
@@ -493,8 +537,9 @@ Even on ACP routes with local tools, change Studio source through the explicit p
       outcome = classifyProviderFailure(error)
       failure = runtimeFailure(error, outcome)
       if (!signal.aborted && taskVersion !== undefined) {
-        const detail = error instanceof WorkspacePathError || (error instanceof StudioError && error.code === 'STUDIO_SANDBOX_MISMATCH') ? error.message
-          : !execution && error instanceof StudioError && error.code === 'MODEL_UNAVAILABLE' ? 'Check the Worker model settings.' : undefined
+        const detail = !execution && error instanceof StudioError && error.code === 'MODEL_UNAVAILABLE' ? 'Check the Worker model settings.'
+          : error instanceof WorkspacePathError || (error instanceof StudioError && error.code === 'STUDIO_SANDBOX_MISMATCH') ? error.message
+          : !execution && error instanceof Error ? `Workspace dispatch failed: ${error.message}` : undefined
         if (detail) this.store.markTaskBlocked(taskId, taskVersion, `${detail} Clearing this block does not rerun the task.`)
       }
     }
@@ -511,11 +556,38 @@ Even on ACP routes with local tools, change Studio source through the explicit p
             catch { result = undefined; outcome = 'session-close-unconfirmed' }
           }
         }
-        if (execution && !mustFence) this.store.finishExecution(execution, signal.aborted ? undefined : result, outcome, evidence)
+        if (execution && !mustFence) {
+          const lease = authority?.workspace.lease
+          if (lease && result && !signal.aborted && this.store.executionCurrent(execution)) {
+            try {
+              const task = this.store.task(taskId)!, current = execution
+              const done = await this.#dispatch.finalize(task, lease, signal, () => {
+                if (authority?.pendingArtifacts.size) throw new Error('A mandatory worktree artifact snapshot did not succeed.')
+                signal.throwIfAborted()
+                if (!this.store.executionCurrent(current)) throw new Error('Worktree execution was revoked.')
+              })
+              if (done.status === 'conflict') {
+                const obstacle = `Git ${done.reason}: ${done.branchName} could not merge into ${lease.targetBranch ?? 'HEAD'}.`
+                this.store.markTaskBlocked(taskId, current.authorizationVersion, obstacle, { obstacle, attemptedPaths: done.conflictFiles ?? [],
+                  resumeConditions: `Inspect the preserved branch ${done.branchName} and patch against ${done.baseCommit}; resolve conflicts on a clean target branch, then merge manually.` }, evidence)
+              }
+            } catch (error) {
+              result = undefined; outcome = 'worktree-finalization-failed'
+              const detail = `${outcome}: ${error instanceof Error ? error.message : String(error)} (branch ${lease.branchName})`
+              if (!signal.aborted && this.store.executionCurrent(execution)) {
+                this.store.concurrency.holdGitWorktree(taskId)
+                this.store.markTaskBlocked(taskId, execution.authorizationVersion, detail, { obstacle: detail, attemptedPaths: [lease.branchName],
+                  resumeConditions: `Inspect ${lease.branchName} with git worktree list and recover pending files and snapshots before starting another task.` }, evidence)
+              }
+            }
+          }
+          this.store.finishExecution(execution, signal.aborted ? undefined : result, outcome, evidence)
+        }
         else if (!execution && this.store.task(taskId)?.status === 'queued') this.store.invalidateTask(taskId, 'interrupted')
       } finally {
         // 正常退出写入收据前仍可能手动停止；保留快照直到任务账本确认结束。
         if (execution) this.#authorities.delete(execution.sessionId)
+        if (taskVersion !== undefined) this.#dispatch.release(taskId)
       }
     }
   }

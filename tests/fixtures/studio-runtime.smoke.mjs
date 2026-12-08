@@ -1,7 +1,7 @@
 // 使用当前安装的 rc.5 验证 Studio 的真实 Web 授权、Session 生命周期和合成模型流程。
 // 启动单独的进程：env -i PATH=/usr/bin:/bin HOME="$HOME" DSH_INSTALL_DIR="$DSH_INSTALL_DIR" "$DSH_NODE_EXECUTABLE" tests/fixtures/studio-runtime.smoke.mjs
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
@@ -104,6 +104,9 @@ const invoke = (id, text, room = conversationId) => post('send', { conversationI
 const textBlock = text => ({ type: 'text', text })
 
 async function smoke() {
+  // 即使从真实配置档的 shell 启动，隔离宿主也不能继承其 profile 目录或设置入口。
+  delete process.env.DSH_PROFILE
+  delete process.env.DSH_PROFILE_DIR
   process.env.DSH_HOME = join(fixture, 'dsh')
   process.env.DSH_TELEMETRY_DISABLED = '1'
   // 子进程只运行自带的检查脚本；为精简 env 提供当前 Node 发行版的 npm，并禁止 npm 联网。
@@ -124,6 +127,7 @@ async function smoke() {
     { id: 'agent-default-model', config: { provider, model } },
     { id: 'agent-studio-managed-worker', disabled: false, config: { stateDir: join(fixture, 'studio'), studioCwd: workspace,
       assetPolicy: { quotaMb: 8, maxFileMb: 1, retentionDays: 0 },
+      ...(!stageC && { gitConcurrentMergeMode: 'keep-branch' }),
       ...(stageC && { guardMode: 'semantic', guardMaxReviews: 1, guardModel: { provider, model, reasoningEffort: high } }),
       advisorModel: { provider, model, reasoningEffort: high }, workerModelRoutes: [{ id: 'smoke-worker', provider, model: assistantModel, reasoningEffort: low }] } },
     ...['agent-studio-managed-worker-preset', 'agent-studio-assistant-preset', 'agent-studio-leader-preset']
@@ -622,6 +626,43 @@ async function smoke() {
   assert.equal(readFileSync(notesPath, 'utf8'), notes)
   assert.equal(readFileSync(outsideInput, 'utf8'), 'offline-reference-proof')
   process.stdout.write('OK Stage B upload and external reference read by native Worker, registered output, nosniff, pin and GC without deleting originals\n')
+
+  // 同一真实 Host 内，工作树交付使用原生写工具和受管登记；原始请求与 API 仍保留逻辑目录。
+  const repo = join(fixture, 'stage-d-repo'); mkdirSync(repo)
+  const git = (...args) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@local', ...args],
+    { cwd: repo, encoding: 'utf8', env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } }).trim()
+  git('init', '-q', '-b', 'main'); writeFileSync(join(repo, 'base.txt'), 'base'); git('add', '.'); git('commit', '-qm', 'fixture base')
+  const review = `Write and deliver review.txt from "${repo}" on a review branch.`
+  plan(review, { id: 'stage-d-git', frontend: [['studio_delegate_task', { workspacePath: repo, permission: 'workspace-write' }]],
+    worker: [['write', { file_path: 'review.txt', content: 'branch artifact' }], ['bash', { command: 'git status --short', description: 'Inspect isolated worktree' }],
+      ['studio_register_artifact', { path: 'review.txt' }]], result: 'Review branch ready.' })
+  const reviewInput = await invoke('stage-d-review', review)
+  await allowWrite(conversationId, review, reviewInput, repo); await completed(reviewInput.id)
+  const reviewed = await findTask(conversationId, review, 'delivered')
+  assert.equal(reviewed.workspacePath, repo); assert.equal(reviewed.concurrency.mergeStatus, 'kept_branch')
+  assert.equal(git('rev-parse', 'HEAD'), reviewed.concurrency.baseCommit); assert.equal(readdirSync(repo).includes('review.txt'), false)
+  assert.equal(git('show', `${reviewed.concurrency.branchName}:review.txt`), 'branch artifact')
+  assert.equal(nativeResults.get('offline-local-stage-d-git-worker-1')?.value?.exitCode, 0)
+  assert.deepEqual(readdirSync(join(fixture, 'studio', 'worktrees')), [])
+  const artifact = reviewed.outputs.find(a => a.filename === 'review.txt')
+  assert.equal(artifact.storageMode, 'managed'); assert.equal(artifact.originChannel, 'worktree')
+  assert.equal(await (await assetHttp(`${artifact.assetId}/content`)).text(), 'branch artifact')
+  assert.match(await (await assetHttp(`${reviewed.concurrency.patchAssetId}/content`)).text(), /\+branch artifact/u)
+  process.stdout.write('OK Stage D native Git worktree status, unchanged main, kept branch and independent CAS output/patch after cleanup\n')
+
+  const baselinePath = join(investigation, 'baseline.txt'); writeFileSync(baselinePath, 'initial')
+  const baseline = `Read and update baseline.txt inside "${investigation}".`
+  plan(baseline, { id: 'stage-d-baseline', frontend: [['studio_delegate_task', { workspacePath: investigation, permission: 'workspace-write' }]],
+    worker: [['read', { file_path: 'baseline.txt' }], ['write', { file_path: 'baseline.txt', content: 'must not overwrite' }]],
+    beforeStep(i) { if (i === 1) writeFileSync(baselinePath, 'external edit') }, result: 'An external edit was detected.' })
+  const baselineInput = await invoke('stage-d-baseline', baseline)
+  await allowWrite(conversationId, baseline, baselineInput, investigation); await completed(baselineInput.id)
+  const stoppedWrite = await findTask(conversationId, baseline, 'blocked')
+  assert.match(stoppedWrite.blockedReason.obstacle, /STUDIO_CONCURRENT_MODIFICATION/u); assert.deepEqual(stoppedWrite.blockedReason.attemptedPaths, [baselinePath])
+  const writeError = await until('native baseline error', () => nativeResults.get('offline-local-stage-d-baseline-worker-1'))
+  assert.equal(writeError.isError, true); assert.match(writeError.error.message, /STUDIO_CONCURRENT_MODIFICATION/u)
+  assert.equal(readFileSync(baselinePath, 'utf8'), 'external edit')
+  process.stdout.write('OK Stage D native pre-write baseline conflict blocks the overwrite and preserves the external edit\n')
 
   const projectPath = join(fixture, 'project')
   mkdirSync(projectPath)

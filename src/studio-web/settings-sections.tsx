@@ -1,10 +1,10 @@
 /** 分组呈现实际可配置项；所有依赖校验仍由宿主执行，前端只提前提示可修正的输入。 */
 import { useMemo, useState } from 'react'
 import type { StudioModel } from '../studio/protocol.ts'
-import { capabilities, costs, DEFAULT_ASSET_POLICY, DEFAULT_GUARD_MAX_REVIEWS, DEFAULT_GUARD_MODE, speeds, routeRoles, taskProfiles } from '../studio/settings-protocol.ts'
+import { capabilities, costs, DEFAULT_ASSET_POLICY, DEFAULT_GIT_CONCURRENT_MERGE_MODE, DEFAULT_GUARD_MAX_REVIEWS, DEFAULT_GUARD_MODE, speeds, routeRoles, taskProfiles } from '../studio/settings-protocol.ts'
 import type { StudioConfiguration, WorkerModelRouteConfig } from '../studio/settings-protocol.ts'
 import { blankModel, ModelEditor, SettingSelect, SettingText, type ModelCatalog } from './settings-fields.tsx'
-import { fetchAssetStorage, runAssetGc } from './api.ts'
+import { fetchAssetStorage, isGitMergeMode, runAssetGc } from './api.ts'
 import { formatBytes } from './assets.tsx'
 import { createQuery, useQuery } from './query.ts'
 import { Button, FailureNotice, QueryStatus, useAction, useStudio } from './ui.tsx'
@@ -146,6 +146,19 @@ export function GuardSettings({ value, models, change }: Fields) {
       <input type="number" min="0" max="3" step="1" required value={Number.isFinite(reviews) ? reviews : ''}
         onChange={event => change({ guardMaxReviews: event.currentTarget.valueAsNumber })} /></label>
     <p className="as-muted">{t('guardReviewsHint')}</p>
+  </section>
+}
+
+/** 旧配置未记录合并策略时只在选择器上显示默认值，用户切换选项后才写入草稿。 */
+export function WorkspaceProtectionSettings({ value, change }: Fields) {
+  const { t } = useStudio()
+  return <section className="as-card as-fields"><h3>{t('workspaceProtection')}</h3>
+    <SettingSelect label={t('gitConcurrentMergeMode')} value={value.gitConcurrentMergeMode ?? DEFAULT_GIT_CONCURRENT_MERGE_MODE}
+      change={mode => { if (isGitMergeMode(mode)) change({ gitConcurrentMergeMode: mode }) }}>
+      <option value="auto-merge">{t('gitConcurrentMergeMode.auto-merge')}</option>
+      <option value="keep-branch">{t('gitConcurrentMergeMode.keep-branch')}</option>
+    </SettingSelect>
+    <p className="as-muted">{t('gitConcurrentMergeHint')}</p>
   </section>
 }
 

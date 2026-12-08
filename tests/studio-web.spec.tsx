@@ -1006,6 +1006,44 @@ it('shows task file provenance and availability, fetches authenticated content o
   await vi.waitFor(() => expect(revoke).toHaveBeenCalledWith('blob:test-2'))
 })
 
+it.each(['merged', 'kept_branch', 'conflict', 'dir-lock'] as const)('shows the concurrency receipt for %s in task details', async outcome => {
+  const sha = '0123456789abcdef'.repeat(2) + '01234567', branchName = 'studio/task-7'
+  const patch = assetFixture(7, 'changes.patch', { direction: 'output', originChannel: 'worktree' })
+  const kept = outcome === 'kept_branch' || outcome === 'conflict', mergeMode = outcome === 'kept_branch' ? 'keep-branch' : 'auto-merge'
+  const reason = 'Uncommitted edits overlap the task changes.', files = ['src/entry.ts', 'notes with spaces.md']
+  const task: StudioTaskSummary = { taskId: 't', projectId: null, projectName: null, conversationId: 'assistant', sourceSessionId: null, workerSessionId: null,
+    sourceMessageId: null, requesterBotId: null, assigneeBotId: null, workspacePath: '/work', permission: 'workspace-write', authorizationVersion: 1,
+    status: outcome === 'dir-lock' ? 'queued' : outcome === 'conflict' ? 'blocked' : 'delivered', title: 'Workspace edit', requestText: 'Update the docs',
+    resultSummary: null, checkResult: null, artifacts: [], externalJob: null, createdAt: at, updatedAt: at,
+    concurrency: outcome === 'dir-lock' ? { mode: 'dir-lock', waitingOnTaskId: 'other-task' } : { mode: 'git-worktree', branchName, mergeMode, mergeStatus: outcome,
+      ...(outcome === 'merged' && { mergeCommit: sha }), ...(outcome === 'conflict' && { conflictReason: reason, conflictFiles: files }),
+      ...(kept && { patchAssetId: patch.assetId }) },
+    outputs: kept ? [assetFixture(8, 'notes.patch', { direction: 'output' }), patch] : [] }
+  server(({ op }) => op === 'tasks' ? { items: [task] } : op === 'task' ? task : undefined)
+  const panel = await render(slots().main); await click(en.tasks, panel); await click(node('.as-task-row', panel))
+  const detail = node('.as-task-detail', panel)
+  if (outcome === 'dir-lock') {
+    expect(node('.as-pill[data-tone="warn"]', detail).textContent).toBe(t('waitingOnWriter', { id: 'other-task' }))
+    expect(detail.textContent).toContain(en['taskStatus.queued']); expect(detail.textContent).not.toContain(en.concurrencyTitle)
+    return
+  }
+  const receipt = node(`section[aria-label="${en.concurrencyTitle}"]`, detail)
+  expect(node('.as-pill', receipt).textContent).toBe(en[`mergeStatus.${outcome}`])
+  for (const value of [en.taskBranch, branchName, en.gitConcurrentMergeMode, mergeMode]) expect(receipt.textContent).toContain(value)
+  if (outcome === 'merged') {
+    expect(receipt.textContent).toContain(en.mergeCommit); expect(node(`code[title="${sha}"]`, receipt).textContent).toBe(sha.slice(0, 8))
+  } else {
+    expect(receipt.textContent).not.toContain(en.mergeCommit)
+    await click(t('viewTaskPatch', { name: patch.filename }), receipt)
+    const card = node(`[role="group"][aria-label="${patch.filename}"]`, detail)
+    expect(document.activeElement).toBe(card); expect(card.textContent).toContain(en.taskPatch); expect(button(en.assetDownload, card).disabled).toBe(false)
+    expect(node('[role="group"][aria-label="notes.patch"]', detail).textContent).not.toContain(en.taskPatch)
+  }
+  if (outcome === 'conflict') {
+    expect(receipt.textContent).toContain(reason); expect([...receipt.querySelectorAll('li code')].map(el => el.textContent)).toEqual(files)
+  } else expect(receipt.textContent).not.toContain(en.conflictFiles)
+})
+
 it('edits and validates the storage policy, refreshes live storage counts after manual GC and explains missing Feishu media permission', async () => {
   const snapshot: ConfigurationSnapshot = { revision: 'a'.repeat(64), writable: true, credentialsWritable: true,
     config: { stateDir: '/state', studioCwd: '/work', assistantModel: null, leaderModel: null, workerModelRoutes: [], workerModelDefaults: {},
@@ -1132,6 +1170,7 @@ it('edits route metadata, task defaults and independent role models in one revis
   } })
   const config = app.requests.find(r => r.op === 'saveConfiguration')!.input.config
   expect(config).not.toHaveProperty('guardMode'); expect(config).not.toHaveProperty('guardMaxReviews')
+  expect(config).not.toHaveProperty('gitConcurrentMergeMode')
 })
 
 it('edits Guard mode, model and bounded review limit, preserves zero, and can clear the model', async () => {
@@ -1166,6 +1205,32 @@ it('edits Guard mode, model and bounded review limit, preserves zero, and can cl
   await click(en.applyConfig, form); await click(en.applyConfigConfirm, node('dialog', form))
   expect(app.requests.filter(req => req.op === 'saveConfiguration').at(-1)?.input).toMatchObject({ revision: 'b'.repeat(64),
     config: { guardMode: 'semantic', guardMaxReviews: 0, guardModel: null } })
+})
+
+it('defaults the Git merge selector without dirtying a legacy draft and applies both explicit choices', async () => {
+  const snapshot: ConfigurationSnapshot = { revision: 'a'.repeat(64), writable: true, credentialsWritable: true,
+    config: { stateDir: '/state', studioCwd: '/work', assistantModel: null, leaderModel: null, workerModelRoutes: [], workerModelDefaults: {},
+      defaultWorkerPermission: 'read-only', feishu: { mode: 'disabled' } }, feishu: { state: 'disabled', credential: 'none' } }
+  const app = server(({ op, input }) => {
+    if (op === 'configuration') return snapshot
+    if (op === 'saveConfiguration') {
+      snapshot.config = input.config as ConfigurationSnapshot['config']; snapshot.revision = snapshot.config.gitConcurrentMergeMode === 'keep-branch' ? 'b'.repeat(64) : 'c'.repeat(64)
+      return { revision: snapshot.revision }
+    }
+  })
+  const panel = await render(slots().main); await click(en.settings, panel); await click(en['section.security'], node('.as-settings-nav', panel))
+  const form = node('.as-config-view:not([hidden])', panel), select = field<HTMLSelectElement>(en.gitConcurrentMergeMode, form)
+  expect([...select.options].map(option => option.value)).toEqual(['auto-merge', 'keep-branch'])
+  expect(select.value).toBe('auto-merge'); expect(button(en.applyConfig, form).disabled).toBe(true)
+  for (const mode of ['keep-branch', 'auto-merge'] as const) {
+    const revision = snapshot.revision
+    await change(select, mode); await click(en.applyConfig, form)
+    const dialog = node('dialog', form)
+    expect(node('.as-settings-changes', dialog).textContent).toBe(`${en.gitConcurrentMergeMode} · ${en[`gitConcurrentMergeMode.${mode}`]}`)
+    await click(en.applyConfigConfirm, dialog)
+    expect(app.requests.filter(req => req.op === 'saveConfiguration').at(-1)?.input).toMatchObject({ revision, config: { gitConcurrentMergeMode: mode } })
+    expect(select.value).toBe(mode); expect(button(en.applyConfig, form).disabled).toBe(true)
+  }
 })
 
 it('shows model and stop-loss evidence with a read-only Advisor source link', async () => {
