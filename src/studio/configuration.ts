@@ -33,7 +33,11 @@ export function studioConfiguration(config: StudioHostConfig): StudioConfigurati
   return { stateDir: config.stateDir, studioCwd: config.studioCwd,
     assistantModel: config.assistantModel ? ownModel(config.assistantModel) : null,
     leaderModel: config.leaderModel ? ownModel(config.leaderModel) : null,
-    workerModelRoutes: config.workerModelRoutes.map(route => ({ id: route.id, ...ownModel(route) })),
+    ...(config.advisorModel && { advisorModel: ownModel(config.advisorModel) }), ...(config.guardModel && { guardModel: ownModel(config.guardModel) }),
+    workerModelRoutes: config.workerModelRoutes.map(route => ({ id: route.id, ...ownModel(route),
+      ...(route.capabilityTier && { capabilityTier: route.capabilityTier }), ...(route.costTier && { costTier: route.costTier }),
+      ...(route.speedTier && { speedTier: route.speedTier }), ...(route.allowedRoles && { allowedRoles: [...route.allowedRoles] }),
+      ...(route.taskProfiles && { taskProfiles: [...route.taskProfiles] }) })),
     workerModelDefaults: { ...config.workerModelDefaults }, defaultWorkerPermission: config.defaultWorkerPermission,
     feishu: summary ? { mode: 'conversation', binding: summary } : { mode: 'disabled' } }
 }
@@ -51,7 +55,7 @@ const retired = ['textWorkerRoutes', 'textWorkerDefaults', 'textWorkerBounds', '
 function candidate(raw: Raw, base: StudioConfiguration, next: StudioConfiguration, credentialId: string, directory?: StudioDirectorySwitch): Raw {
   const result = { ...raw }
   for (const key of retired) delete result[key]
-  for (const field of ['stateDir', 'studioCwd', 'assistantModel', 'leaderModel', 'workerModelRoutes', 'workerModelDefaults', 'defaultWorkerPermission'] as const) {
+  for (const field of ['stateDir', 'studioCwd', 'assistantModel', 'leaderModel', 'advisorModel', 'guardModel', 'workerModelRoutes', 'workerModelDefaults', 'defaultWorkerPermission'] as const) {
     if (!isDeepStrictEqual(next[field], base[field]) || (!Object.hasOwn(raw, field) && field.startsWith('workerModel'))) result[field] = next[field]
   }
   if (!Object.hasOwn(raw, 'defaultWorkerPermission')) result.defaultWorkerPermission = next.defaultWorkerPermission
@@ -62,7 +66,7 @@ function candidate(raw: Raw, base: StudioConfiguration, next: StudioConfiguratio
 }
 
 function routes(value: StudioConfiguration): StudioModel[] {
-  return [value.assistantModel, value.leaderModel, ...value.workerModelRoutes.map(ownModel)].filter((model): model is StudioModel => model !== null)
+  return [value.assistantModel, value.leaderModel, value.advisorModel, value.guardModel, ...value.workerModelRoutes.map(ownModel)].filter((model): model is StudioModel => model != null)
 }
 
 /** 保存前验证新增的模型选择；清理其他设置仍可进行，即使原有提供方暂时不可用。 */
@@ -77,6 +81,15 @@ async function verifyChanges(ctx: Context, base: StudioConfiguration, next: Stud
   catch { throw error('STUDIO_WORKER_POLICY_INVALID', 'Worker routes require distinct IDs and defaults must use these IDs.') }
   const previous = new Set(routes(base).map(fingerprint))
   const selected = new Map(routes(next).map(route => [fingerprint(route), route]))
+  // 改变用途、档位或把现有三元组指定给一个新槽位也会引入新的实际调用，须重新实时确认。
+  for (const key of ['assistantModel', 'leaderModel', 'advisorModel', 'guardModel'] as const) {
+    if (next[key] && !isDeepStrictEqual(next[key], base[key])) previous.delete(fingerprint(next[key]))
+  }
+  for (const route of next.workerModelRoutes) {
+    const prior = base.workerModelRoutes.find(entry => entry.id === route.id)
+    const newlyDefault = Object.entries(next.workerModelDefaults).some(([key, id]) => id === route.id && base.workerModelDefaults[key as keyof typeof base.workerModelDefaults] !== id)
+    if (!isDeepStrictEqual(route, prior) || newlyDefault) previous.delete(fingerprint(ownModel(route)))
+  }
   const newRoutes = [...selected].filter(([key]) => !previous.has(key)).map(([, value]) => value)
   const verification = AbortSignal.any([signal, AbortSignal.timeout(18_000)])
   try {
@@ -155,7 +168,25 @@ export class StudioConfigurationControl {
     edits.add(root)
     let nextCredential = this.initial.studioFeishuCredentialId ?? ''
     const oldBinding = feishuBinding(this.#base.feishu)
-    const { config, directory: change, verificationId } = input
+    // 旧浏览器不认识新角色槽位；省略意味着保留，显式 null 才清除。
+    const config = { ...this.#base, ...input.config }
+    if (!input.routingVersion) {
+      const base = this.#base
+      // 旧客户端的模型编辑器重建路由行时只保留三元组和 ID，不能因此开放限定用途的模型。
+      config.workerModelRoutes = config.workerModelRoutes.map(route => {
+        const prior = base.workerModelRoutes.find(entry => entry.id === route.id)
+        if (!prior) return route
+        const { id: _id, provider: _provider, model: _model, reasoningEffort: _effort, ...metadata } = prior
+        return { ...metadata, ...route }
+      })
+      for (const key of ['read', 'edit', 'reasoning'] as const) {
+        const prior = base.workerModelDefaults[key]
+        if (prior && !Object.hasOwn(config.workerModelDefaults, key) && config.workerModelRoutes.some(entry => entry.id === prior)) {
+          config.workerModelDefaults = { ...config.workerModelDefaults, [key]: prior }
+        }
+      }
+    }
+    const { directory: change, verificationId } = input
     const newBinding = feishuBinding(config.feishu)
     let editorReached = false
     let committed = false

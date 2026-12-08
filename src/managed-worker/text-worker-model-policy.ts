@@ -4,22 +4,31 @@ import type { Context } from '@deepseek-ai/cordis'
 import s from '@deepseek-ai/schemastery'
 import { confirmStudioModel } from '../studio/models.ts'
 import type { StudioModel, StudioRole, StudioTaskSummary } from '../studio/protocol.ts'
+import { capabilities, costs, speeds, routeRoles, taskProfiles, type TaskProfile, type CapabilityTier } from '../studio/settings-protocol.ts'
 
 export type WorkerDispatchRole = Exclude<StudioRole, 'worker'>
-export interface WorkerModelRouteConfig extends StudioModel { id: string }
-export type WorkerModelDefaultsConfig = Partial<Record<WorkerDispatchRole, string>>
+export interface WorkerModelRouteConfig extends StudioModel {
+  id: string; capabilityTier?: CapabilityTier; costTier?: typeof costs[number]; speedTier?: typeof speeds[number]
+  allowedRoles?: Array<typeof routeRoles[number]>; taskProfiles?: TaskProfile[]
+}
+export type WorkerModelDefaultsConfig = Partial<Record<WorkerDispatchRole | TaskProfile, string>>
 export type ProviderFailure = 'unknown' | 'cancelled' | 'transient' | 'quota'
 
 const identifier = /^[^\s\p{Cc}\p{Cf}\p{Cs}]+$/u
 const id = () => s.string().min(1).max(256).pattern(identifier).required()
 const modelFields = { provider: id(), model: id(), reasoningEffort: s.string().min(1).max(256).pattern(identifier) }
-export const WorkerModelRouteConfig: s<WorkerModelRouteConfig> = s.object({ id: id(), ...modelFields })
-export const WorkerModelDefaultsConfig: s<WorkerModelDefaultsConfig> = s.object({ assistant: s.string(), leader: s.string() })
+export const WorkerModelRouteConfig: s<WorkerModelRouteConfig> = s.object({ id: id(), ...modelFields,
+  capabilityTier: s.union([...capabilities]), costTier: s.union([...costs]), speedTier: s.union([...speeds]),
+  allowedRoles: s.union([s.array(s.union([...routeRoles])).max(3)]), taskProfiles: s.union([s.array(s.union([...taskProfiles])).min(1).max(3)]),
+})
+export const WorkerModelDefaultsConfig: s<WorkerModelDefaultsConfig> = s.object({ assistant: s.string(), leader: s.string(), read: s.string(), edit: s.string(), reasoning: s.string() })
 export const LegacyWorkerRouteConfig: s<StudioModel> = s.object({ ...modelFields, reasoningEffort: id() })
 export const LegacyWorkerDefaultsConfig = s.object({
   assistant: s.union([s.const(null), LegacyWorkerRouteConfig]), leader: s.union([s.const(null), LegacyWorkerRouteConfig]),
 })
 
+const permitsWorker = (entry: WorkerModelRouteConfig) => entry.allowedRoles?.includes('worker') ?? true
+const modelTuple = ({ provider, model, reasoningEffort }: StudioModel): StudioModel => ({ provider, model, ...(reasoningEffort && { reasoningEffort }) })
 const sameModel = (a: StudioModel, b: StudioModel) => a.provider === b.provider && a.model === b.model && a.reasoningEffort === b.reasoningEffort
 const valid = (value: unknown): value is string => typeof value === 'string' && value.length <= 256 && identifier.test(value)
 
@@ -52,8 +61,10 @@ export function classifyProviderFailure(error: unknown): ProviderFailure {
 
 export interface WorkerModelTask {
   task: Pick<StudioTaskSummary, 'permission' | 'workspacePath' | 'projectId'>
-  fallback: StudioModel
+  fallback: StudioModel | (() => StudioModel)
   routeId?: string
+  taskProfile?: TaskProfile
+  minCapability?: CapabilityTier
 }
 
 /** 默认路由引用允许清单 ID；派工时只确认选中的精确模型，不预先停池或降级。 */
@@ -68,16 +79,19 @@ export class WorkerModelPolicy {
         || (entry.reasoningEffort !== undefined && !valid(entry.reasoningEffort)) || this.#entries.has(entry.id)) {
         throw new Error('Worker model routes require distinct IDs and valid model selections')
       }
-      this.#entries.set(entry.id, Object.freeze({ ...entry }))
+      this.#entries.set(entry.id, Object.freeze({ ...entry,
+        ...(entry.allowedRoles && { allowedRoles: Object.freeze([...entry.allowedRoles]) as typeof entry.allowedRoles }),
+        ...(entry.taskProfiles && { taskProfiles: Object.freeze([...entry.taskProfiles]) as typeof entry.taskProfiles }),
+      }))
     }
     this.#defaults = { ...defaults }
-    for (const role of ['assistant', 'leader'] as const) {
+    for (const role of ['assistant', 'leader', ...taskProfiles] as const) {
       const route = this.#defaults[role]
       if (route !== undefined) this.explicitRoute(route)
     }
   }
 
-  defaultFor(role: WorkerDispatchRole): Readonly<WorkerModelRouteConfig> | undefined {
+  defaultFor(role: WorkerDispatchRole | TaskProfile): Readonly<WorkerModelRouteConfig> | undefined {
     const id = this.#defaults[role]
     return id === undefined ? undefined : this.explicitRoute(id)
   }
@@ -85,13 +99,50 @@ export class WorkerModelPolicy {
   explicitRoute(id: string): Readonly<WorkerModelRouteConfig> {
     const route = this.#entries.get(id)
     if (!route) throw new Error('The Worker model route ID does not exist')
+    if (!permitsWorker(route)) throw new Error(`Route ${id} does not allow the worker role`)
     return route
   }
 
-  selectModel(role: WorkerDispatchRole, task: WorkerModelTask): StudioModel {
-    const route = task.routeId !== undefined ? this.explicitRoute(task.routeId) : this.defaultFor(role)
-      ?? [...this.#entries.values()].find(entry => sameModel(entry, task.fallback)) ?? this.#entries.values().next().value ?? task.fallback
-    return { provider: route.provider, model: route.model, ...(route.reasoningEffort !== undefined ? { reasoningEffort: route.reasoningEffort } : {}) }
+  advisorRoute(): StudioModel | undefined {
+    const route = [...this.#entries.values()].find(entry => entry.allowedRoles?.includes('advisor'))
+    return route && modelTuple(route)
+  }
+
+  selectWorkerRoute(role: WorkerDispatchRole, input: WorkerModelTask) {
+    if (input.routeId !== undefined) {
+      const explicit = this.explicitRoute(input.routeId)
+      return { routeId: explicit.id, model: modelTuple(explicit) }
+    }
+    const entries = [...this.#entries.values()]
+    const profile = input.taskProfile ?? (input.minCapability === 'strong' ? 'reasoning' : input.task.permission === 'workspace-write' ? 'edit' : 'read')
+    const minimum = input.minCapability ?? ({ read: 'basic', edit: 'standard', reasoning: 'strong' } as const)[profile]
+    const workerRoutes = entries.filter(permitsWorker)
+    const ranked = workerRoutes.filter(entry => entry.capabilityTier || entry.taskProfiles || entry.costTier || entry.speedTier)
+    const qualifies = (entry: Readonly<WorkerModelRouteConfig>) => (!entry.taskProfiles || entry.taskProfiles.includes(profile))
+      && capabilities.indexOf(entry.capabilityTier ?? 'basic') >= capabilities.indexOf(minimum)
+    const matches = ranked.filter(qualifies)
+    // 用途和能力是准入条件；费用、速度依次排序，仅两者均相等时优先明确声明用途的路由。
+    const rank = <T>(values: readonly T[], value?: T) => value === undefined ? values.length : values.indexOf(value)
+    matches.sort((a, b) => rank(costs, a.costTier) - rank(costs, b.costTier) || rank(speeds, a.speedTier) - rank(speeds, b.speedTier)
+      || Number(!!b.taskProfiles) - Number(!!a.taskProfiles))
+    const selected = matches[0] ?? this.defaultFor(profile) ?? this.defaultFor(role)
+    if (selected) return { routeId: selected.id, model: modelTuple(selected) }
+    const fallback = typeof input.fallback === 'function' ? input.fallback() : input.fallback
+    const named = entries.filter(entry => sameModel(entry, fallback))
+    const worker = named.find(permitsWorker)
+    if (!worker && named.length) throw new Error('The fallback model route does not allow the worker role')
+    return { routeId: worker?.id ?? null, model: modelTuple(fallback) }
+  }
+
+  /** 兼容 V1 模型选择接口：无元数据且对话模型不在清单时，沿用首条路由。新派工显式记录宿主回退。 */
+  selectModel(role: WorkerDispatchRole, input: WorkerModelTask): StudioModel {
+    const selection = this.selectWorkerRoute(role, input)
+    if (selection.routeId === null && [...this.#entries.values()].every(route => !route.taskProfiles && !route.allowedRoles
+      && !route.capabilityTier && !route.costTier && !route.speedTier)) {
+      const first = this.#entries.values().next().value
+      if (first) return modelTuple(first)
+    }
+    return selection.model
   }
 
   async pin(route: StudioModel, signal: AbortSignal): Promise<Readonly<StudioModel>> {

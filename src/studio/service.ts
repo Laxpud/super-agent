@@ -553,7 +553,11 @@ export class StudioService {
       if (conversationId !== undefined) this.conversation(conversationId)
       return this.domain.tasks(conversationId, before, scope, status)
     },
-    task: ({ taskId }) => this.task(taskId),
+    consultations: ({ conversationId, taskId, before }) => this.domain.consultations(conversationId, taskId, before),
+    task: ({ taskId }) => {
+      const task = this.task(taskId), consultations = this.domain.consultations(task.conversationId, taskId)
+      return consultations.items.length ? { ...task, consultations } : task
+    },
     stopTask: ({ taskId }) => {
       this.task(taskId)
       if (!this.sessions.stopTask(taskId)) throw new StudioError('TASK_NOT_ACTIVE', 'This task is no longer active.', 409)

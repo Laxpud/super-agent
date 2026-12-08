@@ -1,5 +1,6 @@
 /** 分组呈现实际可配置项；所有依赖校验仍由宿主执行，前端只提前提示可修正的输入。 */
 import type { StudioModel } from '../studio/protocol.ts'
+import { capabilities, costs, speeds, routeRoles, taskProfiles } from '../studio/settings-protocol.ts'
 import type { StudioConfiguration, WorkerModelRouteConfig } from '../studio/settings-protocol.ts'
 import { blankModel, ModelEditor, SettingSelect, SettingText, type ModelCatalog } from './settings-fields.tsx'
 import { Button, useStudio } from './ui.tsx'
@@ -25,8 +26,9 @@ export function configurationProblem(value: StudioConfiguration) {
   const rows = value.workerModelRoutes
   const ids = new Set(rows.map(row => row.id))
   if (rows.length > 64 || ids.size !== rows.length || rows.some(row => !identifier(row.id) || !filledModel(row))
-    || Object.values(value.workerModelDefaults).some(id => !ids.has(id))) return { section: 'workers', key: 'workerPolicyInvalid' } as const
+    || Object.values(value.workerModelDefaults).some(id => !rows.some(row => row.id === id && (row.allowedRoles?.includes('worker') ?? true)))) return { section: 'workers', key: 'workerPolicyInvalid' } as const
   if (!absolute(value.studioCwd)) return { section: 'advanced', key: 'configError.STUDIO_WORKSPACE_INVALID' } as const
+  if ([value.advisorModel, value.guardModel].some(model => model && !filledModel(model))) return { section: 'workers', key: 'modelChoice' } as const
   if ([value.assistantModel, value.leaderModel].some(model => model && !filledModel(model))) return { section: 'advanced', key: 'modelChoice' } as const
 }
 
@@ -35,7 +37,7 @@ function WorkerSelection({ rows, value = '', change }: {
 }) {
   const { t } = useStudio()
   const ids = rows.map(row => row.id.trim())
-  const options = rows.filter((row, index) => identifier(ids[index]!) && ids.indexOf(ids[index]!) === ids.lastIndexOf(ids[index]!) && filledModel(row))
+  const options = rows.filter((row, index) => identifier(ids[index]!) && ids.indexOf(ids[index]!) === ids.lastIndexOf(ids[index]!) && filledModel(row) && (row.allowedRoles?.includes('worker') ?? true))
   return <SettingSelect label={t('workerDefault')} value={value} change={change}>
     <option value="">{t('workerNoDefault')}</option>
     {value && !options.some(row => row.id.trim() === value) && <option value={value} disabled>{t('workerMissingRoute', { name: value })}</option>}
@@ -61,7 +63,7 @@ export function WorkerSettings({ value, models, change }: Fields) {
     {rows.map((row, index) => <div className="as-setting-row as-fields" key={index}>
       <SettingText label={t('workerRouteId', { index: index + 1 })} value={row.id} maxLength={256} change={id => patchRoute(index, { id })} />
       <ModelEditor title={t('workerRoute', { index: index + 1 })} value={row} options={models} change={model => {
-        if (model) change({ workerModelRoutes: rows.map((entry, at) => at === index ? { id: entry.id, ...model } : entry) })
+        if (model) change({ workerModelRoutes: rows.map((entry, at) => at === index ? { ...entry, reasoningEffort: undefined, ...model } : entry) })
       }} />
       <div className="as-actions">
         <Button disabled={index === 0} onClick={() => move(index, index - 1)} aria-label={t('moveRouteUp', { index: index + 1 })}>{t('moveUp')}</Button>
@@ -86,6 +88,31 @@ export function WorkerSettings({ value, models, change }: Fields) {
       <option value="workspace-write">{t('permission.workspace-write')}</option>
     </SettingSelect>
     <p className="as-muted">{t('workerPermissionHint')}</p>
+    {rows.map((row, index) => <fieldset key={index} className="as-model-fields"><legend>{row.id || t('workerRoute', { index: index + 1 })}</legend>
+      <div className="as-model-grid">{([['capabilityTier', capabilities], ['costTier', costs], ['speedTier', speeds]] as const).map(([key, options]) =>
+        <SettingSelect key={key} label={t(key)} value={row[key] ?? ''} change={choice => patchRoute(index, { [key]: choice || undefined })}>
+          <option value="">{t('notSpecified')}</option>{options.map(option => <option key={option}>{option}</option>)}
+        </SettingSelect>)}</div>
+      {([['allowedRoles', routeRoles], ['taskProfiles', taskProfiles]] as const).map(([key, options]) => {
+        const selected: readonly string[] = row[key] ?? (key === 'allowedRoles' ? ['worker'] : [])
+        return <fieldset key={key}><legend>{t(key)}</legend>{options.map(option => <label key={option}>
+          <input type="checkbox" checked={selected.includes(option)} onChange={event => {
+            const next = event.currentTarget.checked ? [...selected, option] : selected.filter(item => item !== option)
+            patchRoute(index, { [key]: key === 'allowedRoles' || next.length ? next : undefined })
+          }} />{option}</label>)}</fieldset>
+      })}
+    </fieldset>)}
+    {taskProfiles.map(role => <fieldset key={role} className="as-model-fields">
+      <legend>{t('workerRole', { role })}</legend>
+      <WorkerSelection rows={rows} value={value.workerModelDefaults[role]} change={id => {
+        const defaults = { ...value.workerModelDefaults }
+        if (id) defaults[role] = id
+        else delete defaults[role]
+        change({ workerModelDefaults: defaults })
+      }} />
+    </fieldset>)}
+    {(['advisorModel', 'guardModel'] as const).map(key => <ModelEditor key={key} title={t(key)} value={value[key] ?? null}
+      options={models} disableLabel={t('notSpecified')} change={model => change({ [key]: model })} />)}
   </section>
 }
 

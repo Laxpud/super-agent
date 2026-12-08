@@ -14,7 +14,7 @@ import { studioDeliverySummary, studioTaskText, type StudioProjectRoute } from '
 import { confirmStudioModel, defaultStudioModel } from './models.ts'
 import { StudioError, StudioPendingBroker, type StudioAnswerVia } from './pending.ts'
 import { namesConfirmation, ownerTextKey, type TextRouteControl } from './owner-text.ts'
-import { ASSISTANT_CONVERSATION, FORWARD_PROJECT, WORKER_DELEGATE, GUARD_PENDING_CHOICES, GUARD_PENDING_PREFIX, STUDIO_TEXT_LIMIT, type StudioActivity, type StudioForwardSummary, type StudioMessage, type StudioProjectCoordinate, type StudioModel, type StudioRecordEvent,
+import { ASSISTANT_CONVERSATION, FORWARD_PROJECT, WORKER_DELEGATE, GUARD_PENDING_CHOICES, GUARD_PENDING_PREFIX, STUDIO_TEXT_LIMIT, type StudioActivity, type StudioCheckResult, type StudioForwardSummary, type StudioMessage, type StudioProjectCoordinate, type StudioModel, type StudioRecordEvent,
   type StudioSettings, type StudioSource, type StudioTaskSummary } from './protocol.ts'
 import { STUDIO_CONTEXT_PREFIX, STUDIO_OWNER_PREFIX, isStudioOwnerMessage, newStudioSessionId, studioOwnerMessageId } from './source.ts'
 import { TASK_WRITE_PENDING_PREFIX } from './store.ts'
@@ -245,7 +245,7 @@ export class StudioSessions {
       kind: 'confirmation', conversationId: message.conversationId, messageId: message.id, topicId: message.topicId ?? message.id,
       requester: this.requester(message), title: '允许 Worker 写入此任务的工作区？', detail, options: ['允许本任务写入', 'Not now'],
       mobile: detail.length <= 2_000 ? 'card' : 'unsupported', acceptsText: false, state: 'pending', createdAt: Date.now(),
-    } : undefined)
+    } : undefined, id => this.background.has(id))
     turn.scheduled = true
     if (turn.router) turn.router.taskId = task.taskId
     if (!task.created) return task
@@ -281,23 +281,24 @@ export class StudioSessions {
       })))) return
       const ready = this.domain.task(task.taskId)
       if (!ready) return
-      const artifacts = this.domain.studioArtifacts(ready.projectId ?? ASSISTANT_CONVERSATION, fields.sourceMessageId)
+      const artifacts = this.domain.studioArtifacts(ready.projectId ?? ASSISTANT_CONVERSATION, ready.sourceMessageId ?? fields.sourceMessageId)
       if (ready.status === 'delivered' && artifacts.length) {
         for (const artifact of artifacts) this.store.addReply(message.id, artifact.text, artifact.source, [artifact])
       } else if (ready.status !== 'waiting_approval') {
-        this.store.addReply(message.id, ready.resultSummary ? studioTaskText(ready) : `任务 ${task.taskId}：${ready.status}。`)
+        this.store.addReply(message.id, ready.resultSummary || ready.blockedReason ? studioTaskText(ready) : `任务 ${task.taskId}：${ready.status}。`)
       }
       const evidence = ready.checkResult
       if (this.store.forwardByProjectMessage(message.id)) this.notifyForwardTask(task.taskId, ready.status === 'waiting_approval')
-      else if (ready.projectId && evidence && typeof evidence === 'object' && (evidence.changedFiles.length || evidence.checks.length)) {
+      else if (ready.projectId && (ready.blockedReason || (evidence && typeof evidence === 'object' && (evidence.changedFiles.length || evidence.checks.length)))) {
         // 直接项目对话只镜像宿主收据，不转发 Worker 正文或原生日志。
-        this.store.addReply(message.id, `项目任务 ${task.taskId}：${ready.status}\n\n${studioDeliverySummary(ready, evidence)}`, undefined, undefined, true)
+        this.store.addReply(message.id, `项目任务 ${task.taskId}：${ready.status}\n\n${ready.blockedReason ? `${ready.blockedReason.obstacle} ${ready.blockedReason.resumeConditions}` : studioDeliverySummary(ready, evidence as StudioCheckResult)}`, undefined, undefined, true)
       }
       this.wake()
     }).catch(() => {
       if (signal.aborted) return
       try {
-        this.domain.invalidateTask(task.taskId, 'interrupted')
+        const state = this.domain.task(task.taskId)?.status
+        if (state === 'queued' || state === 'running') this.domain.invalidateTask(task.taskId, 'interrupted')
         this.notifyForwardTask(task.taskId)
         this.store.addReply(message.id, `任务 ${task.taskId} 的结果未能确认。请查询原任务，不要重复派发。`)
         this.wake()
@@ -373,6 +374,8 @@ export class StudioSessions {
     for (const id of taskIds) this.background.get(id)?.control.abort(new DOMException('Studio task authority ended.', 'AbortError'))
   }
 
+  onLeaderChanged?: (previousId?: string, sessionId?: string) => void
+
   /** ProjectStore 已撤权并冻结消息；此处只取消内存中的确切旧 epoch 控制器。 */
   projectChanged(change: ProjectChange): void {
     const previous = change.previous
@@ -382,6 +385,7 @@ export class StudioSessions {
       }
     }
     this.terminateInvalidated(change.invalidatedTaskIds)
+    this.onLeaderChanged?.(previous?.leaderSessionId, change.project.leaderSessionId)
     this.wake()
   }
 
@@ -781,6 +785,16 @@ export class StudioSessions {
 
   /** A thread tied to a known item cannot create a new task by accidentally going through the ordinary registration tool. */
   isExistingTaskReply(agent: Agent): boolean { return this.turns.get(agent.id)?.related !== undefined }
+
+  mayRetryTask(agent: Agent, id: string, request: string): boolean {
+    const related = this.turns.get(agent.id)?.related
+    return related ? related.taskId === id : request.includes(id)
+  }
+
+  isRetryCall(agent: Agent, args: unknown): boolean {
+    const id = (args as { retryTaskId?: unknown } | null)?.retryTaskId
+    return typeof id === 'string' && this.turns.get(agent.id)?.related?.taskId === id
+  }
 
   private requireActiveProject(projectId: string): StudioProjectRoute {
     const project = this.domain.studioProject(projectId)

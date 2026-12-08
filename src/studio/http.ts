@@ -55,6 +55,7 @@ const schemas = {
   forgetPreference: z.strictObject({ ...preference, ...version }),
   tasks: z.strictObject({ conversationId: id.exactOptional(), scope: z.enum(['all', 'active', 'terminal']).exactOptional(),
     status: z.enum(STUDIO_TASK_STATUSES).exactOptional(), before: coord.positive().exactOptional() }),
+  consultations: z.strictObject({ conversationId: id, taskId: id.exactOptional(), before: coord.positive().exactOptional() }),
   task: z.strictObject({ taskId: id }),
   stopTask: z.strictObject({ taskId: id }),
   pending: z.strictObject({ before: coord.positive().exactOptional() }),
@@ -100,7 +101,7 @@ function dispatch<K extends StudioOp>(op: K, input: unknown, operations: StudioH
 }
 
 const readOnly = new Set<StudioOp>(['state', 'models', 'configuration', 'timeline', 'message', 'messageStatus', 'feishuMessageStatus',
-  'projectArchive', 'preferences', 'tasks', 'task', 'pending', 'records', 'record', 'selfUpdateStatus'])
+  'projectArchive', 'preferences', 'tasks', 'task', 'consultations', 'pending', 'records', 'record', 'selfUpdateStatus'])
 interface StudioHttpRuntime {
   health(): StudioHealthStatus
   subscribe?(send: (event: StudioEvent) => void): () => void

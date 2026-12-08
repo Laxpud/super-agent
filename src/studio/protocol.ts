@@ -40,6 +40,7 @@ export interface StudioMessage {
 }
 
 export const WORKER_DELEGATE = 'studio_delegate_task'
+export const CONSULT_ADVISOR = 'studio_consult_advisor'
 export const WORKER_READ = 'studio_read_task'
 export const FORWARD_PROJECT = 'studio_forward_to_project'
 export const LIST_PROJECTS = 'studio_list_projects'
@@ -77,7 +78,18 @@ export interface StudioCheckResult {
   omittedChecks?: number
   omittedChangedFiles?: number
 }
+export interface StudioConsultation {
+  consultationId: string; projectId: string | null; taskId: string | null; conversationId: string
+  requesterRole: 'assistant' | 'leader'; requesterSessionId: string; advisorSessionId: string
+  model: StudioModel; question: string; adviceText: string; createdAt: number
+}
+export interface StudioBlockedReason { obstacle: string; attemptedPaths: string[]; resumeConditions: string }
 export interface StudioTaskSummary {
+  consultations?: StudioPage<StudioConsultation>
+  routeId?: string | null
+  model?: StudioModel | null
+  failureStreak?: number
+  blockedReason?: StudioBlockedReason | null
   taskId: string
   /** 项目任务由项目 Leader 负责；未立项任务由 Assistant 负责。 */
   projectId: string | null
@@ -281,6 +293,7 @@ export interface StudioOperations {
   forgetPreference: { input: { key: string; expectedVersion: number; projectId?: string }; result: StudioPreference }
   tasks: { input: { conversationId?: string; scope?: StudioTaskScope; status?: StudioTaskStatus; before?: number }; result: StudioPage<StudioTaskSummary> }
   task: { input: { taskId: string }; result: StudioTaskSummary }
+  consultations: { input: { conversationId: string; taskId?: string; before?: number }; result: StudioPage<StudioConsultation> }
   stopTask: { input: { taskId: string }; result: StudioTaskSummary }
   pending: { input: { before?: number }; result: StudioPage<StudioPending> }
   answer: { input: { id: string; value: string }; result: StudioPending }

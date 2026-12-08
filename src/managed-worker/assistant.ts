@@ -7,13 +7,16 @@ import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session'
 import type { ToolExecution, ToolExecutionResult, ToolOutputDefinition } from '@deepseek-ai/dsh-tools'
 import { studioTaskText } from '../studio/domain.ts'
 import { z } from 'zod'
-import { FORWARD_PROJECT, LIST_PROJECTS, PREPARE_SELF_UPDATE, STUDIO_TEXT_LIMIT, WORKER_DELEGATE, WORKER_READ, type StudioModel, type StudioRole, type StudioWorkerPermission } from '../studio/protocol.ts'
+import { CONSULT_ADVISOR, FORWARD_PROJECT, LIST_PROJECTS, PREPARE_SELF_UPDATE, STUDIO_TEXT_LIMIT, WORKER_DELEGATE, WORKER_READ, type StudioModel, type StudioRole, type StudioWorkerPermission } from '../studio/protocol.ts'
 import { StudioError } from '../studio/pending.ts'
 import type { StudioSessions } from '../studio/sessions.ts'
 import { isStudioMessageContext, newStudioSessionId } from '../studio/source.ts'
 import { leaderDispatchWorkspace, studioPromptContext } from './project.ts'
 import type { ManagedWorkerStore, StudioExecution, StudioStopEvidence } from './store.ts'
 import { classifyProviderFailure, type WorkerModelPolicy } from './text-worker-model-policy.ts'
+import { capabilities, taskProfiles } from '../studio/settings-protocol.ts'
+import { runtimeFailure, type AttemptFailure } from './stop-loss.ts'
+import { StudioAdvisor, advisorArgs } from './advisor.ts'
 import { WorkerEvidence } from './worker-evidence.ts'
 import { evaluateWorkerToolCall, STUDIO_LIST_DIRECTORY, workerSandboxMatches, type WorkerGuardExecution, type WorkerSandboxPolicy } from './worker-guard.ts'
 import { canonicalizeWorkspaceRoot, listWorkspaceDirectory, verifyWorkspaceIdentity, WORKSPACE_LIST_LIMIT, WorkspacePathError,
@@ -27,6 +30,10 @@ const boundedText = (max: number) => z.string().min(1).max(max).refine(value => 
 const delegateArgs = z.strictObject({
   workspacePath: boundedText(4_096).exactOptional().describe('Assistant: absolute directory explicitly stated by the owner. Leader: omit to use the project workspace.'),
   permission: z.enum(['read-only', 'workspace-write']).exactOptional().describe('Defaults to read-only. Workspace write requires a bound workspace and explicit owner confirmation.'),
+  routeId: boundedText(256).exactOptional(), taskProfile: z.enum(taskProfiles).exactOptional(), minCapability: z.enum(capabilities).exactOptional(),
+  retryTaskId: z.uuid().exactOptional().describe('Resume this failed task when the owner names its ID or replies in its thread.'),
+  newStrategy: boundedText(2_000).exactOptional().describe('Changed approach, not additional authorization.'),
+  newEvidence: boundedText(2_000).exactOptional().describe('New evidence for this attempt, not additional authorization.'),
   title: boundedText(120).exactOptional().describe('A display label only; do not put directions or permissions in it.'),
   request: boundedText(STUDIO_TEXT_LIMIT).exactOptional().describe('Omit to use the current owner request. If supplied, it must match that request verbatim.'),
 })
@@ -173,9 +180,13 @@ export class StudioAssistant {
   readonly #workers = new Map<Agent, WorkerTurn>()
   readonly #toolEvidence = new WeakMap<Readonly<ToolExecution>, WorkerAuthority>()
 
+  readonly advisor: StudioAdvisor
+
   constructor(private readonly ctx: Context, private readonly store: ManagedWorkerStore, private readonly sessions: StudioSessions,
     private readonly models: WorkerModelPolicy, private readonly ready: (agent: Agent, role: StudioRole) => boolean,
-    private readonly cwd: string, private readonly updateRepoPath?: string) {}
+    private readonly cwd: string, private readonly updateRepoPath?: string, advisorModel?: StudioModel | null) {
+    this.advisor = new StudioAdvisor(ctx, store, cwd, () => advisorModel ?? models.advisorRoute())
+  }
 
   canPresentSelfUpdate(agent: Agent, role: StudioRole): boolean {
     return role === 'assistant' || role === 'leader' && !!this.updateRepoPath
@@ -188,7 +199,7 @@ export class StudioAssistant {
     const updateHint = this.canPresentSelfUpdate(agent, role)
       ? `Only when the owner explicitly instructs you to update Agent Studio itself, use ${PREPARE_SELF_UPDATE} instead of delegating or running commands. Questions such as “现在可以自举更新了吗” or “怎么实现的” are not update instructions; answer them without starting a precheck.`
       : 'This project is not authorized to prepare a Studio self-update.'
-    return `${prompts[role]}\n${updateHint}
+    return `${prompts[role]} For difficult decisions use ${CONSULT_ADVISOR} for independent read-only advice.\n${updateHint}
 Even on ACP routes with local tools, change Studio source through the explicit project workflow. Never silently edit code and deploy to the running profile; switch versions only through the owner's update confirmation.\n\n${studioPromptContext(this.store, project)}`
   }
 
@@ -213,6 +224,17 @@ Even on ACP routes with local tools, change Studio source through the explicit p
         }))
         return () => { for (const dispose of disposers.reverse()) dispose() }
       }
+      if (role === 'assistant' || this.store.projects.currentLeader(agent.id)) disposers.push(agent.ctx.tools.register({ name: CONSULT_ADVISOR,
+        description: 'Ask a read-only expert for conclusions, alternatives, risks and next steps.', parameters: z.toJSONSchema(advisorArgs), output: receipt,
+        execute: async (args, exec) => {
+          const source = ownerRequest(agent, exec, CONSULT_ADVISOR, this.sessions)
+          const current = () => !!source && this.ready(agent, role) && this.sessions.matchesOwnerRequest(agent, source)
+          const project = role === 'leader' ? this.sessions.activeLeader(agent) : undefined
+          if (!current() || (role === 'leader' && !project)) throw new StudioError('EXPECTED_EXACT_OWNER_REQUEST', 'Consultation requires the current owner request.')
+          return { text: await this.advisor.consult({ role, sessionId: agent.id, projectId: project?.id ?? null, workspace: project?.workspacePath ?? null,
+            current }, advisorArgs.parse(args), exec.signal) }
+        },
+      }))
       if (this.canPresentSelfUpdate(agent, role)) disposers.push(agent.ctx.tools.register({ name: PREPARE_SELF_UPDATE,
         description: 'Prepare an explicitly requested Agent Studio self-update. Returns a precheck receipt; switching versions requires separate owner approval.',
         parameters: z.toJSONSchema(noArgs), output: receipt,
@@ -259,11 +281,16 @@ Even on ACP routes with local tools, change Studio source through the explicit p
           const source = ownerRequest(agent, exec, WORKER_DELEGATE, this.sessions)
           const fields = delegateArgs.parse(args)
           if (!source || !this.ready(agent, role) || (fields.request !== undefined && fields.request !== source.requestText)
-            || this.sessions.isExistingTaskReply(agent)) {
+            || (this.sessions.isExistingTaskReply(agent) && !fields.retryTaskId)) {
             throw new StudioError('EXPECTED_EXACT_OWNER_REQUEST', 'Studio dispatch requires the exact current owner request.')
           }
           const leader = role === 'leader' ? this.sessions.activeLeader(agent) : undefined
           if (role === 'leader' && !leader) throw new StudioError('STALE_LEADER', 'The current Leader binding changed.')
+          const prior = fields.retryTaskId ? this.store.task(fields.retryTaskId) : undefined
+          if (fields.retryTaskId && (!prior || prior.projectId !== (leader?.id ?? null)
+            || !this.sessions.mayRetryTask(agent, fields.retryTaskId, source.requestText))) {
+            throw new StudioError('TASK_RETRY_DENIED', 'Name the failed task ID or reply to its original request in the owning conversation.')
+          }
           const permission = fields.permission ?? 'read-only'
           const path = fields.workspacePath
           if (!leader && path !== undefined && !namesWorkspace(source.requestText, path)) {
@@ -272,14 +299,18 @@ Even on ACP routes with local tools, change Studio source through the explicit p
           const workspace = leader ? leaderDispatchWorkspace(leader, path, permission, this.store.protectedRoots)
             : path === undefined ? null : canonicalizeWorkspaceRoot(path, this.store.protectedRoots)
           exec.signal.throwIfAborted()
-          const model = this.sessions.modelFor(role)
+          const selected = this.models.selectWorkerRoute(role, { ...fields, task: { permission, workspacePath: workspace?.root ?? null,
+            projectId: leader?.id ?? null }, fallback: () => this.sessions.modelFor(role) })
           const task = this.sessions.scheduleTask(agent, {
             projectId: leader?.id ?? null, sourceMessageId: source.sourceMessageId, requestId: source.sourceRequestId,
             requesterBotId: leader?.leaderBotId ?? this.store.assistantBotId, workspacePath: workspace?.root ?? null,
-            permission, requestText: source.requestText,
+            permission, requestText: source.requestText, routeId: selected.routeId, model: selected.model,
+            ...(fields.retryTaskId && { retryTaskId: fields.retryTaskId }), ...(fields.newStrategy && { newStrategy: fields.newStrategy }),
+            ...(fields.newEvidence && { newEvidence: fields.newEvidence }),
             ...(fields.title !== undefined ? { title: fields.title.trim() } : {}),
             ...(leader ? { leader: { sessionId: agent.id, managementEpoch: leader.managementEpoch } } : {}),
-          }, (taskId, signal) => this.runWorker(taskId, role, leader?.managementEpoch ?? null, model, workspace, signal),
+          }, (taskId, signal) => this.runWorker(taskId, leader?.managementEpoch ?? null, selected,
+            this.store.workerRequest(taskId, source.requestText), workspace, signal),
           taskId => this.snapshotForStop(taskId), workspace ?? undefined)
           const native = exec as typeof exec & { concludeTurn?(): void }
           native.concludeTurn?.()
@@ -379,7 +410,7 @@ Even on ACP routes with local tools, change Studio source through the explicit p
     }
   }
 
-  private async runWorker(taskId: string, role: Exclude<StudioRole, 'worker'>, epoch: number | null, fallback: StudioModel,
+  private async runWorker(taskId: string, epoch: number | null, selected: { routeId: string | null; model: StudioModel }, request: string,
     workspace: WorkspaceBinding | null, caller: AbortSignal): Promise<void> {
     const signal = AbortSignal.any([caller, AbortSignal.timeout(WORKER_TIMEOUT_MS)])
     let handle: StudioAgentHandle | undefined
@@ -387,18 +418,19 @@ Even on ACP routes with local tools, change Studio source through the explicit p
     let outcome = 'worker-interrupted'
     let result: { text: string; eventSeq: number } | undefined
     let authority: WorkerAuthority | undefined
+    let failure: AttemptFailure | undefined
     let taskVersion: number | undefined
     try {
       const task = this.store.task(taskId)
       if (!task || task.status !== 'queued') return
       taskVersion = task.authorizationVersion
-      const model = await this.models.pin(this.models.selectModel(role, { task, fallback }), signal)
+      const model = await this.models.pin(selected.model, signal)
       signal.throwIfAborted()
       if ((workspace?.root ?? null) !== task.workspacePath || (workspace && !verifyWorkspaceIdentity(workspace.root, workspace))) {
         throw new WorkspacePathError('STUDIO_WORKSPACE_INVALID', 'The saved workspace path now points to a different directory; bind it again.')
       }
       const id = newStudioSessionId()
-      execution = this.store.beginExecution(taskId, id, epoch, model)
+      execution = this.store.beginExecution(taskId, id, epoch, model, selected.routeId)
       if (!execution) return
       authority = { execution, signal, workspacePath: workspace?.root ?? null, permission: task.permission,
         evidence: new WorkerEvidence(task.workspacePath, this.store.protectedRoots), ...(workspace ? { workspaceIdentity: workspace } : {}) }
@@ -414,12 +446,13 @@ Even on ACP routes with local tools, change Studio source through the explicit p
       }
       if (!this.ready(handle.agent, 'worker') || !this.store.executionCurrent(execution)) throw new Error('Studio Worker authority changed')
       this.store.studio.registerSession({ id, role: 'worker', conversationId: task.projectId ?? 'assistant', createdAt: Date.now() })
-      result = await this.capture(handle.agent, authority, task.requestText)
+      result = await this.capture(handle.agent, authority, request)
       if (result && this.ready(handle.agent, 'worker')) outcome = 'delivered'
       else result = undefined
     } catch (error) {
       result = undefined
       outcome = classifyProviderFailure(error)
+      failure = runtimeFailure(error, outcome)
       if (!signal.aborted && taskVersion !== undefined) {
         const detail = error instanceof WorkspacePathError || (error instanceof StudioError && error.code === 'STUDIO_SANDBOX_MISMATCH') ? error.message
           : !execution && error instanceof StudioError && error.code === 'MODEL_UNAVAILABLE' ? 'Check the Worker model settings.' : undefined
@@ -431,7 +464,7 @@ Even on ACP routes with local tools, change Studio source through the explicit p
       const mustFence = !!execution && (!result || signal.aborted)
       const evidence = authority?.evidence.result()
       try {
-        try { if (execution && mustFence) this.store.finishExecution(execution, undefined, outcome, evidence) }
+        try { if (execution && mustFence) this.store.finishExecution(execution, undefined, outcome, evidence, failure) }
         finally {
           try { if (handle && signal.aborted) handle.agent.cancel({ kind: 'hook', reason: 'Studio task stopped.' }) }
           finally {

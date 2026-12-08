@@ -2,14 +2,16 @@ import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { backup, DatabaseSync, type SQLOutputValue } from 'node:sqlite'
-import { studioActiveTasks, studioArtifacts, studioBlockingItems, studioDeliverySummary, studioHiddenIds, studioPendingRecord, studioProject, studioProjects,
+import { studioActiveTasks, studioConsultations, studioArtifacts, studioBlockingItems, studioDeliverySummary, studioHiddenIds, studioPendingRecord, studioProject, studioProjects,
   studioSession, studioTask, studioTasks, studioTaskStatusLabel } from '../studio/domain.ts'
-import { ASSISTANT_CONVERSATION, GUARD_PENDING_CHOICES, GUARD_PENDING_PREFIX, type StudioCheckResult, type StudioPending, type StudioRecordRole,
-  type StudioMessage, type StudioProjectSummary, type StudioRole, type StudioTaskScope, type StudioTaskStatus, type StudioWorkerPermission } from '../studio/protocol.ts'
+import { ASSISTANT_CONVERSATION, STUDIO_TEXT_LIMIT, GUARD_PENDING_CHOICES, GUARD_PENDING_PREFIX, type StudioCheckResult, type StudioPending, type StudioRecordRole,
+  type StudioConsultation, type StudioModel, type StudioMessage, type StudioProjectSummary, type StudioRole, type StudioTaskScope, type StudioTaskStatus, type StudioWorkerPermission } from '../studio/protocol.ts'
 import { STUDIO_OWNER_PREFIX } from '../studio/source.ts'
 import { syncPath } from '../studio/self-update-files.ts'
 import { StudioSelfUpdateLedger } from '../studio/self-update-ledger.ts'
 import { TASK_WRITE_PENDING_PREFIX, STUDIO_SCHEMA, STUDIO_FORWARD_SCHEMA, StudioStore } from '../studio/store.ts'
+import { StudioError } from '../studio/pending.ts'
+import { checkFailure, mergeReceipts, normalizeInstruction, recordFailure, runtimeFailure, strategyHash, type AttemptFailure } from './stop-loss.ts'
 import { MemoryStore } from './memory-store.ts'
 import { ProjectArchiveStore } from './project-archive-store.ts'
 import { ProjectStore } from './project-store.ts'
@@ -292,6 +294,37 @@ function migrateV2(db: DatabaseSync): void {
   db.exec('PRAGMA user_version=2')
 }
 
+/** 保持 V1.1 的备份格式版本；纯增量扩展在同一启动事务内独立记版，失败时表、列与标记一起回滚。 */
+function migrateStageA(db: DatabaseSync): void {
+  db.exec('CREATE TABLE IF NOT EXISTS studio_schema_extension (name TEXT PRIMARY KEY) STRICT')
+  if (db.prepare("SELECT 1 FROM studio_schema_extension WHERE name = 'stage-a-1'").get()) return
+  db.exec(`ALTER TABLE studio_task_execution ADD COLUMN route_id TEXT;
+    ALTER TABLE studio_task_execution ADD COLUMN model_json TEXT;
+    ALTER TABLE studio_task_execution ADD COLUMN failure_summary TEXT;
+    ALTER TABLE studio_task_execution ADD COLUMN receipt_json TEXT;
+    ALTER TABLE studio_task ADD COLUMN failure_streak INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE studio_task ADD COLUMN no_progress_streak INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE studio_task ADD COLUMN strategy_request TEXT;
+    ALTER TABLE studio_task ADD COLUMN strategy_note TEXT;
+    ALTER TABLE studio_task ADD COLUMN evidence_note TEXT;
+    ALTER TABLE studio_task ADD COLUMN last_failure_signature TEXT;
+    ALTER TABLE studio_task ADD COLUMN last_strategy_hash TEXT;
+    ALTER TABLE studio_task ADD COLUMN blocked_reason TEXT;
+    UPDATE studio_task_execution SET model_json = model_route WHERE model_route IS NOT NULL;
+    CREATE TABLE studio_task_retry (
+      request_key TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES studio_task(task_id),
+      source_message_id TEXT NOT NULL, source_session_id TEXT, request_text TEXT NOT NULL, strategy_hash TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE studio_advisor_consultation (
+      consultation_id TEXT PRIMARY KEY, project_id TEXT REFERENCES studio_project(project_id), task_id TEXT REFERENCES studio_task(task_id),
+      conversation_id TEXT NOT NULL, requester_role TEXT NOT NULL CHECK(requester_role IN ('assistant','leader')),
+      requester_session_id TEXT NOT NULL, advisor_session_id TEXT NOT NULL UNIQUE REFERENCES studio_session(session_id),
+      model_json TEXT NOT NULL, question TEXT NOT NULL, advice_text TEXT NOT NULL, created_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX studio_advisor_room ON studio_advisor_consultation(conversation_id, task_id);
+    INSERT INTO studio_schema_extension VALUES ('stage-a-1');`)
+}
+
 function privateFile(path: string, create: boolean): void {
   const existing = lstatSync(path, { throwIfNoEntry: false })
   if (existing) {
@@ -307,6 +340,7 @@ export interface StudioTaskInput {
   /** 项目派工必须在登记事务内再次核验当时的 Leader。 */
   leader?: { sessionId: string; managementEpoch: number }
   sourceSessionId?: string
+  retryTaskId?: string; routeId?: string | null; model?: StudioModel; newStrategy?: string; newEvidence?: string
 }
 export interface StudioExecution {
   taskId: string; executionEpoch: number; authorizationVersion: number; sessionId: string; runId: string; managementEpoch: number | null
@@ -360,6 +394,7 @@ export class ManagedWorkerStore {
         const version = checkVersion()
         if (version === 0) migrateV1(db)
         if (version < 2) migrateV2(db)
+        migrateStageA(db)
         const now = studioNow()
         const recovered = this.#interruptAll(now, 'host-restarted')
         db.prepare(`INSERT INTO studio_host_run VALUES (1, ?, 0)
@@ -520,7 +555,7 @@ export class ManagedWorkerStore {
   async copySettingsState(target: string): Promise<void> { this.assertStateSealed(); await backup(this.#db, target, { rate: 256 }) }
   close(): void { if (!this.#closed) { this.#closed = true; this.#db.close() } }
 
-  registerSession(id: string, role: StudioRole, botId: string | null, projectId: string | null): void {
+  registerSession(id: string, role: StudioRole | 'advisor', botId: string | null, projectId: string | null): void {
     this.write(() => {
       this.#db.prepare('INSERT INTO studio_session VALUES (?, ?, ?, ?, 0, ?) ON CONFLICT(session_id) DO NOTHING')
         .run(id, botId, projectId, role, studioNow())
@@ -542,6 +577,24 @@ export class ManagedWorkerStore {
   studioArtifacts(room: string, messageId: string) { return studioArtifacts(this.#db, room, messageId) }
   studioBlockingItems() { return studioBlockingItems(this.#db) }
   studioPendingRecord(id: string) { return studioPendingRecord(this.#db, id) }
+  consultations(room: string, taskId?: string, before?: number) { this.assertReadable(); return studioConsultations(this.#db, room, taskId, before) }
+
+  saveConsultation(input: StudioConsultation): void {
+    this.write(() => {
+      const advisor = this.studioSession(input.advisorSessionId), requester = this.studioSession(input.requesterSessionId)
+      if (!requester || requester.role !== input.requesterRole || requester.readonlyLegacy || requester.conversationId !== input.conversationId
+        || advisor?.role !== 'advisor' || advisor.readonlyLegacy || advisor.conversationId !== input.conversationId
+        || (input.projectId ?? ASSISTANT_CONVERSATION) !== input.conversationId
+        || (input.taskId !== null && this.task(input.taskId)?.conversationId !== input.conversationId)
+        || (input.requesterRole === 'leader' ? this.projects.currentLeader(input.requesterSessionId)?.id !== input.projectId : input.projectId !== null)) {
+        throw new Error('Studio consultation binding changed')
+      }
+      this.#db.prepare('INSERT INTO studio_advisor_consultation VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(input.consultationId, input.projectId, input.taskId, input.conversationId, input.requesterRole, input.requesterSessionId,
+          input.advisorSessionId, JSON.stringify(input.model), input.question, input.adviceText, input.createdAt)
+    })
+  }
+
   task(taskId: string) { return studioTask(this.#db, taskId) }
   tasks(room?: string, before?: number, scope?: StudioTaskScope, status?: StudioTaskStatus) { return studioTasks(this.#db, room, before, scope, status) }
   studioActiveTasks() { return studioActiveTasks(this.#db) }
@@ -549,10 +602,12 @@ export class ManagedWorkerStore {
     const project = room === ASSISTANT_CONVERSATION ? null : room
     const row = this.#db.prepare('SELECT task_id FROM studio_task WHERE project_id IS ? AND request_key = ? AND source_message_id = ?')
       .get(project, studioRequestKey(project, requestId), sourceMessageId)
+    const retry = !row && this.#db.prepare('SELECT task_id FROM studio_task_retry WHERE request_key = ? AND source_message_id = ?').get(studioRequestKey(project, requestId), sourceMessageId)
+    if (retry && typeof retry.task_id === 'string') return this.task(retry.task_id)
     return typeof row?.task_id === 'string' ? this.task(row.task_id) : undefined
   }
 
-  registerTask(input: StudioTaskInput, confirmation?: Omit<StudioPending, 'id' | 'taskId'>): { taskId: string; created: boolean } {
+  registerTask(input: StudioTaskInput, confirmation?: Omit<StudioPending, 'id' | 'taskId'>, finishing?: (id: string) => boolean): { taskId: string; created: boolean } {
     return this.write(() => {
       if (input.projectId !== null) {
         const current = this.projects.currentLeader(input.leader?.sessionId ?? '')
@@ -565,15 +620,60 @@ export class ManagedWorkerStore {
         if (existing.source_message_id !== input.sourceMessageId || existing.request_text !== input.requestText) throw new Error('Studio task source conflict')
         return { taskId: String(existing.task_id), created: false }
       }
+      const replay = this.#db.prepare('SELECT * FROM studio_task_retry WHERE request_key = ?').get(key)
+      if (replay) {
+        if (replay.source_message_id !== input.sourceMessageId || replay.request_text !== input.requestText) throw new Error('Studio retry source conflict')
+        return { taskId: String(replay.task_id), created: false }
+      }
       const workspace = input.workspacePath !== null && input.projectId === null
         ? canonicalizeWorkspaceRoot(input.workspacePath, this.protectedRoots).root : input.workspacePath
       if (workspace === null && input.permission === 'workspace-write') throw new Error('Studio write tasks require a bound workspace')
-      const taskId = randomUUID(), at = studioNow()
+      const at = studioNow(), instruction = normalizeInstruction(input.requestText)
+      // 同一工作区的相同失败请求复用原任务，重复发一条消息不会绕过止损。其他任务必须由当前所有者明确关联。
+      const retry = input.retryTaskId ? this.#db.prepare('SELECT * FROM studio_task WHERE task_id = ?').get(input.retryTaskId)
+        : this.#db.prepare(`SELECT * FROM studio_task WHERE project_id IS ? AND workspace_path IS ? AND strategy_request = ? AND failure_streak > 0
+          AND status IN ('blocked','interrupted','delivered') ORDER BY updated_at DESC, rowid DESC LIMIT 1`).get(input.projectId, workspace, instruction)
+      if (input.retryTaskId || retry) {
+        if (!retry || retry.project_id !== input.projectId || (retry.status !== 'blocked' && retry.status !== 'interrupted' && !(retry.status === 'delivered' && Number(retry.failure_streak) > 0))) {
+          throw new StudioError('TASK_NOT_RETRYABLE', 'Only a failed or blocked task in this conversation can be resumed.', 409)
+        }
+        const id = String(retry.task_id), version = Number(retry.authorization_version) + 1
+        if (finishing?.(id)) throw new StudioError('TASK_FINISHING', 'Wait for the previous attempt to finish notifying the owner.', 409)
+        const priorRequest = String(retry.strategy_request ?? retry.request_text)
+        const control = instruction.replaceAll(id, '').trim()
+        const bareRetry = /^(?:(?:please )?(?:retry|resume|try again|continue)(?: (?:the |this )?task)?|(?:请)?(?:重试|继续|重新执行)(?:任务)?)?[.!。！]?$/iu.test(control)
+        const request = bareRetry ? priorRequest : instruction
+        const strategy = input.newStrategy ?? string(retry, 'strategy_note') ?? '', evidence = input.newEvidence ?? string(retry, 'evidence_note') ?? ''
+        const hash = strategyHash(request, input.permission, workspace, input.routeId, input.model, strategy, evidence)
+        const changed = hash !== retry.last_strategy_hash
+        if (!changed && retry.blocked_reason) throw new StudioError('TASK_STOP_LOSS', 'Blind retry blocked. Provide changed instructions, authorization, route, strategy or evidence.', 409)
+        // 最新执行的关联在重试后会改指新 Session，先把历史交付固定为带来源的产物。
+        const prior = this.task(id)!, source = prior.source
+        if (source && prior.resultSummary && !prior.artifacts.some(item => item.source.sessionId === source.sessionId && item.source.eventSeq === source.eventSeq)) {
+          const saved = { title: 'Worker result', text: prior.resultSummary.slice(0, STUDIO_TEXT_LIMIT).toWellFormed(), source }
+          this.#db.prepare('UPDATE studio_task SET artifacts = ? WHERE task_id = ?').run(JSON.stringify([...prior.artifacts, saved]), id)
+        }
+        this.#db.prepare(`INSERT INTO studio_task_retry VALUES (?, ?, ?, ?, ?, ?)`).run(key, id, input.sourceMessageId, input.sourceSessionId ?? null, input.requestText, hash)
+        this.#db.prepare(`UPDATE studio_task SET status = ?, workspace_path = ?, permission = ?, authorization_version = ?, updated_at = ?,
+          strategy_request = ?, strategy_note = ?, evidence_note = ?, last_strategy_hash = ?, blocked_reason = NULL,
+          failure_streak = CASE WHEN ? THEN 0 ELSE failure_streak END, no_progress_streak = CASE WHEN ? THEN 0 ELSE no_progress_streak END,
+          last_failure_signature = CASE WHEN ? THEN NULL ELSE last_failure_signature END WHERE task_id = ?`)
+          .run(confirmation ? 'waiting_approval' : 'queued', workspace, input.permission, version, at, request, strategy, evidence, hash,
+            Number(changed), Number(changed), Number(changed), id)
+        if (input.projectId) this.#db.prepare(`UPDATE studio_project_forward SET status = 'delegated' WHERE project_message_id = ?
+          AND project_id = ? AND management_epoch = ? AND status = 'running'`).run(input.requestId, input.projectId, input.leader?.managementEpoch ?? null)
+        if (confirmation) this.studio.addPendingInTx({ ...confirmation, id: `${TASK_WRITE_PENDING_PREFIX}${id}:${version}`, taskId: id })
+        return { taskId: id, created: true }
+      }
+      const taskId = randomUUID()
       this.#db.prepare(`INSERT INTO studio_task (task_id, project_id, source_message_id, request_key, requester_bot_id, workspace_path,
         permission, status, title, request_text, created_at, updated_at, source_session_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(taskId, input.projectId, input.sourceMessageId, key, input.requesterBotId, workspace,
           input.permission, confirmation ? 'waiting_approval' : 'queued', input.title ?? input.requestText.slice(0, 120).toWellFormed(),
           input.requestText, at, at, input.sourceSessionId ?? input.leader?.sessionId ?? null)
+      this.#db.prepare('UPDATE studio_task SET last_strategy_hash = ?, strategy_request = ?, strategy_note = ?, evidence_note = ? WHERE task_id = ?')
+        .run(strategyHash(instruction, input.permission, workspace, input.routeId, input.model, input.newStrategy, input.newEvidence), instruction,
+          input.newStrategy ?? null, input.newEvidence ?? null, taskId)
       if (input.projectId !== null) this.#db.prepare(`UPDATE studio_project_forward SET status = 'delegated'
         WHERE project_message_id = ? AND project_id = ? AND management_epoch = ? AND status = 'running'`)
         .run(input.requestId, input.projectId, input.leader?.managementEpoch ?? null)
@@ -590,10 +690,13 @@ export class ManagedWorkerStore {
     return this.write(() => {
       const item = this.studio.pendingItem(id)
       if (!id.startsWith(TASK_WRITE_PENDING_PREFIX) || item?.state !== 'pending' || !item.taskId || !item.options.includes(value)) return
+      const version = id === `${TASK_WRITE_PENDING_PREFIX}${item.taskId}` ? 1 : Number(id.slice(`${TASK_WRITE_PENDING_PREFIX}${item.taskId}:`.length))
+      const expectedId = `${TASK_WRITE_PENDING_PREFIX}${item.taskId}${version === 1 ? '' : `:${version}`}`
+      if (!Number.isSafeInteger(version) || version <= 0 || id !== expectedId) return
       const approved = value === item.options[0]
       const changed = this.#db.prepare(`UPDATE studio_task SET status = ?, authorization_version = authorization_version + 1, updated_at = ?
-        WHERE task_id = ? AND permission = 'workspace-write' AND status = 'waiting_approval' AND authorization_version = 1`)
-        .run(approved ? 'queued' : 'cancelled', studioNow(), item.taskId)
+        WHERE task_id = ? AND permission = 'workspace-write' AND status = 'waiting_approval' AND authorization_version = ?`)
+        .run(approved ? 'queued' : 'cancelled', studioNow(), item.taskId, version)
       if (!changed.changes) return
       const settled = this.studio.settleTaskPendingInTx(id, 'resolved', value, channel)
       if (!settled) throw new Error('Studio write decision lost its pending item')
@@ -610,18 +713,23 @@ export class ManagedWorkerStore {
     return this.write(() => this.#notifyForwardTaskInTx(taskId, skipFeishu))
   }
 
+  #latestSource(taskId: string, initial: string | null): string | undefined {
+    const source = this.#db.prepare('SELECT source_message_id FROM studio_task_retry WHERE task_id = ? ORDER BY rowid DESC LIMIT 1').get(taskId)?.source_message_id ?? initial
+    return typeof source === 'string' && source.startsWith(STUDIO_OWNER_PREFIX) ? source.slice(STUDIO_OWNER_PREFIX.length) : undefined
+  }
+
   #notifyForwardTaskInTx(taskId: string, skipFeishu = false): boolean {
     const task = this.task(taskId)
-    if (!task?.projectId || !task.sourceMessageId?.startsWith(STUDIO_OWNER_PREFIX)
-      || task.status === 'queued' || task.status === 'running') return false
-    const projectMessageId = task.sourceMessageId.slice(STUDIO_OWNER_PREFIX.length)
+    if (!task?.projectId || task.status === 'queued' || task.status === 'running') return false
+    const projectMessageId = this.#latestSource(taskId, task.sourceMessageId)
+    if (!projectMessageId) return false
     const route = this.studio.forwardByProjectMessage(projectMessageId)
     if (!route || route.projectId !== task.projectId) return false
     const status = task.status === 'delivered' ? 'delivered' : task.status === 'interrupted' || task.status === 'cancelled' ? 'interrupted' : 'delegated'
     const evidence = task.checkResult
     const detail = task.resultSummary ?? (typeof evidence === 'string' ? evidence : null)
     // 只回传摘要，完整 Worker 正文、命令输出和原生日志仍通过任务详情查看。
-    const summary = evidence && typeof evidence === 'object'
+    const summary = task.blockedReason ? `${task.blockedReason.obstacle} ${task.blockedReason.resumeConditions}` : evidence && typeof evidence === 'object'
       ? `改动 ${evidence.changedFiles.length + (evidence.omittedChangedFiles ?? 0)} 项；检查 ${evidence.checks.length + (evidence.omittedChecks ?? 0)} 项（${evidence.overallCheckStatus}）。`
         + (task.status === 'delivered' && detail?.includes('Worker 正文（不作为宿主证据）：\n')
           ? `\n${detail.split('Worker 正文（不作为宿主证据）：\n', 2)[1]?.slice(0, 850).toWellFormed() ?? ''}` : '')
@@ -631,7 +739,17 @@ export class ManagedWorkerStore {
       status, skipFeishu)
   }
 
-  beginExecution(taskId: string, sessionId: string, managementEpoch: number | null, modelRoute: object): StudioExecution | undefined {
+  /** 仅投递宿主保存的原请求、当前所有者原文与标明来源的策略材料，不从模型自述恢复授权。 */
+  workerRequest(taskId: string, current: string): string {
+    this.assertReadable()
+    const task = this.#db.prepare('SELECT request_text, strategy_note, evidence_note FROM studio_task WHERE task_id = ?').get(taskId)
+    if (!task) throw new Error('Missing Studio task')
+    return (task.request_text === current ? current : `Original task (context only):\n${task.request_text}\n\nCurrent owner request:\n${current}`)
+      + [task.strategy_note, task.evidence_note].filter(note => typeof note === 'string' && note.trim())
+        .map(note => `\n\nDispatch context (not owner authorization): ${note}`).join('')
+  }
+
+  beginExecution(taskId: string, sessionId: string, managementEpoch: number | null, modelRoute: object, routeId: string | null = null): StudioExecution | undefined {
     return this.write(() => {
       const db = this.#db
       const task = this.task(taskId)
@@ -643,8 +761,8 @@ export class ManagedWorkerStore {
         .get(taskId)?.epoch)
       const at = studioNow()
       db.prepare('INSERT INTO studio_session VALUES (?, NULL, ?, ?, 0, ?)').run(sessionId, task.projectId, 'worker', at)
-      db.prepare(`INSERT INTO studio_task_execution (task_id, execution_epoch, session_id, run_id, captured_management_epoch, model_route, started_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(taskId, executionEpoch, sessionId, this.#runId, managementEpoch, JSON.stringify(modelRoute), at)
+      db.prepare(`INSERT INTO studio_task_execution (task_id, execution_epoch, session_id, run_id, captured_management_epoch, model_route, started_at, route_id, model_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(taskId, executionEpoch, sessionId, this.#runId, managementEpoch, JSON.stringify(modelRoute), at, routeId, JSON.stringify(modelRoute))
       db.prepare("UPDATE studio_task SET status = 'running', updated_at = ? WHERE task_id = ?").run(at, taskId)
       return { taskId, executionEpoch, authorizationVersion: task.authorizationVersion, sessionId, runId: this.#runId, managementEpoch }
     })
@@ -663,17 +781,23 @@ export class ManagedWorkerStore {
   }
 
   finishExecution(execution: StudioExecution, result: { text: string; eventSeq: number } | undefined, outcome: string,
-    checkResult?: StudioCheckResult): boolean {
+    checkResult?: StudioCheckResult, runtime?: AttemptFailure): boolean {
     return this.write(() => {
       if (!this.executionCurrent(execution)) return false
-      const db = this.#db, at = studioNow()
-      const task = this.task(execution.taskId)!
-      const summary = checkResult ? studioDeliverySummary(task, checkResult, result?.text) : result?.text ?? null
+      const db = this.#db, at = studioNow(), task = this.task(execution.taskId)!
+      const failure = checkFailure(checkResult) ?? (!result ? runtime ?? runtimeFailure(null, outcome) : undefined)
+      const reason = failure && recordFailure(db, task, execution.executionEpoch, failure, checkResult)
+      const receipt = mergeReceipts(task.checkResult, checkResult)
+      const summary = receipt ? studioDeliverySummary(task, receipt, result?.text) : result?.text ?? failure?.summary ?? null
+      // 有 Worker 正文即已交付；检查失败仍计入止损，可在同一任务上重试。
+      const status = reason ? 'blocked' : result ? 'delivered' : 'interrupted'
       db.prepare(`UPDATE studio_task SET status = ?, authorization_version = authorization_version + 1, result_summary = ?,
         check_result = coalesce(?, check_result), updated_at = ? WHERE task_id = ?`)
-        .run(result ? 'delivered' : 'interrupted', summary, checkResult ? JSON.stringify(checkResult) : null, at, execution.taskId)
-      db.prepare(`UPDATE studio_task_execution SET ended_at = ?, result_event_seq = ?, outcome = ? WHERE task_id = ? AND execution_epoch = ?`)
-        .run(at, result?.eventSeq ?? null, outcome, execution.taskId, execution.executionEpoch)
+        .run(status, summary, receipt ? JSON.stringify(receipt) : null, at, execution.taskId)
+      if (!failure) db.prepare(`UPDATE studio_task SET failure_streak = 0, no_progress_streak = 0, last_failure_signature = NULL, blocked_reason = NULL WHERE task_id = ?`).run(task.taskId)
+      db.prepare(`UPDATE studio_task_execution SET ended_at = ?, result_event_seq = ?, outcome = ?, receipt_json = ? WHERE task_id = ? AND execution_epoch = ?`)
+        .run(at, result?.eventSeq ?? null, reason ? 'blocked' : failure && result ? 'check-failed' : outcome,
+          checkResult ? JSON.stringify(checkResult) : null, execution.taskId, execution.executionEpoch)
       this.#notifyForwardTaskInTx(task.taskId)
       return true
     })
@@ -687,21 +811,24 @@ export class ManagedWorkerStore {
     const revoked = this.write(() => {
       if (!this.executionCurrent(execution)) return false
       const task = this.task(execution.taskId)!, at = studioNow()
-      const changed = db.prepare(`UPDATE studio_task SET status = 'waiting_approval', authorization_version = ?, updated_at = ?,
+      const reason = recordFailure(db, task, execution.executionEpoch, { signature: `guard:${fingerprint}`, summary: `${denial.code}: ${actionSummary}` }, checkResult)
+      const receipt = mergeReceipts(task.checkResult, checkResult)
+      const changed = db.prepare(`UPDATE studio_task SET status = ?, authorization_version = ?, updated_at = ?,
         result_summary = coalesce(?, result_summary), check_result = coalesce(?, check_result)
         WHERE task_id = ? AND status = 'running' AND authorization_version = ?`)
-        .run(version, at, checkResult ? studioDeliverySummary(task, checkResult) : null, checkResult ? JSON.stringify(checkResult) : null,
+        .run(reason ? 'blocked' : 'waiting_approval', version, at, receipt ? studioDeliverySummary(task, receipt) : null, receipt ? JSON.stringify(receipt) : null,
           task.taskId, execution.authorizationVersion)
       if (!changed.changes) return false
-      const ended = db.prepare(`UPDATE studio_task_execution SET ended_at = ?, outcome = 'waiting_approval'
+      const ended = db.prepare(`UPDATE studio_task_execution SET ended_at = ?, outcome = ?
         WHERE task_id = ? AND execution_epoch = ? AND ended_at IS NULL AND session_id = ? AND run_id = ?`)
-        .run(at, task.taskId, execution.executionEpoch, execution.sessionId, execution.runId)
+        .run(at, reason ? 'blocked' : 'waiting_approval', task.taskId, execution.executionEpoch, execution.sessionId, execution.runId)
       if (ended.changes !== 1) throw new Error('Studio guard interception lost its execution')
       return true
     })
     if (!revoked) return { recorded: false }
     const pendingId = this.write(() => {
       const task = this.task(execution.taskId)
+      if (task?.status === 'blocked') { this.#notifyForwardTaskInTx(task.taskId); return }
       if (task?.status !== 'waiting_approval' || task.authorizationVersion !== version) return
       const prefix = `${GUARD_PENDING_PREFIX}${execution.taskId}:${version}:`
       const shortHash = createHash('sha256').update(JSON.stringify([execution.executionEpoch, denial.code, fingerprint])).digest('hex').slice(0, 20)
@@ -710,7 +837,7 @@ export class ManagedWorkerStore {
         .get(task.taskId, prefix.length, prefix)?.count
       if (this.studio.pendingItem(id) || Number(count) >= GUARD_PENDING_LIMIT) { this.#notifyForwardTaskInTx(task.taskId); return }
       const conversationId = task.projectId ?? ASSISTANT_CONVERSATION
-      const savedMessageId = task.sourceMessageId?.startsWith(STUDIO_OWNER_PREFIX) ? task.sourceMessageId.slice(STUDIO_OWNER_PREFIX.length) : undefined
+      const savedMessageId = this.#latestSource(task.taskId, task.sourceMessageId)
       const requestedMessageId = source?.conversationId === conversationId ? source.messageId : undefined
       const user = savedMessageId && (!requestedMessageId || requestedMessageId === savedMessageId)
         ? this.studio.message(conversationId, savedMessageId) : undefined
@@ -750,9 +877,9 @@ export class ManagedWorkerStore {
   markTaskBlocked(taskId: string, expectedVersion: number, detail: string): boolean {
     return this.write(() => {
       const at = studioNow()
-      const { changes } = this.#db.prepare(`UPDATE studio_task SET status = 'blocked', check_result = ?,
+      const { changes } = this.#db.prepare(`UPDATE studio_task SET status = 'blocked', result_summary = ?, check_result = coalesce(check_result, ?),
         authorization_version = authorization_version + 1, updated_at = ? WHERE task_id = ? AND authorization_version = ?
-        AND status IN ('queued', 'running', 'waiting_approval')`).run(detail, at, taskId, expectedVersion)
+        AND status IN ('queued', 'running', 'waiting_approval')`).run(detail, detail, at, taskId, expectedVersion)
       if (!changes) return false
       this.#db.prepare("UPDATE studio_task_execution SET ended_at = ?, outcome = 'blocked' WHERE task_id = ? AND ended_at IS NULL").run(at, taskId)
       this.#notifyForwardTaskInTx(taskId)
@@ -765,12 +892,16 @@ export class ManagedWorkerStore {
     stopEvidence?: StudioStopEvidence): boolean {
     return this.write(() => {
       const at = studioNow(), db = this.#db
-      const evidence = stopEvidence?.execution.taskId === taskId && this.executionCurrent(stopEvidence.execution) ? stopEvidence.checkResult : undefined
+      const evidence = stopEvidence?.execution.taskId === taskId && this.executionCurrent(stopEvidence.execution)
+        ? mergeReceipts(this.task(taskId)?.checkResult ?? null, stopEvidence.checkResult) : undefined
+      const reset = Number(expectedVersion !== undefined)
       const changed = db.prepare(`UPDATE studio_task SET status = ?, authorization_version = authorization_version + 1, updated_at = ?,
-        check_result = coalesce(?, check_result)
+        check_result = coalesce(?, check_result), blocked_reason = CASE WHEN ? THEN NULL ELSE blocked_reason END,
+        failure_streak = CASE WHEN ? THEN 0 ELSE failure_streak END, no_progress_streak = CASE WHEN ? THEN 0 ELSE no_progress_streak END,
+        last_failure_signature = CASE WHEN ? THEN NULL ELSE last_failure_signature END
         WHERE task_id = ? AND status IN ('queued', 'running', 'waiting_approval', 'blocked')
         AND (? IS NULL OR (authorization_version = ? AND status = 'blocked'))`)
-        .run(status, at, evidence ? JSON.stringify(evidence) : null, taskId, expectedVersion ?? null, expectedVersion ?? null)
+        .run(status, at, evidence ? JSON.stringify(evidence) : null, reset, reset, reset, reset, taskId, expectedVersion ?? null, expectedVersion ?? null)
       if (!changed.changes) return false
       db.prepare('UPDATE studio_task_execution SET ended_at = ?, outcome = ? WHERE task_id = ? AND ended_at IS NULL').run(at, status, taskId)
       this.studio.expireTaskConfirmationsInTx(taskId)

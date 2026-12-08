@@ -20,7 +20,7 @@ const unknownOutcome = (error: unknown) => !(error instanceof StudioApiError) ||
   || (error.status >= 500 && !['STUDIO_MODELS_UNCONFIRMED', 'STUDIO_CREDENTIAL_UNCONFIRMED'].includes(error.code ?? ''))
 const FIELD_LABELS = {
   stateDir: 'stateDirectory', studioCwd: 'workDirectory', assistantModel: 'role.assistant', leaderModel: 'role.leader',
-  workerModelRoutes: 'workerRoutes', workerModelDefaults: 'workerDefault', defaultWorkerPermission: 'workerPermission', feishu: 'feishuMode',
+  advisorModel: 'advisorModel', guardModel: 'guardModel', workerModelRoutes: 'workerRoutes', workerModelDefaults: 'workerDefault', defaultWorkerPermission: 'workerPermission', feishu: 'feishuMode',
 } as const satisfies Record<keyof StudioConfiguration, string>
 
 /** 普通设置、明确解绑和切换目录分别确认，避免一次提交夹带未检查的改动。 */
@@ -91,7 +91,7 @@ export function HostSettings({ section, select, models, reloadOptions, dirtyChan
 
   function review() {
     if (!next || !snapshot || !available || !changed || problem || needsCheck || transient) return
-    setConfirm({ kind: disconnect ? 'disconnect' : 'settings', input: { allowReload: true, revision: baseRevision!, config: next,
+    setConfirm({ kind: disconnect ? 'disconnect' : 'settings', input: { routingVersion: 2, allowReload: true, revision: baseRevision!, config: next,
       ...(verificationId ? { verificationId } : {}) } })
   }
 
@@ -99,7 +99,7 @@ export function HostSettings({ section, select, models, reloadOptions, dirtyChan
     const target = path.trim()
     if (!snapshot || !mode || !absolute(target) || target === snapshot.config.stateDir || !available || directoryBlocked) return
     setTyped('')
-    setConfirm({ kind: 'directory', input: { allowReload: true, revision: snapshot.revision,
+    setConfirm({ kind: 'directory', input: { routingVersion: 2, allowReload: true, revision: snapshot.revision,
       config: { ...snapshot.config, stateDir: target }, directory: { mode, confirmation: target } } })
   }
 

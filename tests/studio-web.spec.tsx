@@ -902,6 +902,53 @@ it('renders all seven task badges, filters the ledger and opens evidence and sou
   expect(app.requests.some(request => request.op === 'send')).toBe(false)
 })
 
+it('edits route metadata, task defaults and independent role models in one revisioned host draft', async () => {
+  const snapshot: ConfigurationSnapshot = { revision: 'a'.repeat(64), writable: true, credentialsWritable: true,
+    config: { stateDir: '/state', studioCwd: '/work', assistantModel: null, leaderModel: null,
+      workerModelRoutes: [{ id: 'main', provider: 'p1', model: 'm1' }], workerModelDefaults: {},
+      defaultWorkerPermission: 'read-only', feishu: { mode: 'disabled' } }, feishu: { state: 'disabled', credential: 'none' } }
+  const app = server(({ op }) => op === 'configuration' ? snapshot : op === 'saveConfiguration' ? { revision: 'b'.repeat(64) } : undefined)
+  const panel = await render(slots().main); await click(en.settings, panel); await click(en['section.workers'], node('.as-settings-nav'))
+  const form = node('.as-config-view:not([hidden])', panel)
+  for (const [label, value] of [[en.capabilityTier, 'strong'], [en.costTier, 'low'], [en.speedTier, 'fast']] as const) {
+    await change(field<HTMLSelectElement>(label, form), value)
+  }
+  const group = (legend: string) => [...form.querySelectorAll('fieldset')].find(el => el.querySelector(':scope > legend')?.textContent === legend)!
+  await click(field<HTMLInputElement>('advisor', group(en.allowedRoles))); await click(field<HTMLInputElement>('reasoning', group(en.taskProfiles)))
+  await change(field<HTMLSelectElement>(en.workerDefault, group(t('workerRole', { role: 'reasoning' }))), 'main')
+  for (const label of [en.advisorModel, en.guardModel]) {
+    await change(field<HTMLSelectElement>(en.provider, group(label)), 'p1'); await change(field<HTMLSelectElement>(en.model, group(label)), 'm1')
+  }
+  await click(en.applyConfig); await click(en.applyConfigConfirm, node('dialog'))
+  expect(app.requests.find(r => r.op === 'saveConfiguration')?.input).toMatchObject({ routingVersion: 2, config: {
+    advisorModel: { provider: 'p1', model: 'm1' }, guardModel: { provider: 'p1', model: 'm1' }, workerModelDefaults: { reasoning: 'main' },
+    workerModelRoutes: [{ id: 'main', capabilityTier: 'strong', costTier: 'low', speedTier: 'fast', allowedRoles: ['worker', 'advisor'], taskProfiles: ['reasoning'] }],
+  } })
+})
+
+it('shows model and stop-loss evidence with a read-only Advisor source link', async () => {
+  const entry = { consultationId: 'consult-1', taskId: 'task-block', conversationId: 'assistant', projectId: null,
+    requesterRole: 'assistant', requesterSessionId: 'frontend', advisorSessionId: 'expert', model: { provider: 'p', model: 'expert' },
+    question: 'What changed?', adviceText: 'Review the failed parser check.', createdAt: at }
+  const task: StudioTaskSummary = { taskId: entry.taskId, projectId: null, projectName: null, conversationId: 'assistant', sourceSessionId: null,
+    workerSessionId: null, sourceMessageId: null, requesterBotId: null, assigneeBotId: null, workspacePath: '/studio-work', permission: 'read-only',
+    authorizationVersion: 3, status: 'blocked', title: 'Parser investigation', requestText: 'Check parser', resultSummary: null, checkResult: null,
+    artifacts: [], externalJob: null, createdAt: at, updatedAt: at, model: { provider: 'p', model: 'worker' }, routeId: 'cheap-edit', failureStreak: 2,
+    blockedReason: { obstacle: 'Parser check failed', attemptedPaths: ['#1: parser', '#2: parser'], resumeConditions: 'Supply an updated input.' } }
+  const app = server(({ op }) => op === 'tasks' ? { items: [task] } : op === 'task' ? { ...task, consultations: { items: [entry] } }
+    : op === 'record' ? { record: { ...record, id: 'expert', role: 'advisor' }, events: [] } : undefined)
+  const panel = await render(slots().main)
+  await click(en.tasks, panel); await click(node<HTMLButtonElement>('.as-task-row', panel))
+  const detail = node('.as-task-detail', panel)
+  for (const text of ['cheap-edit', 'p / worker', en.failureStreak, 'Parser check failed', '#1: parser', '#2: parser', 'Supply an updated input.', 'What changed?']) {
+    expect(detail.textContent).toContain(text)
+  }
+  await click(node('summary', detail)); expect(detail.textContent).toContain(entry.adviceText)
+  await click(en.source, node('details', detail))
+  expect(app.requests.at(-1)).toMatchObject({ op: 'record', input: { sessionId: 'expert' } })
+  expect(panel.querySelector('textarea')).toBeNull()
+})
+
 it('renders task owners and executors and merges each selected historical task poll into page two', async () => {
   vi.useFakeTimers()
   vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)

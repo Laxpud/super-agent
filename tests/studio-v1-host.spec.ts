@@ -328,6 +328,55 @@ describe('Studio V1 Worker models', () => {
   })
 })
 
+describe('Stage A model policy and configuration', () => {
+  it('selects a capable profile match, then the lowest cost, then the fastest route; explicit selections must permit Workers', async () => {
+    const ctx = { llm: modelCatalog() } as unknown as Context
+    const routes = Config({ stateDir: '/state', workerModelRoutes: [
+      { id: 'advisor', ...deep, allowedRoles: ['advisor'], capabilityTier: 'strong', costTier: 'low' },
+      { id: 'weak', ...model, capabilityTier: 'basic', costTier: 'low', speedTier: 'fast' },
+      { id: 'expensive', ...deep, capabilityTier: 'strong', costTier: 'high', speedTier: 'fast', taskProfiles: ['edit'] },
+      { id: 'slow', ...deep, capabilityTier: 'standard', costTier: 'low', speedTier: 'slow', taskProfiles: ['edit'] },
+      { id: 'winner', ...model, capabilityTier: 'standard', costTier: 'low', speedTier: 'medium', taskProfiles: ['edit'] },
+      { id: 'reader', ...model, taskProfiles: ['read'], capabilityTier: 'strong', costTier: 'low', speedTier: 'fast' },
+      { id: 'missing', ...deep, reasoningEffort: 'unadvertised', allowedRoles: ['worker'] },
+    ] }).workerModelRoutes
+    const policy = new WorkerModelPolicy(ctx, routes, { leader: 'weak', reasoning: 'expensive' })
+    const input = { task: { permission: 'workspace-write' as const, projectId: null, workspacePath: '/repo' }, fallback: deep }
+    expect(policy.selectWorkerRoute('leader', input)).toEqual({ routeId: 'winner', model })
+    expect(policy.selectWorkerRoute('leader', { ...input, taskProfile: 'read' }).routeId).toBe('reader')
+    expect(policy.selectWorkerRoute('leader', { ...input, minCapability: 'strong' }).routeId).toBe('expensive')
+    expect(policy.selectWorkerRoute('leader', { ...input, routeId: 'slow' })).toEqual({ routeId: 'slow', model: deep })
+    expect(() => policy.selectWorkerRoute('leader', { ...input, routeId: 'advisor' })).toThrow('worker role')
+    expect(() => policy.selectWorkerRoute('leader', { ...input, routeId: 'invented' })).toThrow('does not exist')
+    expect(policy.advisorRoute()).toEqual(deep)
+    expect(policy.selectWorkerRoute('leader', { ...input, fallback: () => { throw new Error('No host default') } }).routeId).toBe('winner')
+    await expect(policy.pin(policy.selectWorkerRoute('leader', { ...input, routeId: 'missing' }).model, signal)).rejects.toMatchObject({ code: 'MODEL_UNAVAILABLE' })
+    const generic = new WorkerModelPolicy(ctx, [...routes, { id: 'generic', ...model, capabilityTier: 'standard', costTier: 'low', speedTier: 'fast' }], {})
+    expect(generic.selectWorkerRoute('assistant', input).routeId).toBe('generic')
+    const fallback = new WorkerModelPolicy(ctx, [{ id: 'insufficient', ...model, capabilityTier: 'basic' },
+      { id: 'profile-default', ...deep }, { id: 'role-default', ...model }], { reasoning: 'profile-default', assistant: 'role-default' })
+    expect(fallback.selectWorkerRoute('assistant', { ...input, minCapability: 'strong' }).routeId).toBe('profile-default')
+    expect(fallback.selectWorkerRoute('assistant', input).routeId).toBe('role-default')
+    expect(new WorkerModelPolicy(ctx, [{ id: 'only', ...model }], {}).selectWorkerRoute('assistant', input)).toEqual({ routeId: null, model: deep })
+  })
+
+  it('saves all optional route and role fields, rejects unadvertised experts, and preserves slots omitted from an old draft', async () => {
+    expect(Config({ stateDir: '/old' })).toMatchObject({ advisorModel: null, guardModel: null })
+    const route = { id: 'main', ...model, capabilityTier: 'standard', costTier: 'medium', speedTier: 'fast', allowedRoles: ['worker','advisor'], taskProfiles: ['edit'] }
+    const f = configurationFixture({ stateDir: '/state', advisorModel: deep, workerModelRoutes: [route] })
+    const { config } = await f.read()
+    expect(config.workerModelRoutes).toEqual([route])
+    expect(config.advisorModel).toEqual(deep)
+    await expect(f.save({ ...config, advisorModel: { ...deep, model: 'missing' } })).rejects.toMatchObject({ code: 'MODEL_UNAVAILABLE' })
+    await expect(f.save({ ...config, guardModel: { ...deep, reasoningEffort: 'missing' } })).rejects.toMatchObject({ code: 'MODEL_UNAVAILABLE' })
+    const { advisorModel: _prior, ...legacyDraft } = config
+    await f.save({ ...legacyDraft, workerModelRoutes: [{ id: route.id, ...model }], workerModelDefaults: { read: 'main', edit: 'main', reasoning: 'main' }, guardModel: model })
+    expect(f.entry.options.config).toMatchObject({ advisorModel: deep, guardModel: model, workerModelRoutes: [route], workerModelDefaults: { reasoning: 'main' } })
+    expect(configurationChange.safeParse({ revision: '0'.repeat(64), allowReload: true, config: { ...config,
+      workerModelRoutes: [{ ...route, allowedRoles: ['leader'] }] } }).success).toBe(false)
+  })
+})
+
 it('keeps an unbound Worker read-only and denies local tools even with a workspace-write default setting', async () => {
   const dir = mkdtempSync(join(realpathSync(tmpdir()), 'studio-v1-guard-'))
   const effects: Array<() => void | Promise<void>> = []

@@ -1,6 +1,6 @@
 /** 任务账本以对话和生命周期筛选；宿主收据与原请求和交付正文分开展示。 */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ASSISTANT_CONVERSATION, isStudioTaskActive, type StudioCheckResult, type StudioPage, type StudioTaskScope, type StudioTaskSummary } from '../studio/protocol.ts'
+import { ASSISTANT_CONVERSATION, isStudioTaskActive, type StudioCheckResult, type StudioConsultation, type StudioPage, type StudioTaskScope, type StudioTaskSummary } from '../studio/protocol.ts'
 import { StudioApiError } from './api.ts'
 import { snippet } from './drafts.ts'
 import { createQuery, nextPage, useQuery, type StudioQuery } from './query.ts'
@@ -69,6 +69,28 @@ function CheckReceipt({ value }: { value: StudioTaskSummary['checkResult'] }) {
   </section>
 }
 
+function ConsultationList({ entries }: { entries: StudioConsultation[] }) {
+  const { t, open } = useStudio()
+  return <>{entries.map(item => <details key={item.consultationId} className="as-artifact"><summary>{item.question}</summary>
+    <p className="as-message-text">{item.adviceText}</p><div className="as-meta"><Time value={item.createdAt} />
+      <span>{t(`role.${item.requesterRole}`)} · {item.model.provider} / {item.model.model} {item.model.reasoningEffort}</span>
+      <Button onClick={() => open({ kind: 'record', sessionId: item.advisorSessionId })}>{t('source')}</Button></div>
+  </details>)}</>
+}
+
+function ConsultationPage({ conversationId, taskId, before }: { conversationId: string; taskId?: string; before?: number }) {
+  const { call, t } = useStudio()
+  const query = useMemo(() => createQuery(signal => call('consultations', { conversationId, taskId, before }, signal)), [call, conversationId, taskId, before])
+  const result = useQuery(query)
+  return <><QueryStatus query={result} reload={query.reload} />{result.data && <><ConsultationList entries={result.data.items} />
+    {!result.data.items.length && <p className="as-muted">{t('noConsultations')}</p>}
+    {result.data.next && <MoreConsultations conversationId={conversationId} taskId={taskId} before={result.data.next} />}</>}</>
+}
+function MoreConsultations(props: { conversationId: string; taskId?: string; before?: number }) {
+  const { t } = useStudio(), [expanded, setExpanded] = useState(false)
+  return expanded ? <ConsultationPage {...props} /> : <Button onClick={() => setExpanded(true)}>{t(props.before ? 'olderItems' : 'consultations')}</Button>
+}
+
 function TaskDetail({ taskId, close, updated, stopped, refresh }: {
   taskId: string; close: () => void; updated: (task: StudioTaskSummary) => void; stopped: (task: StudioTaskSummary) => void; refresh: () => void
 }) {
@@ -114,6 +136,8 @@ function TaskDetail({ taskId, close, updated, stopped, refresh }: {
         <div><dt>{t('projectWorkspace')}</dt><dd><code>{task.workspacePath ?? t('noWorkspace')}</code></dd></div>
         <div><dt>{t('taskPermission')}</dt><dd>{t(`permission.${task.permission}`)} <code>{task.permission}</code></dd></div>
         <div><dt>{t('authorizationVersion')}</dt><dd>{task.authorizationVersion}</dd></div>
+        {task.model && <div><dt>{t('taskRoute')}</dt><dd>{task.routeId ?? t('useDefault')} · <code>{task.model.provider} / {task.model.model} {task.model.reasoningEffort}</code></dd></div>}
+        {!!task.failureStreak && <div><dt>{t('failureStreak')}</dt><dd>{task.failureStreak}</dd></div>}
         <div><dt>{t('taskState')}</dt><dd><TaskStatus status={task.status} /></dd></div>
         <div><dt>{t('updatedAt')}</dt><dd><Time value={task.updatedAt} /></dd></div>
       </dl>
@@ -123,7 +147,12 @@ function TaskDetail({ taskId, close, updated, stopped, refresh }: {
         {(task.status === 'waiting_approval' || task.status === 'blocked') && <Button onClick={() => open({ kind: 'pending' })}>{t('pending')}</Button>}
       </div>
       <section className="as-fields as-task-section"><h4>{t('originalRequest')}</h4><p className="as-message-text">{task.requestText}</p></section>
+      {task.blockedReason && <section className="as-warning"><h4>{t('taskStatus.blocked')}</h4><p>{task.blockedReason.obstacle}</p>
+        <strong>{t('attemptedPaths')}</strong><ul>{task.blockedReason.attemptedPaths.map((path, i) => <li key={i}>{path}</li>)}</ul>
+        <strong>{t('resumeConditions')}</strong><p>{task.blockedReason.resumeConditions}</p></section>}
       <CheckReceipt value={task.checkResult} />
+      {task.consultations && <section className="as-fields as-task-section"><h4>{t('consultations')}</h4><ConsultationList entries={task.consultations.items} />
+        {task.consultations.next && <MoreConsultations conversationId={task.conversationId} taskId={taskId} before={task.consultations.next} />}</section>}
       <section className="as-fields as-task-section"><h4>{t('resultSummary')}</h4>
         <p className={task.resultSummary ? 'as-message-text' : 'as-muted'}>{task.resultSummary ?? t('noTaskResult')}</p>
       </section>
@@ -198,6 +227,7 @@ export function Tasks({ view }: { view: TasksView }) {
         </select>
       </label>
     </div>
+    {conversationId && <section className="as-fields"><MoreConsultations key={conversationId} conversationId={conversationId} /></section>}
     <div className="as-tasks-layout" data-selected={!!view.taskId || undefined}>
       <div ref={list} className="as-task-list"><TaskPage view={view} load={load} pages={pages} refreshed={refreshed} /></div>
       {view.taskId && <TaskDetail key={view.taskId} taskId={view.taskId} refresh={refresh} updated={updated} stopped={stopped}

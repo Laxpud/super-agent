@@ -27,6 +27,10 @@ export function validateStudioCopy(db: DatabaseSync): void {
   const version = db.prepare('PRAGMA user_version').get()?.user_version
   if (version !== CURRENT_STUDIO_VERSION) throw new Error(`Unsupported Studio database copy user_version: ${String(version)}`)
   validateForeignKeys(db, V2_TABLES, 'Studio database copy')
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'studio_schema_extension'").get()
+    && db.prepare("SELECT 1 FROM studio_schema_extension WHERE name = 'stage-a-1'").get()) {
+    validateForeignKeys(db, ['studio_task_retry', 'studio_advisor_consultation'], 'Studio database copy')
+  }
 }
 
 /** 拒绝缺失或被替换为非普通文件的主库和 SQLite 旁文件；校验不依赖 DSH 宿主服务。 */

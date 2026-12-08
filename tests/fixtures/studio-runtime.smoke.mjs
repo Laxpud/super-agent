@@ -41,6 +41,7 @@ const taskRequest = 'Write one sentence using the name Alpine and two details: b
 const taskResult = 'Alpine saw the blue door and took the late bus.'
 const readRequest = 'Read the exact saved result from the offline Worker task.'
 let knownTaskId
+const advice = '结论：使用有界检查。备选方案：人工复核。风险点：证据不足。建议下一步：核对收据。'
 const calls = []
 const workspacePlans = new Map()
 const workspaceReadbacks = new Map()
@@ -119,7 +120,8 @@ try {
     ...disabled.map(id => ({ id, disabled: true })),
     { id: 'web-runtime', config: { openBrowser: false, printUrl: false, surfaceContext: false } },
     { id: 'agent-default-model', config: { provider, model } },
-    { id: 'agent-studio-managed-worker', disabled: false, config: { stateDir: join(fixture, 'studio'), studioCwd: workspace } },
+    { id: 'agent-studio-managed-worker', disabled: false, config: { stateDir: join(fixture, 'studio'), studioCwd: workspace,
+      advisorModel: { provider, model, reasoningEffort: high }, workerModelRoutes: [{ id: 'smoke-worker', provider, model: assistantModel, reasoningEffort: low }] } },
     ...['agent-studio-managed-worker-preset', 'agent-studio-assistant-preset', 'agent-studio-leader-preset']
       .map(id => ({ id, disabled: false })),
   ]))
@@ -183,7 +185,14 @@ try {
         contentText(message).some(text => phase3Plans.has(text)))
       const phase3 = phase3Input && phase3Plans.get(contentText(phase3Input)[0])
       let block
-      if (phase3) {
+      if (system.includes('independent read-only Advisor')) {
+        assert.deepEqual(tools, [])
+        assert.deepEqual([options.model, options.reasoningEffort], [model, high])
+        const input = JSON.parse(texts.find(text => text.startsWith('{"question"')))
+        assert.equal(input.question, 'Review these smoke findings?')
+        if (input.files) assert.equal(input.files[0].excerpt.trim(), 'after')
+        block = textBlock(advice)
+      } else if (phase3 && !(localPlan && localPlan.id.startsWith('loss-'))) {
         const role = phase3Input.source?.kind === 'agent-studio' ? 'worker' : options.model === leaderModel ? 'leader' : 'assistant'
         const steps = phase3[role] ?? []
         const stem = `offline-phase3-${phase3.id}-${role}-`
@@ -480,14 +489,14 @@ try {
   const pendingFor = (messageId, match) => until('local task confirmation', async () => (await post('pending', {})).items
     .find(item => item.state === 'pending' && item.messageId === messageId && match(item)))
   const canonicalTask = (room, request) => (post('tasks', { conversationId: room })).then(page => page.items.find(item => item.requestText === request))
-  const allowWrite = async (room, request, input, path) => {
+  const allowWrite = async (room, request, input, path, previousWorker = null) => {
     const pending = await pendingFor(input.id, item => item.options.includes('允许本任务写入'))
     assert.ok(pending.detail.includes(path) && pending.detail.includes(request))
     // 阶段 3 先登记待批准任务；项目绑定仍不是执行授权。
     const waiting = await canonicalTask(room, request)
     assert.equal(waiting?.taskId, pending.taskId)
     assert.equal(waiting?.status, 'waiting_approval')
-    assert.equal(waiting?.workerSessionId ?? null, null, 'Project binding must not start a Worker before owner confirmation')
+    assert.equal(waiting?.workerSessionId ?? null, previousWorker, 'Project binding must not start a Worker before owner confirmation')
     assert.equal((await post('answer', { id: pending.id, value: '允许本任务写入' })).answeredBy, 'gui')
   }
 
@@ -804,6 +813,46 @@ else console.log('fixture assertion passed')
   assert.equal(bounded.projectPreferences[0]?.key, 'phase3-latest')
   assert.ok(bounded.projectPreferences[0].text.isWellFormed())
   process.stdout.write('OK HTTP lifecycle, reopen, new Leader scoped archive/preferences, and bounded reference context without authorization\n')
+
+  // 真实工具目录、独立 Advisor 和 SQLite 收据必须一致，不以工具的展示文本代替来源校验。
+  for (const [room, taskId, files] of [[conversationId, knownTaskId, undefined], [project.id, modified.taskId, ['notes.txt']]]) {
+    const request = `Offline consult: ${room}`
+    const role = room === conversationId ? 'assistant' : 'leader'
+    phase3Plans.set(request, { id: `advisor-${room}`, [role]: [['studio_consult_advisor', { question: 'Review these smoke findings?', taskId,
+      contextSummary: 'Evaluate the completed task.', workspaceFiles: files }]], result: { [role]: 'Review complete.' } })
+    await completed((await invoke(`smoke-advisor-${room}`, request, room)).id, room)
+    const records = await post('consultations', { conversationId: room, taskId })
+    const entry = records.items[0]
+    assert.equal(entry?.adviceText, advice)
+    assert.equal(entry.requesterRole, room === conversationId ? 'assistant' : 'leader')
+    assert.deepEqual((await post('task', { taskId })).consultations, records)
+    assert.equal((await post('record', { sessionId: entry.advisorSessionId })).record.role, 'advisor')
+    assert.ok(!ctx.agents.get(entry.advisorSessionId))
+  }
+  process.stdout.write('OK Assistant and active Leader invoke dedicated zero-tool Advisor; bounded excerpts and read-only source records through HTTP\n')
+  const loss = 'Run the deliberately failing fixture check and preserve progress in this project.'
+  plan(loss, { id: 'loss', frontend: [['studio_delegate_task', { permission: 'workspace-write', routeId: 'smoke-worker' }]],
+    worker: [['bash', { command: 'npm test', workdir: projectPath, description: 'Check the offline fixture' }]], result: 'Recorded the failure.' })
+  let previousWorker = null
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    // 每个新的所有者输入都有新的接收 ID；不能重放已完成的 HTTP 请求或旧写权限。
+    workspacePlans.get(loss).id = `loss-${attempt}`
+    const input = await invoke(`smoke-loss-${attempt}`, loss, project.id)
+    await allowWrite(project.id, loss, input, projectPath, previousWorker)
+    await completed(input.id, project.id)
+    const task = await findTask(project.id, loss, attempt === 1 ? 'delivered' : 'blocked')
+    assert.notEqual(task.workerSessionId, previousWorker)
+    previousWorker = task.workerSessionId
+    assert.equal(task.failureStreak, attempt)
+    assert.deepEqual([task.routeId, task.model], ['smoke-worker', { provider, model: assistantModel, reasoningEffort: low }])
+    if (attempt === 2) {
+      await until('owner notified of stop-loss', async () => (await post('timeline', { conversationId: project.id })).items
+        .some(message => message.text.includes(task.blockedReason.resumeConditions)))
+      assert.equal(task.blockedReason.attemptedPaths.length, 2)
+      assert.ok(task.blockedReason.resumeConditions)
+    }
+  }
+  process.stdout.write('OK explicit Leader route persisted; repeated failed check blocks with receipts and resume conditions\n')
 
   // 用真实的 Host 事件分发和浏览器鉴权贯穿一轮；保持 reasoning 打开，证明不是轮末才得到进度。
   const eventsUrl = `${origin}/agent-studio/events`, eventsStop = new AbortController()

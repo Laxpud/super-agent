@@ -5,6 +5,10 @@ import { configurationEn, configurationZh } from './settings-locales.ts'
 export const NS = 'agentStudio'
 export const en = {
   ...configurationEn,
+  capabilityTier: 'Required capability tier', costTier: 'Cost tier', speedTier: 'Speed tier', allowedRoles: 'Permitted roles', taskProfiles: 'Task profiles',
+  notSpecified: 'Not specified', advisorModel: 'Advisor model', guardModel: 'Guard model (reserved)', taskRoute: 'Execution route',
+  failureStreak: 'Consecutive failures', resumeConditions: 'To resume', attemptedPaths: 'Failed attempts', consultations: 'Advisor consultations', noConsultations: 'No consultations recorded.',
+  routingHint: 'Choose a Worker route by capability, then cost and speed. Configure independent Advisor and Guard models under Workers.',
   'work.queued': 'Accepted, waiting to start…', 'work.thinking': 'Thinking and working…', 'work.responding': 'Responding…',
   reactionDegraded: 'Messages still sync normally. Enable im:message.reaction:write_only to show processing reactions in Feishu.',
   'updateHealth.ready': 'Ready', 'updateHealth.draining': 'Finishing in-flight work', 'updateHealth.starting': 'Starting', 'updateHealth.unhealthy': 'Not ready',
@@ -160,6 +164,10 @@ export const en = {
 
 export const zh: Record<keyof typeof en, string> = {
   ...configurationZh,
+  capabilityTier: '能力档位', costTier: '费用档位', speedTier: '速度档位', allowedRoles: '允许角色', taskProfiles: '适用任务',
+  notSpecified: '未指定', advisorModel: 'Advisor 模型', guardModel: 'Guard 模型（预留）', taskRoute: '实际执行路由',
+  failureStreak: '连续失败次数', resumeConditions: '恢复条件', attemptedPaths: '已尝试路径', consultations: 'Advisor 咨询', noConsultations: '暂无咨询记录。',
+  routingHint: 'Worker 按能力达标、费用、速度依次选路。在 Worker 派工设置中可配置独立 Advisor 与 Guard 模型。',
   'work.queued': '已受理，等待处理…', 'work.thinking': '正在思考与处理…', 'work.responding': '正在回复…',
   reactionDegraded: '消息收发不受影响。可开通 im:message.reaction:write_only 权限以启用飞书处理中表情反馈。',
   'updateHealth.ready': '已就绪', 'updateHealth.draining': '正在等待在途工作结束', 'updateHealth.starting': '正在启动', 'updateHealth.unhealthy': '未就绪',

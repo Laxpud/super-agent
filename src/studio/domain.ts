@@ -1,7 +1,7 @@
 /** 只读投影不授予 Bot、会话或任务执行权限。 */
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { z } from 'zod'
-import { ASSISTANT_CONVERSATION, isStudioInternalSession, STUDIO_ACTIVE_TASK_STATUSES, STUDIO_PAGE_SIZE, STUDIO_TEXT_LIMIT, type StudioArtifact, type StudioCheckResult, type StudioPage,
+import { ASSISTANT_CONVERSATION, isStudioInternalSession, STUDIO_ACTIVE_TASK_STATUSES, STUDIO_PAGE_SIZE, STUDIO_TEXT_LIMIT, type StudioArtifact, type StudioConsultation, type StudioCheckResult, type StudioPage,
   type StudioPending, type StudioProjectSummary, type StudioRecordRole, type StudioSessionRecord, type StudioTaskScope, type StudioTaskStatus, type StudioTaskSummary } from './protocol.ts'
 
 const at = (value: unknown) => typeof value === 'string' ? Date.parse(value) || 0 : 0
@@ -75,7 +75,7 @@ export function studioRecords(db: DatabaseSync, query?: string, before?: number)
     AND (?2 IS NULL OR rowid < ?2) ORDER BY rowid DESC LIMIT ${STUDIO_PAGE_SIZE + 1}`).all({ '1': term, '2': before ?? null }), sessionRow)
 }
 
-const TASK_SELECT = `SELECT t.rowid AS cursor, t.*, p.name AS project_name, e.session_id, e.result_event_seq FROM studio_task t
+const TASK_SELECT = `SELECT t.rowid AS cursor, t.*, p.name AS project_name, e.session_id, e.result_event_seq, e.route_id, e.model_json FROM studio_task t
   LEFT JOIN studio_project p ON p.project_id = t.project_id
   LEFT JOIN studio_task_execution e ON e.task_id = t.task_id AND e.execution_epoch = (
     SELECT max(last.execution_epoch) FROM studio_task_execution last WHERE last.task_id = t.task_id)`
@@ -83,6 +83,17 @@ const TASK_SELECT = `SELECT t.rowid AS cursor, t.*, p.name AS project_name, e.se
 function json(value: unknown, fallback: unknown): unknown {
   if (typeof value === 'string') try { return JSON.parse(value) as unknown } catch { /* 扩展数据不影响基础任务读取。 */ }
   return fallback
+}
+
+const savedModel = z.strictObject({ provider: z.string(), model: z.string(), reasoningEffort: z.string().exactOptional() })
+const blockedReason = z.strictObject({ obstacle: z.string(), attemptedPaths: z.array(z.string()), resumeConditions: z.string() })
+export function studioConsultations(db: DatabaseSync, room: string, taskId?: string, before?: number): StudioPage<StudioConsultation> {
+  return page(db.prepare(`SELECT rowid AS cursor, * FROM studio_advisor_consultation WHERE conversation_id = ? AND (? IS NULL OR task_id = ?)
+    AND (? IS NULL OR rowid < ?) ORDER BY rowid DESC LIMIT ${STUDIO_PAGE_SIZE + 1}`).all(room, taskId ?? null, taskId ?? null, before ?? null, before ?? null),
+  row => ({ consultationId: String(row.consultation_id), conversationId: room, projectId: nullable(row.project_id), taskId: nullable(row.task_id),
+    requesterRole: row.requester_role as StudioConsultation['requesterRole'], requesterSessionId: String(row.requester_session_id),
+    advisorSessionId: String(row.advisor_session_id), model: savedModel.parse(json(row.model_json, null)), question: String(row.question),
+    adviceText: String(row.advice_text), createdAt: Number(row.created_at) }))
 }
 
 const checkSchema = z.object({ version: z.literal(1),
@@ -130,7 +141,10 @@ export function studioDeliverySummary(task: Pick<StudioTaskSummary, 'workspacePa
 export function studioTaskText(task: StudioTaskSummary): string {
   const detail = task.resultSummary ?? (typeof task.checkResult === 'object' && task.checkResult
     ? studioDeliverySummary(task, task.checkResult) : task.checkResult)
-  return `${task.taskId}: ${task.status}${detail ? `\n\n${detail}` : ''}`
+  const stop = task.blockedReason
+  const attempts = task.failureStreak ? `\n连续失败：${task.failureStreak}` : ''
+  const block = stop ? `\n障碍：${stop.obstacle}\n${stop.attemptedPaths.join('\n')}\n恢复条件：${stop.resumeConditions}` : ''
+  return `${task.taskId}: ${task.status}${attempts}${block}${detail ? `\n\n${detail}` : ''}`
 }
 
 function taskRow(row: Row): StudioTaskSummary {
@@ -145,6 +159,8 @@ function taskRow(row: Row): StudioTaskSummary {
   }) : []
   return { taskId: String(row.task_id), projectId: nullable(row.project_id), projectName: nullable(row.project_name),
     conversationId: nullable(row.project_id) ?? ASSISTANT_CONVERSATION, sourceSessionId: nullable(row.source_session_id),
+    routeId: nullable(row.route_id), model: savedModel.safeParse(json(row.model_json, null)).data ?? null,
+    blockedReason: blockedReason.safeParse(json(row.blocked_reason, null)).data ?? null, failureStreak: Number(row.failure_streak ?? 0),
     workerSessionId: nullable(row.session_id), sourceMessageId: nullable(row.source_message_id),
     requesterBotId: nullable(row.requester_bot_id), assigneeBotId: nullable(row.assignee_bot_id), workspacePath: nullable(row.workspace_path),
     permission: row.permission as StudioTaskSummary['permission'], authorizationVersion: Number(row.authorization_version),
@@ -191,7 +207,7 @@ export function studioBlockingItems(db: DatabaseSync): StudioPending[] {
   return db.prepare("SELECT * FROM studio_task WHERE status = 'blocked' ORDER BY rowid DESC").all().map(row => ({
     id: `${BLOCK_PREFIX}${String(row.task_id)}:${String(row.authorization_version)}`, kind: 'blocked', taskId: String(row.task_id),
     conversationId: nullable(row.project_id) ?? ASSISTANT_CONVERSATION, requester: 'Agent Studio', title: String(row.title || 'Studio task is blocked'),
-    detail: nullable(row.check_result) ?? 'Confirm the blocking condition has been resolved. Clearing does not rerun the task.',
+    detail: blockedReason.safeParse(json(row.blocked_reason, null)).success ? studioTaskText(taskRow(row)) : nullable(row.check_result) ?? 'Confirm the blocking condition has been resolved. Clearing does not rerun the task.',
     options: [], acceptsText: true, mobile: 'unsupported', state: 'pending', createdAt: at(row.updated_at),
   }))
 }

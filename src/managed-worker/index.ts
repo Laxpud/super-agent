@@ -5,7 +5,7 @@ import { isAbsolute, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { isLoopbackHost } from '@deepseek-ai/dsh-host-webserver'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import type { ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import s from '@deepseek-ai/schemastery'
 import { currentPresetId } from '../infra/preset-names.ts'
@@ -21,7 +21,7 @@ import { StudioFeishuConversation } from '../studio/feishu.ts'
 import { StudioFeishuSetup } from '../studio/feishu-setup.ts'
 import { registerStudioHttp } from '../studio/http.ts'
 import { StudioError } from '../studio/pending.ts'
-import { FORWARD_PROJECT, isStudioInternalSession, LIST_PROJECTS, PREPARE_SELF_UPDATE, PROPOSE_PROJECT, WORKER_DELEGATE, WORKER_READ, type FeishuState,
+import { CONSULT_ADVISOR, FORWARD_PROJECT, isStudioInternalSession, LIST_PROJECTS, PREPARE_SELF_UPDATE, PROPOSE_PROJECT, WORKER_DELEGATE, WORKER_READ, type FeishuState,
   type StudioModel, type StudioRole, type StudioWorkerPermission } from '../studio/protocol.ts'
 import { StudioService } from '../studio/service.ts'
 import { StudioCredentials } from '../studio/settings-credentials.ts'
@@ -46,6 +46,8 @@ export interface StudioHostConfig {
   studioCwd: string
   assistantModel?: StudioModel
   leaderModel?: StudioModel
+  advisorModel?: StudioModel | null
+  guardModel?: StudioModel | null
   workerModelRoutes: WorkerModelRouteConfig[]
   workerModelDefaults: WorkerModelDefaultsConfig
   defaultWorkerPermission: StudioWorkerPermission
@@ -61,6 +63,8 @@ const hostFields = s.object({
   studioCwd: s.string().description('Absolute Studio working directory; defaults to the Host working directory.'),
   assistantModel: s.union([s.const(null), roleModel]),
   leaderModel: s.union([s.const(null), roleModel]),
+  advisorModel: s.union([s.const(null), roleModel]),
+  guardModel: s.union([s.const(null), roleModel]),
   workerModelRoutes: s.union([s.const(null), s.array(WorkerModelRouteConfig).max(64)]),
   workerModelDefaults: s.union([s.const(null), WorkerModelDefaultsConfig]),
   defaultWorkerPermission: s.union(['read-only' as const, 'workspace-write' as const]).default('read-only')
@@ -94,6 +98,7 @@ export const Config: s<Record<string, unknown>, StudioHostConfig> = s.transform(
   } : undefined
   return {
     stateDir: value.stateDir, studioCwd, defaultWorkerPermission: value.defaultWorkerPermission ?? 'read-only',
+    advisorModel: value.advisorModel ?? null, guardModel: value.guardModel ?? null,
     ...migrateWorkerModels(value.workerModelRoutes ?? undefined, value.workerModelDefaults ?? undefined, value.textWorkerRoutes ?? undefined, value.textWorkerDefaults ?? undefined),
     ...(value.assistantModel ? { assistantModel: value.assistantModel } : {}),
     ...(value.leaderModel ? { leaderModel: value.leaderModel } : {}),
@@ -106,10 +111,10 @@ export const Config: s<Record<string, unknown>, StudioHostConfig> = s.transform(
 
 interface CommandInput { agent: Agent; commandId: string; rawInput: string; signal: AbortSignal }
 interface CommandResult { kind: 'success' | 'error'; text: string }
-interface StudioScope { role: StudioRole; selfUpdate: boolean; dispose(): void }
+interface StudioScope { role: StudioRole; selfUpdate: boolean; consult: boolean; dispose(): void }
 const presets: Record<StudioRole, string> = { assistant: ASSISTANT_PRESET, leader: LEADER_PRESET, worker: WORKER_PRESET }
 const roleForPreset = (preset: string | null) => (Object.keys(presets) as StudioRole[]).find(role => presets[role] === preset)
-const studioTools = new Set([WORKER_DELEGATE, WORKER_READ, LIST_PROJECTS, PREPARE_SELF_UPDATE, PROPOSE_PROJECT, FORWARD_PROJECT, STUDIO_LIST_DIRECTORY])
+const studioTools = new Set([CONSULT_ADVISOR, WORKER_DELEGATE, WORKER_READ, LIST_PROJECTS, PREPARE_SELF_UPDATE, PROPOSE_PROJECT, FORWARD_PROJECT, STUDIO_LIST_DIRECTORY])
 const denied = 'Studio tool denied: INVALID_EXECUTION'
 const revokedWorker = { code: 'STUDIO_EXECUTION_INACTIVE', reason: 'Studio tool denied (STUDIO_EXECUTION_INACTIVE): Worker authorization was revoked.',
   needsOwnerDecision: false } as const
@@ -272,7 +277,7 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
   })
   studio = service
   const sessions = service.sessions
-  const assistant = new StudioAssistant(ctx, store, sessions, models, ready, cwd, config.selfUpdate?.repoPath)
+  const assistant = new StudioAssistant(ctx, store, sessions, models, ready, cwd, config.selfUpdate?.repoPath, config.advisorModel)
   const intake = new StudioProjectIntake(store, sessions)
   const projects = new StudioProjectControl(store, sessions, ready)
   if (binding && feishuSdk) channel = new StudioFeishuConversation(feishuSdk, binding, service.feishu, channelReady,
@@ -307,7 +312,8 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
     const prior = scopes.get(agent)
     if (!role || record?.readonlyLegacy || (record && record.role !== role)) return
     const selfUpdate = assistant.canPresentSelfUpdate(agent, role)
-    if (prior?.role === role && prior.selfUpdate === selfUpdate) return
+    const consult = role === 'assistant' || role === 'leader' && !!store.projects.currentLeader(agent.id)
+    if (prior?.role === role && prior.selfUpdate === selfUpdate && prior.consult === consult) return
     prior?.dispose()
     scopes.delete(agent)
     if (role !== 'worker') ctx.permissionPresets.set?.(agent.session, 'read-only')
@@ -319,8 +325,16 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
     try {
       dispose.push(assistant.install(agent, role))
       if (role === 'assistant') dispose.push(intake.install(agent))
-      scopes.set(agent, { role, selfUpdate, dispose() { for (const cleanup of dispose.reverse()) cleanup() } })
+      scopes.set(agent, { role, selfUpdate, consult, dispose() { for (const cleanup of dispose.reverse()) cleanup() } })
     } catch (error) { for (const cleanup of dispose.reverse()) cleanup(); throw error }
+  }
+
+  // 项目换任并不一定销毁旧 Session；绑定提交后同步移除旧 Leader 的咨询入口。
+  sessions.onLeaderChanged = (oldId, newId) => {
+    for (const id of new Set([oldId, newId])) {
+      const agent = id && ctx.agents.get(SessionId(id))
+      if (agent && available) configure(agent)
+    }
   }
 
   function workerRefusal(agent: Agent, exec: Readonly<ToolExecution>) {
@@ -359,12 +373,14 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
       const record = store.studioSession(agent.id)
       const role = record?.role === 'worker' ? 'worker' : scopes.get(agent)?.role ?? inferred(agent)
       if (!role && !record && !isStudioInternalSession(agent.id)) return studioTools.has(exec.name) ? denied : undefined
+      if (record?.role === 'advisor') return denied
       if (role === 'worker') {
         const refusal = workerRefusal(agent, exec)
         return refusal ? workerGuardResult(refusal) : undefined
       }
       if (!role || exec.parent !== undefined || !ready(agent, role) || !sessions.canAsk(agent)) return denied
-      if (exec.name === WORKER_READ || (role === 'assistant' && exec.name === LIST_PROJECTS)) return undefined
+      if (exec.name === CONSULT_ADVISOR || exec.name === WORKER_READ || (role === 'assistant' && exec.name === LIST_PROJECTS)) return undefined
+      if (exec.name === WORKER_DELEGATE && sessions.isRetryCall(agent, exec.arguments)) return undefined
       if (!sessions.isExistingTaskReply(agent) && (exec.name === WORKER_DELEGATE || (exec.name === PREPARE_SELF_UPDATE && assistant.canPresentSelfUpdate(agent, role)) || (role === 'assistant' && (exec.name === PROPOSE_PROJECT || exec.name === FORWARD_PROJECT)))) return undefined
       return denied
     } catch { return 'Studio tool denied: could not verify role or authorization' }
@@ -376,6 +392,7 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
   }
   toolEvents.on('tools/execute', async (exec, next) => {
     const { agent } = exec
+    if (agent && store.studioSession(agent.id)?.role === 'advisor') throw new StudioError('STUDIO_ADVISOR_READONLY', 'Advisor cannot execute tools.')
     if (exec.name === FORWARD_PROJECT && (!agent || exec.parent !== undefined || !ready(agent, 'assistant') || !sessions.canAsk(agent)
       || sessions.isExistingTaskReply(agent))) throw new StudioError('EXPECTED_EXACT_OWNER_REQUEST', 'Studio forwarding requires the exact current Assistant owner request.')
     if (agent && revokedExecutions.has(agent)) throw new StudioError(revokedWorker.code, revokedWorker.reason)
@@ -407,6 +424,13 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
     const { agent } = step
     const role = scopes.get(agent)?.role
     // 项目可能保留原 Session 却重新绑定工作区；每步解析工具之前核对该 Leader 的自更新资格。
+    if (store.studioSession(agent.id)?.role === 'advisor') {
+      if (!channelReady() || !current(agent)) return { kind: 'reject' }
+      const claimed = [...step.messages], decision = await next()
+      if (decision.kind !== 'enter') return decision
+      const messages = decision.messages.filter(message => (message.source.kind as string) !== 'runtime-context')
+      return channelReady() && current(agent) && assistant.advisor.admit(agent, claimed, messages, step.turn) ? { ...decision, messages } : { kind: 'reject' }
+    }
     if (role === 'leader') configure(agent)
     if (!role) {
       if (inferred(agent) || isStudioInternalSession(agent.id) || store.studioSession(agent.id)) return { kind: 'reject' }

@@ -1,6 +1,7 @@
 /** 浏览器只调用同源 Studio API；会话身份由宿主 Cookie 验证。 */
 import { STUDIO_API, STUDIO_HEADER, STUDIO_HEALTH, STUDIO_SELF_UPDATE_FAILURE_CODES, STUDIO_SELF_UPDATE_LOG_REFS, STUDIO_SELF_UPDATE_PHASES,
   STUDIO_TASK_STATUSES, type StudioHealthStatus, type StudioInput, type StudioOp, type StudioRecordRole, type StudioResult } from '../studio/protocol.ts'
+import { capabilities, costs, speeds, routeRoles, taskProfiles } from '../studio/settings-protocol.ts'
 import type { en, T } from './locales.ts'
 
 declare const __AGENT_STUDIO_BUILD_ID__: string | undefined
@@ -53,8 +54,12 @@ const health = (value: unknown): value is StudioHealthStatus => object(value) &&
   && boolean(value.ok) && boolean(value.ready) && choice(value.phase, ['ready', 'draining', 'starting']) && positiveWhole(value.pid)
   && object(value.sqlite) && whole(value.sqlite.version) && boolean(value.sqlite.ok) && feishuState(value.feishu) && boolean(value.configOk)
 const route = (value: unknown) => object(value) && text(value.id) && model(value)
-const defaults = (value: unknown) => object(value) && optional(value.assistant, text) && optional(value.leader, text)
+  && optional(value.capabilityTier, v => choice(v, capabilities)) && optional(value.costTier, v => choice(v, costs))
+  && optional(value.speedTier, v => choice(v, speeds)) && optional(value.allowedRoles, v => items(v, role => choice(role, routeRoles)))
+  && optional(value.taskProfiles, v => items(v, profile => choice(profile, taskProfiles)))
+const defaults = (value: unknown) => object(value) && optional(value.assistant, text) && optional(value.leader, text) && taskProfiles.every(key => optional(value[key], text))
 const configuration = (value: unknown) => object(value) && text(value.stateDir) && text(value.studioCwd) && feishu(value.feishu)
+  && optional(value.advisorModel, nullableModel) && optional(value.guardModel, nullableModel)
   && nullableModel(value.assistantModel) && nullableModel(value.leaderModel) && items(value.workerModelRoutes, route)
   && defaults(value.workerModelDefaults) && permission(value.defaultWorkerPermission)
 const roles = ['assistant', 'leader', 'worker', 'document-worker', 'draft-worker', 'study-worker', 'advisor', 'subagent', 'legacy'] as const satisfies readonly StudioRecordRole[]
@@ -78,9 +83,15 @@ const checkReceipt = (value: unknown) => nullableText(value) || (object(value) &
     && (check.exitCode === null || Number.isSafeInteger(check.exitCode)) && boolean(check.timedOut) && boolean(check.aborted)
     && choice(check.status, ['passed', 'failed']))
   && optional(value.omittedChecks, positiveWhole) && optional(value.omittedChangedFiles, positiveWhole))
+const consultation = (v: unknown) => object(v) && [v.consultationId, v.conversationId, v.requesterSessionId, v.advisorSessionId,
+      v.question, v.adviceText].every(text) && nullableText(v.projectId) && nullableText(v.taskId) && choice(v.requesterRole, ['assistant', 'leader'])
+      && model(v.model) && whole(v.createdAt)
 const task = (value: unknown) => object(value) && [value.taskId, value.conversationId, value.title, value.requestText].every(text)
   && [value.projectId, value.projectName, value.sourceSessionId, value.workerSessionId, value.sourceMessageId,
     value.requesterBotId, value.assigneeBotId, value.workspacePath, value.resultSummary].every(nullableText)
+  && optional(value.consultations, v => object(v) && page(v, consultation))
+  && optional(value.routeId, nullableText) && optional(value.model, nullableModel) && optional(value.failureStreak, whole)
+  && optional(value.blockedReason, v => v === null || (object(v) && text(v.obstacle) && items(v.attemptedPaths, text) && text(v.resumeConditions)))
   && checkReceipt(value.checkResult) && permission(value.permission) && whole(value.authorizationVersion)
   && whole(value.createdAt) && whole(value.updatedAt) && choice(value.status, STUDIO_TASK_STATUSES)
   && items(value.artifacts, artifact) && Object.hasOwn(value, 'externalJob') && optional(value.source, source)
@@ -130,6 +141,7 @@ function readable(op: StudioOp, value: unknown): boolean {
     case 'createProject': case 'updateProject': case 'replaceProjectLeader': case 'archiveProject': case 'reopenProject': return project(value)
     case 'projectArchive': case 'updateProjectArchive': return archive(value)
     case 'savePreference': case 'updatePreference': case 'forgetPreference': return preference(value)
+    case 'consultations': return page(value, consultation)
     case 'tasks': return page(value, task)
     case 'task': case 'stopTask': return task(value)
     case 'pending': return page(value, pending)

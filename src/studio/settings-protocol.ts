@@ -2,6 +2,14 @@
 import type { WorkerModelDefaultsConfig, WorkerModelRouteConfig } from '../managed-worker/text-worker-model-policy.ts'
 import type { FeishuState, StudioModel, StudioWorkerPermission } from './protocol.ts'
 
+export const capabilities = ['basic', 'standard', 'strong'] as const
+export const costs = ['low', 'medium', 'high'] as const
+export const speeds = ['fast', 'medium', 'slow'] as const
+export const routeRoles = ['worker', 'advisor', 'guard'] as const
+export const taskProfiles = ['read', 'edit', 'reasoning'] as const
+export type TaskProfile = typeof taskProfiles[number]
+export type CapabilityTier = typeof capabilities[number]
+
 export interface FeishuBinding { appId: string; botOpenId: string; ownerOpenId: string; chatId: string }
 export type FeishuMode = 'disabled' | 'conversation'
 export type FeishuConfiguration = { mode: 'disabled' } | { mode: 'conversation'; binding: FeishuBinding }
@@ -21,6 +29,8 @@ export interface StudioConfiguration {
   studioCwd: string
   assistantModel: StudioModel | null
   leaderModel: StudioModel | null
+  advisorModel?: StudioModel | null
+  guardModel?: StudioModel | null
   workerModelRoutes: WorkerModelRouteConfig[]
   workerModelDefaults: WorkerModelDefaultsConfig
   defaultWorkerPermission: StudioWorkerPermission
@@ -41,6 +51,8 @@ export interface ConfigurationSnapshot {
 
 export type DirectoryMode = 'copy' | 'empty'
 export interface ConfigurationChange {
+  /** 老设置页不能编辑路由用途；缺少能力声明时保留它不认识的受限字段。 */
+  routingVersion?: 2
   revision: string
   config: StudioConfiguration
   allowReload: true
