@@ -1,5 +1,13 @@
 # 定制进展与下一步
 
+## 2026-12-09 · V2 现场核验 12 项缺陷与体验集中修复记录
+
+针对 V2 现场核验发现的 12 项问题，完成运行时守卫、Web 交互与飞书 Card 2.0 的集中修复与双端回归（未提交 `git commit`，未触碰真实 `super-agent` profile）：
+
+- **运行时与安全守卫修复（#1–#5、#10–#11 后端）：**`namesWorkspace()` 放宽至识别明确文件路径的合法祖先工作区，同时拒绝 `/`、`/home`、`/tmp` 等顶层系统目录；`StudioAdvisor` 取消 90 秒一刀切总超时，改为调用方取消 + 180 秒流式无活动空闲超时（监听 `agent/assistant-stream` 与会话事件）+ 30 分钟安全上限；`guardMode: semantic` 下将 `workspace-write` 写任务预授权收敛至语义 Guard 裁决（`off` 或未配模型仍保留 V1 确认卡，延迟复查并二次核对所有者补充指令）；`read-only` 下不带提权参数的管道/高影响 `bash` 进入第 2 层语义 Guard，转人工确认卡明确展示具体工具、命令与目标；修复 worktree 目录触发 Guard 只读补查被误判为 `protectedRoots` 的问题；Git 合并冲突 / 脏改动重叠卡改用双按钮（`已知晓，自行合并` / `丢弃任务分支`）取代空文本框并校验分支未移动；第 3 层硬红线拦截入库审计（`audit_source: 'hard-redline'`）并投影 `StudioMessage.guardInterceptions`。
+- **Web 与飞书双端体验打磨（#6–#12）：**Web 附件卡片被动元信息去边框淡色化、隐藏健康态「可用」并去术语化为「原路径引用 / 已存副本」；整个对话区支持拖拽上传并带虚线悬停提示；对话流产物卡片支持直接「固定留档 / Pin」，设置页澄清「未固定副本（超配额或过期时可清理）」文案；「已同步至飞书」仅在最新已同步消息轻提示，异常待同步/未确认消息醒目高亮；Web 冲突卡渲染分支/冲突文件/按钮（无空文本框）并新增警告色「Guard 拒绝拦截」与错误色「硬红线拦截」卡片；飞书交付升级 Card 2.0 原生 `collapsible_panel` 折叠面板（严守 28,000 字节预算及多级回退）与橙色交互冲突按钮卡；同步将「隔离克隆 `super-agent` 测试副本 profile 实测规范」写入 [AGENTS.md](../../AGENTS.md) 与 [v2-plan.md §8.2](requirements/v2-plan.md#82-真实-super-agent-现场核验清单每阶段或全量收口后)。
+- **实测验证：**`./node_modules/.bin/tsc --noEmit` 通过；`./node_modules/.bin/vitest run` **86/86 个测试文件、1,748/1,748 项测试**全部通过（含新增 [studio-v2-polish.spec.ts](../../tests/studio-v2-polish.spec.ts) 20 项、[docs.spec.ts](../../tests/docs.spec.ts) 6/6、[class-docs.spec.ts](../../tests/class-docs.spec.ts) 1/1）；`tsdown` 3 组目标构建通过且隔离 DSH `0.2.2-rc.5` smoke（[studio-runtime.smoke.mjs](../../tests/fixtures/studio-runtime.smoke.mjs)）**20/20 项通过**（已验证基线）。
+
 ## 2026-12-08 · V2 阶段 D（共享资源并发修改保护）完成与 V2 离线全量验收记录
 
 按 [V2 设计与实施计划](requirements/v2-plan.md) 完成阶段 D 的离线实现与验证，至此 V2 阶段 A–D 全部完成离线闭环（未操作真实 DSH profile，未推送远端）：
