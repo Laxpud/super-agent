@@ -182,8 +182,11 @@ export class WorkspaceConcurrencyManager {
     return this.#db.prepare("SELECT task_id FROM studio_task_worktree WHERE repo_root=? AND merge_status='active' ORDER BY created_at, task_id")
       .all(realpathSync(repoRoot)).map(row => String(row.task_id))
   }
-  shouldIsolateGitTask(_repoRoot: string, mergeMode: GitConcurrentMergeMode, activeOtherWriteTasks: number, forceIsolate = false): boolean {
-    return this.#forceIsolate || forceIsolate || activeOtherWriteTasks > 0 || mergeMode === 'keep-branch'
+  shouldIsolateGitTask(repoRoot: string, mergeMode: GitConcurrentMergeMode, activeOtherWriteTasks: number, forceIsolate = false): boolean {
+    if (this.#forceIsolate || forceIsolate || activeOtherWriteTasks > 0 || mergeMode === 'keep-branch') return true
+    // 只在即将发放主检出的写权限时查状态；status 可能调用仓库配置的过滤器，必须先验证仓库。
+    this.#checkRepository(repoRoot)
+    return dirtyPaths(repoRoot).length > 0
   }
 
   getTaskWorktree(taskId: string): WorktreeRecord | undefined {

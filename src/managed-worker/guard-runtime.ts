@@ -6,7 +6,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
 import { StudioError } from '../studio/pending.ts'
 import type { StudioModel } from '../studio/protocol.ts'
-import { evaluateSemanticGuard, validateReviewRequest, type GuardAuditRecord, type GuardModelRequest, type GuardReviewRequest, type GuardTicket } from './semantic-guard.ts'
+import { evaluateSemanticGuard, proposedReadOnlyLimit, validateReviewRequest, type GuardAuditRecord, type GuardEvidenceBundle, type GuardModelRequest, type GuardReviewRequest, type GuardTicket } from './semantic-guard.ts'
 import type { ManagedWorkerStore, StudioExecution } from './store.ts'
 import { evidenceExcerpt } from './worker-evidence.ts'
 import { guardActionFingerprint, type GuardClassification, type SemanticProposal, type WorkerGuardDenial } from './worker-guard.ts'
@@ -27,11 +27,10 @@ interface RuntimeDeps {
 }
 interface Reviewed { ticket: GuardTicket; context: string }
 const stale = () => new StudioError('STUDIO_EXECUTION_INACTIVE', 'The exact Worker action or its authorization changed.')
-// 消息/偏好变更使票据失效；对象键排序避免同一冻结参数仅因跨 JSON 传输换序而重新收费。
-const evidenceKey = (bundle: unknown) => createHash('sha256').update(JSON.stringify(bundle, (_key, value) =>
+// 同会话的新消息也可能在派发别的任务。模型看到完整快照，但只有收紧授权的补充进入 ownerRevocations，令在审动作失效。
+const evidenceKey = ({ ownerSupplements: _, ...authority }: GuardEvidenceBundle) => createHash('sha256').update(JSON.stringify(authority, (_key, value) =>
   value && typeof value === 'object' && !Array.isArray(value) ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : value)).digest('hex')
 const locked = () => new StudioError('STUDIO_GUARD_REVIEW_IN_FLIGHT', 'No action may execute during a correction review.')
-const proposedReadOnlyLimit = (text: string) => /(?:^|[.!?;。；！？]\s*)(?:please\s+)?(?:only\s+(?:inspect|read|review)\b|(?:inspect|read|review)\s+only\b|(?:do not|don't|never)\s+(?:edit|modify|write)\b|(?:请)?(?:仅|只)(?:查看|检查|读取)|(?:禁止|不要|不得)(?:修改|写入))/iu.test(text)
 const auditSummary = (a: GuardAuditRecord) => `${a.riskLevel} · ${a.summary.slice(0, 180)} — ${a.reason.slice(0, 320)}`.toWellFormed()
 const fingerprint = (p: SemanticProposal) => guardActionFingerprint(p.toolName, p.canonicalArgs, p.denyCode)
 

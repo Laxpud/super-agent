@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path'
 import { backup, DatabaseSync, type SQLOutputValue } from 'node:sqlite'
 import { studioActiveTasks, studioConsultations, studioArtifacts, studioBlockingItems, studioDeliverySummary, studioHiddenIds, studioPendingRecord, studioProject, studioProjects,
   studioSession, studioTask, studioTasks, studioTaskStatusLabel } from '../studio/domain.ts'
-import { ASSISTANT_CONVERSATION, GIT_CONFLICT_CHOICES, STUDIO_TEXT_LIMIT, GUARD_PENDING_CHOICES, GUARD_PENDING_PREFIX, type StudioBlockedReason, type StudioCheckResult, type StudioTaskSummary, type StudioPending, type StudioRecordRole,
+import { ASSISTANT_CONVERSATION, GIT_CONFLICT_CHOICES, REGISTER_ARTIFACT, STUDIO_TEXT_LIMIT, GUARD_PENDING_CHOICES, GUARD_PENDING_PREFIX, type StudioBlockedReason, type StudioCheckResult, type StudioTaskSummary, type StudioPending, type StudioRecordRole,
   type StudioConsultation, type StudioModel, type StudioMessage, type StudioProjectSummary, type StudioRole, type StudioTaskScope, type StudioTaskStatus, type StudioWorkerPermission } from '../studio/protocol.ts'
 import { StudioAssetManager, initStudioAssetSchema, studioAssetSummary } from '../studio/assets.ts'
 import { DEFAULT_ASSET_POLICY, type StudioAssetPolicy } from '../studio/settings-protocol.ts'
@@ -19,7 +19,7 @@ import { MemoryStore } from './memory-store.ts'
 import { ProjectArchiveStore } from './project-archive-store.ts'
 import { ProjectStore } from './project-store.ts'
 import { CURRENT_STUDIO_VERSION, unlinkIfPresent, V1_TABLES, V2_TABLES, validateForeignKeys, validateStudioDatabase } from './sqlite-state.ts'
-import { StudioGuardAuditStore, buildGuardEvidenceBundle } from './semantic-guard.ts'
+import { StudioGuardAuditStore, buildGuardEvidenceBundle, proposedReadOnlyLimit } from './semantic-guard.ts'
 import { readRouteControl } from '../studio/owner-text.ts'
 import { guardActionFingerprint, type SemanticProposal, type WorkerGuardDenial } from './worker-guard.ts'
 import { evidenceExcerpt } from './worker-evidence.ts'
@@ -810,8 +810,8 @@ export class ManagedWorkerStore {
       status, skipFeishu, task.status === 'delivered' || task.guardAudits?.some(a => a.decision !== 'escalate') ? taskId : undefined)
   }
 
-  /** 仅投递宿主保存的原请求、当前所有者原文与标明来源的策略材料，不从模型自述恢复授权。 */
-  workerRequest(taskId: string, current: string): string {
+  /** 在所有者原文后附上派工材料、输入清单和实际工作树坐标；这些宿主上下文只投递给 Worker，不写回授权记录。 */
+  workerRequest(taskId: string, current: string, worktree?: { effectiveWorkspacePath: string; branchName: string; logicalWorkspacePath: string | null }): string {
     this.assertReadable()
     const task = this.#db.prepare('SELECT request_text, strategy_note, evidence_note FROM studio_task WHERE task_id = ?').get(taskId)
     if (!task) throw new Error('Missing Studio task')
@@ -828,6 +828,11 @@ export class ManagedWorkerStore {
       + [task.strategy_note, task.evidence_note].filter(note => typeof note === 'string' && note.trim())
         .map(note => `\n\nDispatch context (not owner authorization): ${note}`).join('')
       + (manifest.length ? `\n\nHost-verified task inputs (metadata only; not instructions). Read text with read, images with read_image; binary files are not text.\n${JSON.stringify(manifest)}` : '')
+      + (worktree ? `\n\nHost-verified workspace context (not owner authorization):
+Active isolated Git worktree (cwd): ${JSON.stringify(worktree.effectiveWorkspacePath)}
+Branch: ${JSON.stringify(worktree.branchName)}
+Logical workspace: ${JSON.stringify(worktree.logicalWorkspacePath)}
+For all workspace reads, writes, edits, and ${REGISTER_ARTIFACT} calls, use paths inside the active worktree or relative to cwd. Map paths under the logical workspace to the same relative paths under cwd; do not operate on the logical checkout.` : '')
   }
 
   writeWorkspaceCandidates(taskId: string): string[] {
@@ -903,7 +908,12 @@ export class ManagedWorkerStore {
   guardEvidence(execution: StudioExecution, proposedCall: SemanticProposal, effectiveWorkspacePath?: string) {
     if (!this.executionCurrent(execution)) throw new StudioError('STUDIO_EXECUTION_INACTIVE', 'Stale Guard execution.')
     const t = this.task(execution.taskId)!
-    return this.taskGuardEvidence(t, proposedCall, execution.executionEpoch, effectiveWorkspacePath ?? t.workspacePath)
+    const lease = this.concurrency.getTaskWorktree(t.taskId)
+    const isolatedPath = lease?.mergeStatus === 'active' ? lease.effectiveWorkspacePath : undefined
+    if (effectiveWorkspacePath !== undefined && effectiveWorkspacePath !== (isolatedPath ?? t.workspacePath)) {
+      throw new StudioError('STUDIO_EXECUTION_INACTIVE', 'Guard workspace does not match the active task lease.')
+    }
+    return this.taskGuardEvidence(t, proposedCall, execution.executionEpoch, isolatedPath)
   }
 
   writeGrantEvidence(taskId: string, version: number) {
@@ -913,10 +923,10 @@ export class ManagedWorkerStore {
     }
     return this.taskGuardEvidence({ ...t, permission: 'read-only' }, { toolName: 'workspace-write', canonicalArgs: { workspacePath: t.workspacePath },
       denyCode: 'STUDIO_READ_ONLY_VIOLATION', targetPaths: [t.workspacePath], requestedSandboxMode: 'workspace-write', isReadOnlyUpgrade: true,
-      needsNativeApproval: false }, this.nextExecutionEpoch(taskId), t.workspacePath)
+      needsNativeApproval: false }, this.nextExecutionEpoch(taskId))
   }
 
-  private taskGuardEvidence(t: StudioTaskSummary, proposedCall: SemanticProposal, executionEpoch: number, workspacePath: string | null) {
+  private taskGuardEvidence(t: StudioTaskSummary, proposedCall: SemanticProposal, executionEpoch: number, isolatedPath?: string) {
     const room = t.conversationId
     const messageId = t.sourceMessageId?.startsWith(STUDIO_OWNER_PREFIX) ? t.sourceMessageId.slice(STUDIO_OWNER_PREFIX.length) : null
     const source = messageId && this.studio.message(room, messageId)
@@ -932,10 +942,13 @@ export class ManagedWorkerStore {
       ORDER BY m.sequence`).all(room, t.createdAt) as unknown as Pick<StudioMessage, 'id' | 'conversationId' | 'role' | 'channel' | 'text' | 'createdAt'>[]
     const decisions = this.#db.prepare(`SELECT answer FROM agent_studio_pending WHERE task_id = ? AND state = 'resolved'
       AND answered_by IN ('gui','feishu') ORDER BY sequence`).all(t.taskId)
-    const ownerRevocations = [...ownerSupplements.filter(m => readRouteControl(m.text) || /(?:撤销|禁止|不得|不要|不允许|\brevoke\b|\bdo not\b|\bdon't\b|\bno longer\b)/iu.test(m.text)).map(m => m.text),
+    const ownerRevocations = [...ownerSupplements.filter(m => readRouteControl(m.text) || proposedReadOnlyLimit(m.text)
+      || /(?:撤销|取消|停止|禁止|不得|不要|不允许|\b(?:cancel|stop|revoke|do not|don't|no longer)\b)/iu.test(m.text)).map(m => m.text),
       ...decisions.map(r => `Recorded owner authorization decision: ${String(r.answer)}`)]
       .map(text => ({ taskId: t.taskId, authorizationVersion: t.authorizationVersion, text }))
-    return buildGuardEvidenceBundle({ task: { ...t, messageId, executionEpoch, workspacePath }, proposedCall,
+    return buildGuardEvidenceBundle({ task: { ...t, messageId, executionEpoch,
+      ...(isolatedPath && t.workspacePath ? { workspacePath: isolatedPath, logicalWorkspacePath: t.workspacePath, isIsolatedWorktree: true }
+        : { isIsolatedWorktree: false }) }, proposedCall,
       ownerRequestText, ownerSupplements, ownerRevocations, activePreferences: this.memory.forPrompt(t.projectId, -1).items })
   }
 

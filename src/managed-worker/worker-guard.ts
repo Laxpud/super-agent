@@ -191,7 +191,8 @@ export function classifySemanticCall(input: WorkerGuardInput): GuardClassificati
   if ((requested !== undefined || justification !== undefined) && (!mutation || !nonblank(justification)
     || requested !== 'workspace-write' && requested !== 'danger-full-access')) return bad('Provide a valid call-local sandbox mode and justification.')
   const mode = requested as SemanticProposal['requestedSandboxMode'] | undefined
-  if (worktreeScope(protectedRoots) && mode && mode !== ex.permission) return hard('STUDIO_ESCALATION_FORBIDDEN', 'An isolated worktree cannot request a broader sandbox.')
+  const scope = worktreeScope(protectedRoots)
+  if (scope && mode && mode !== ex.permission) return hard('STUDIO_ESCALATION_FORBIDDEN', 'An isolated worktree cannot request a broader sandbox.')
   if (name === 'write' && !text(args.content) || name === 'edit' && (!text(args.old_string) || !args.old_string
     || !text(args.new_string) || args.old_string === args.new_string || !optional(args.replace_all, x => typeof x === 'boolean'))) return bad('Invalid file mutation arguments.')
   if (name === 'bash' && (!optional(args.description, nonblank) || !nonblank(args.command) || !optional(args.timeoutMs, n => positive(n) && n <= 120_000)
@@ -208,14 +209,19 @@ export function classifySemanticCall(input: WorkerGuardInput): GuardClassificati
   try {
     if (name === 'bash') {
       const cwd = verifiedGuardTarget(root, String(args.workdir ?? root), 'dir', protectedRoots), cmd = String(args.command)
-      if (protectedRoots.some(p => cmd.includes(p)) || /(?:^|[\s"'=/])\.(?:ssh|dsh|aws|gnupg|kube|git-credentials|netrc|npmrc)(?:[\/\s'";]|$)|(?:\$\{?DSH_|\/proc\/|\/dev\/fd\/)/u.test(cmd)) return hard('STUDIO_TOOL_FORBIDDEN', 'Protected host location in shell proposal.')
+      const argv = literalCommand(cmd), fileRead = !!argv && fileReadFlags.has(argv[0]!)
+      if (fileRead && base?.code === 'STUDIO_OUTSIDE_WORKSPACE') return { kind: 'deny', refusal: { ...base, needsOwnerDecision: false } }
+      // 已核验的文件实参可能带有宿主工作树的绝对前缀（含 .dsh）；只去掉该前缀，保留文件名的凭据检查。
+      const boundedRead = fileRead && !base
+      const pathText = boundedRead && scope?.effectiveWorkspacePath === root
+        ? argv.map(arg => arg.startsWith(`${root}${sep}`) ? arg.slice(root.length) : arg).join(' ') : cmd
+      if ((!boundedRead && protectedRoots.some(p => cmd.includes(p))) || /(?:^|[\s"'=/])\.(?:ssh|dsh|aws|gnupg|kube|git-credentials|netrc|npmrc)(?:[\/\s'";]|$)|(?:\$\{?DSH_|\/proc\/|\/dev\/fd\/)/u.test(pathText)) return hard('STUDIO_TOOL_FORBIDDEN', 'Protected host location in shell proposal.')
       if (/(?:^|[^&])&(?![&>])\s*(?:$|\n)|(?:^|\s)(?:nohup|disown|setsid)(?:\s|$)/u.test(cmd)) return hard('STUDIO_TOOL_FORBIDDEN', 'Detached shell jobs cannot be authorized.')
       targets = [cwd]
       if (base || mode || ex.permission === 'read-only') {
-        assertWorkspaceTraversal(cwd, protectedRoots)
+        if (!boundedRead) assertWorkspaceTraversal(cwd, protectedRoots)
         // 无单次只读掩码的 rc.5 不能隔离任意脚本对凭据的读取。只把可界定的字面 shell 效果交给模型；不透明代码留给人工。
-        const argv = literalCommand(cmd)
-        shellReadOnly = !base && !!argv && ['pwd','ls','wc'].includes(argv[0]!)
+        shellReadOnly = !base && !!argv && (fileRead || ['pwd','ls','wc'].includes(argv[0]!))
         const literalPython = /^python3?\s+-c\s+(?:"print\((?:[\d .+*\/-]+|'[\w .-]*')\)"|'print\((?:[\d .+*\/-]+|"[\w .-]*")\)')$/u.test(cmd)
         if (argv && highImpactFileCommands.has(argv[0]!)) {
           const operands = onlyFlags(argv.slice(1), argv[0] === 'rm' ? /^(?:-[rRfiIv]+|--recursive|--force)$/u : /^(?:-[fi]+|--force)$/u)
@@ -243,7 +249,7 @@ export function classifySemanticCall(input: WorkerGuardInput): GuardClassificati
         } else if (literalPython || argv?.length === 2 && /^python3?$/u.test(argv[0]!) && argv[1] === '--version') {
           shellReadOnly = true
           if (['sitecustomize', 'usercustomize'].some(s => ['.py', '.pyc', ''].some(suffix => pathPresent(join(cwd, s + suffix))))) manualReason = 'Python startup code in the working directory requires manual inspection.'
-        } else if (base || !argv || !['pwd','ls','wc','mkdir'].includes(argv[0]!)) {
+        } else if (!shellReadOnly && (base || argv?.[0] !== 'mkdir')) {
           // 不透明脚本、管道和联网程序仍经过二层裁决；没有进程读取隔离的宿主不能将模型同意转换为任意代码许可。
           manualReason = 'This host cannot confine the indirect file effects of the proposed command. Manual confirmation is required.'
         }
@@ -266,7 +272,10 @@ export function classifySemanticCall(input: WorkerGuardInput): GuardClassificati
   if (externalWrite && mode !== 'danger-full-access') return bad("An external mutation requires sandbox_permissions: 'danger-full-access' and a nonblank justification.")
   // 不透明 shell 未请求提权也必须展示风险；manualReason 保证模型不能把它批准为可执行动作。
   if (upgrade && !mode && !(readOnlyShell && manualReason)) return bad("To write inside this read-only task, retry the exact call with sandbox_permissions: 'workspace-write' and a nonblank justification.")
-  if (!base && !mode && !upgrade && !externalWrite && !readOnlyShell) return { kind: 'allow' }
+  // 工作树内的文件写入已经通过两次路径核验；重申当前写沙箱并不扩大租约权限。
+  const repeatsWorktreeGrant = scope?.effectiveWorkspacePath === root && ex.permission === 'workspace-write'
+    && mode === ex.permission && (name === 'write' || name === 'edit')
+  if (!base && (!mode || repeatsWorktreeGrant) && !upgrade && !externalWrite && !readOnlyShell) return { kind: 'allow' }
   return { kind: 'review', proposal: { toolName: name, canonicalArgs: args, targetPaths: targets, requestedSandboxMode: mode ?? null,
     denyCode: externalWrite ? 'STUDIO_OUTSIDE_WORKSPACE' : upgrade || readOnlyShell ? 'STUDIO_READ_ONLY_VIOLATION' : base?.code ?? 'STUDIO_ESCALATION_FORBIDDEN',
     isReadOnlyUpgrade: upgrade, needsNativeApproval: !!mode && mode !== ex.permission, ...(manualReason && { manualReason }) } }
@@ -342,6 +351,10 @@ const external = new Set(['sudo', 'su', 'doas', 'pkexec', 'systemctl', 'service'
   'ssh', 'scp', 'rsync', 'nc', 'ncat', 'socat'])
 const wrappers = new Set(['bash', 'sh', 'zsh', 'dash', 'eval', 'exec', 'env', 'python', 'python3', 'node'])
 const highImpactFileCommands = new Set(['rm', 'mv', 'cp'])
+const fileReadFlags = new Map([
+  ['realpath', /^(?:-[emsPLq]|--(?:canonicalize-existing|canonicalize-missing|no-symlinks|physical|logical|quiet))$/u],
+  ['stat', /^-L$/u], ['cat', /^-[nbsAvET]$/u],
+])
 
 type CheckPath = (value: string, mode: WorkspaceTargetMode) => string
 
@@ -365,6 +378,20 @@ function checkShell(args: Record<string, unknown>, root: string, protectedRoots:
     return resolveWorkspaceTarget(root, isAbsolute(value) ? value : `${cwd}${sep}${value}`, { mode, protectedRoots })
   }
   const checked = (paths: string[], mode: WorkspaceTargetMode) => { for (const path of paths) checkPath(path, mode) }
+  const flags = fileReadFlags.get(bin)
+  if (flags) {
+    // 选项只能在文件名之前出现：不同 getopt 模式不能把未经路径校验的选项重新解释为文件名。
+    const firstPath = rest.findIndex(arg => !flags.test(arg)), separated = rest[firstPath] === '--'
+    if (firstPath < 0) return restricted('Specify at least one workspace file.')
+    const options = rest.slice(0, firstPath), paths = rest.slice(firstPath + Number(separated))
+    if (!paths.length || !separated && paths.some(arg => arg.startsWith('-'))) return restricted('Use safe read-only options before the workspace files.')
+    const missing = bin === 'realpath' && options.some(flag => flag === '-m' || flag === '--canonicalize-missing')
+    for (const path of paths) {
+      const target = checkPath(path, missing ? 'create' : 'read'), entry = lstatSync(target, { throwIfNoEntry: false })
+      if (entry?.isFile() && entry.nlink !== 1) throw new WorkspacePathError('STUDIO_OUTSIDE_WORKSPACE', 'Aliased workspace file.')
+    }
+    return
+  }
   switch (bin) {
     case 'pwd':
       if (rest.every(arg => /^-[LP]$/u.test(arg))) return

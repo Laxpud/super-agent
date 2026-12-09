@@ -186,7 +186,7 @@ async function smoke() {
       const newest = texts.findLast(text => plans.some(plan => plan.intent === text) || plannedMessages.includes(text)
         || text === greeting || text === taskRequest || text === readRequest)
       const proposal = plans.find(plan => plan.intent === newest)
-      const localKey = text => text.split('\n\nHost-verified task inputs', 1)[0]
+      const localKey = text => text.split(/\n\nHost-verified (?:task inputs|workspace context)/u, 1)[0]
       const local = options.messages.filter(message => message.role === 'user').findLast(message =>
         contentText(message).some(text => workspacePlans.has(localKey(text))))
       const localPlan = local && workspacePlans.get(localKey(contentText(local)[0]))

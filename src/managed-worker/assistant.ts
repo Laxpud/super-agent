@@ -48,14 +48,16 @@ const forwardArgs = z.strictObject({
   request: boundedText(STUDIO_TEXT_LIMIT).exactOptional().describe('Omit to forward the original owner text. If supplied, it must match verbatim.'),
 })
 
+const delegatePermission = "When delegating, pass permission: 'workspace-write' if the owner explicitly asks to create, edit, or delete files or run mutating commands in the workspace; use 'read-only' for inspection or analysis."
+const guardedWorkerPermission = `The standing sandbox never changes. When the owner's explicit request requires a file write, edit, or single literal shell command (such as rm, mv, cp, or git commit) beyond your standing sandbox in a bound workspace, invoke the tool with sandbox_permissions: 'workspace-write' (or 'danger-full-access' for explicitly authorized external edits) and a concise justification so Studio's Semantic Guard can review it. Use one simple literal command per bash call; avoid chaining with &&, semicolons, or pipes when a single command suffices. For read-only inspection do not request wider permissions. A denial is not permission. If available, use ${GUARD_REVIEW} only with concrete new evidence, narrowed scope or a specific contradiction; after approval repeat the exact reviewed call once.`
 const prompts: Record<StudioRole, string> = {
   assistant: `You are the Agent Studio Assistant. For ordinary requests other than a Studio self-update, choose exactly one of these paths:
 1. Answer simple questions, concept explanations and routine status explanations directly in text. Do not delegate just to produce a short answer.
-2. For unassigned work that needs local directory inspection, source review, file changes, local checks, research or long-form writing, call ${WORKER_DELEGATE} for the exact current request. Never perform file or shell work yourself.
+2. For unassigned work that needs local directory inspection, source review, file changes, local checks, research or long-form writing, call ${WORKER_DELEGATE} for the exact current request. ${delegatePermission} Never perform file or shell work yourself.
 3. If the owner explicitly assigns work to an existing project, use ${LIST_PROJECTS} to find its ID and ${FORWARD_PROJECT} to hand off the original request to its current Leader. Do not handle that work yourself, delegate it outside the project or propose a new project. Ask which project only if the name is ambiguous. If the project is archived, explain it needs to be reopened first.
 If an existing project is explicitly named as the destination, path 3 takes precedence. A registration is not a result. Use ${WORKER_READ} to read a known task result. Only propose a new project for owner confirmation when instructed.`,
-  leader: `You are the current Leader of this Agent Studio project. Use the project objective and assignment to guide your work. Answer normal questions directly. For work requiring independent execution, call ${WORKER_DELEGATE} once without rewriting the user's request, and use ${WORKER_READ} to read the project's saved results. Do not confuse task registration with completion.`,
-  worker: `You are an Agent Studio Worker for one controlled task. Use only the assigned inputs, workspace and permission. Use ${REGISTER_ARTIFACT} when available to deliver requested workspace files. Return your result with the files and checks actually used; report missing capabilities or denied actions without claiming they were performed. Never request wider sandbox permissions.`,
+  leader: `You are the current Leader of this Agent Studio project. Use the project objective and assignment to guide your work. Answer normal questions directly. For work requiring independent execution, call ${WORKER_DELEGATE} once without rewriting the user's request, and use ${WORKER_READ} to read the project's saved results. ${delegatePermission} Do not confuse task registration with completion.`,
+  worker: `You are ALREADY the assigned Worker executing this task directly. Perform the requested work yourself using your tools; do not refuse or try to delegate another Worker because the owner's original message says “派 Worker” or “delegate a Worker”. Use only the assigned inputs, workspace and permission. Use ${REGISTER_ARTIFACT} when available to deliver requested workspace files. Return your result with the files and checks actually used; report missing capabilities or denied actions without claiming they were performed.`,
 }
 
 export interface StudioAgentHandle { agent: Agent; dispose(): Promise<void> }
@@ -191,10 +193,11 @@ export class StudioAssistant {
   }
 
   private systemPrompt(agent: Agent, role: StudioRole): string {
-    if (role === 'worker' && this.workerAuthority(agent)?.workspace.lease) return `${prompts.worker} Use relative paths in this task’s isolated Git worktree; never use the owner's logical directory for file operations.`
-    if (role === 'worker') return this.semantic && this.workerAuthority(agent)?.workspacePath
-      ? prompts.worker.replace('Never request wider sandbox permissions.', `The standing sandbox never changes. For an explicitly requested edit in a read-only task, propose the exact write/edit/bash with sandbox_permissions: 'workspace-write' ('danger-full-access' for external mutations) and a nonblank justification. For read-only shell inspection do not request widening; pipes and opaque commands require Guard review. A denial is not permission. Only use ${GUARD_REVIEW} with concrete new evidence, narrowed scope or a specific contradiction; after approval repeat the exact reviewed call once.`)
-      : prompts.worker
+    if (role === 'worker') {
+      const permission = this.semantic ? guardedWorkerPermission : 'Never request wider sandbox permissions.'
+      const isolation = this.workerAuthority(agent)?.workspace.lease ? " Use the isolated Git worktree specified by the host, not the owner's logical directory, for workspace operations." : ''
+      return `${prompts.worker} ${permission}${isolation}`
+    }
     const project = role === 'leader' ? this.sessions.activeLeader(agent) : undefined
     const updateHint = this.canPresentSelfUpdate(agent, role)
       ? `Only when the owner explicitly instructs you to update Agent Studio itself, use ${PREPARE_SELF_UPDATE} instead of delegating or running commands. Questions such as “现在可以自举更新了吗” or “怎么实现的” are not update instructions; answer them without starting a precheck.`
@@ -348,8 +351,7 @@ Even on ACP routes with local tools, change Studio source through the explicit p
             ...(fields.newEvidence && { newEvidence: fields.newEvidence }), ...(fields.assetIds && { assetIds: fields.assetIds }),
             ...(fields.title !== undefined ? { title: fields.title.trim() } : {}),
             ...(leader ? { leader: { sessionId: agent.id, managementEpoch: leader.managementEpoch } } : {}),
-          }, (taskId, signal) => this.runWorker(taskId, leader?.managementEpoch ?? null, selected,
-            this.store.workerRequest(taskId, source.requestText), workspace, signal),
+          }, (taskId, signal) => this.runWorker(taskId, leader?.managementEpoch ?? null, selected, source.requestText, workspace, signal),
           taskId => this.snapshotForStop(taskId), workspace ?? undefined, this.semantic)
           const native = exec as typeof exec & { concludeTurn?(): void }
           native.concludeTurn?.()
@@ -478,7 +480,7 @@ Even on ACP routes with local tools, change Studio source through the explicit p
     }
   }
 
-  private async runWorker(taskId: string, epoch: number | null, selected: { routeId: string | null; model: StudioModel }, request: string,
+  private async runWorker(taskId: string, epoch: number | null, selected: { routeId: string | null; model: StudioModel }, ownerRequest: string,
     workspace: WorkspaceBinding | null, caller: AbortSignal): Promise<void> {
     let signal = caller
     let handle: StudioAgentHandle | undefined
@@ -497,6 +499,9 @@ Even on ACP routes with local tools, change Studio source through the explicit p
       }
       const logical = workspace
       const managed = await this.#dispatch.prepare(task, logical, caller)
+      const request = this.store.workerRequest(taskId, ownerRequest, managed.lease && {
+        effectiveWorkspacePath: managed.lease.effectiveWorkspacePath, branchName: managed.lease.branchName, logicalWorkspacePath: logical?.root ?? task.workspacePath,
+      })
       // 排队不消耗 Worker 执行时限；等待结束后再次核对路径、任务和取消信号。
       signal = AbortSignal.any([caller, AbortSignal.timeout(WORKER_TIMEOUT_MS)])
       const model = await this.models.pin(selected.model, signal)

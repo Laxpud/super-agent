@@ -9,7 +9,7 @@ import { assertWorkspaceTraversal, canonicalizeWorkspaceRoot, verifyWorkspaceIde
 
 interface WaitingWriter { taskId: string; dir: string; epoch: number; signal: AbortSignal; blocker?: string; resolve(): void; reject(error: unknown): void }
 export interface DispatchWorkspace {
-  binding: WorkspaceBinding | null; dir?: string; lease?: GitWorktreeLease; scope?: WorktreeScope
+  binding: WorkspaceBinding | null; dir?: string; directRepo?: string; lease?: GitWorktreeLease; scope?: WorktreeScope
 }
 const overlaps = (a: string, b: string) => inGuardRoot(a, b) || inGuardRoot(b, a)
 
@@ -41,7 +41,7 @@ export class WorkspaceDispatch {
     if (resource.kind === 'git' && resource.hasCommits) {
       if (task.permission === 'read-only') return { binding }
       if (!manager.shouldIsolateGitTask(resource.repoRoot, this.mergeMode, Number(this.otherGitWriter(taskId, resource.repoRoot)))) {
-        this.trackDirectWriter(taskId, resource.repoRoot); return { binding }
+        this.trackDirectWriter(taskId, resource.repoRoot); return { binding, directRepo: resource.repoRoot }
       }
       canonicalizeWorkspaceRoot(resource.repoRoot, this.store.guardProtectedRoots)
       assertWorkspaceTraversal(resource.repoRoot, this.store.guardProtectedRoots)
@@ -106,6 +106,8 @@ export class WorkspaceDispatch {
       while (!existsSync(parent) && dirname(parent) !== parent) parent = dirname(parent)
       const resource = classifyWorkspaceResource(parent)
       if (resource.kind === 'git' && resource.hasCommits) {
+        // 常设写权限已在派工时核验；不能把本任务在同一主检出的修改误判为新的脏检出。
+        if (local && workspace.directRepo === resource.repoRoot) return false
         if (mutation && manager.shouldIsolateGitTask(resource.repoRoot, this.mergeMode, Number(this.otherGitWriter(taskId, resource.repoRoot)))) {
           throw new StudioError('STUDIO_WORKSPACE_BUSY', 'This Git write needs a new isolated workspace-write task.', 409)
         }

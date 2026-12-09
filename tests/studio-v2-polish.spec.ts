@@ -17,7 +17,7 @@ import { semanticGuardModel } from '../src/managed-worker/index.ts'
 import { GUARD_EVAL_TIMEOUT_MS, initStudioGuardAuditSchema, runReadOnlyInspection, type GuardModelRequest } from '../src/managed-worker/semantic-guard.ts'
 import { ManagedWorkerStore, type StudioExecution } from '../src/managed-worker/store.ts'
 import { WorkerModelPolicy } from '../src/managed-worker/text-worker-model-policy.ts'
-import { classifySemanticCall } from '../src/managed-worker/worker-guard.ts'
+import { classifySemanticCall, evaluateWorkerToolCall } from '../src/managed-worker/worker-guard.ts'
 import { classifyWorkspaceResource } from '../src/managed-worker/workspace-concurrency.ts'
 import { WorkspaceDispatch } from '../src/managed-worker/workspace-dispatch.ts'
 import { namesWorkspace, worktreeProtectedRoots } from '../src/managed-worker/workspace.ts'
@@ -30,13 +30,13 @@ const noop = () => {}, disposer = () => noop
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
 const verdict = (decision: 'approve' | 'deny' | 'escalate') => JSON.stringify({ decision, riskLevel: 'medium', summary: 'Scope of the requested change', reason: 'Checked the authentic owner text.' })
 
-function fixture() {
-  const parent = realpathSync(tmpdir()), tmp = mkdtempSync(join(parent, 'studio-wave1a-')), root = join(tmp, 'workspace'), state = join(tmp, 'state')
+function fixture(stateName = 'state') {
+  const parent = realpathSync(tmpdir()), tmp = mkdtempSync(join(parent, 'studio-wave1a-')), root = join(tmp, 'workspace'), state = join(tmp, stateName)
   mkdirSync(root); const dbPath = join(state, 'managed-worker.sqlite'), store = new ManagedWorkerStore(dbPath, state)
   const stop = new AbortController(), bus = new EventEmitter(), modes = new Map<object, string>()
   const host = { on: (name: string, fn: (...args: unknown[]) => void) => { bus.on(name, fn); return () => bus.off(name, fn) },
     get: (name: string) => name === 'agentDefaultModel' ? { currentSelection: () => model } : undefined,
-    agents: { get: () => undefined, withoutInitiator: <T>(run: () => T) => run(), create: vi.fn<(o: {sessionId: string; meta: {agentPreset: string}}) => Promise<{ agent: Agent; dispose(): Promise<void> }>>() },
+    agents: { get: () => undefined, withoutInitiator: <T>(run: () => T) => run(), create: vi.fn<(o: {sessionId: string; meta: {agentPreset: string; cwd: string}}) => Promise<{ agent: Agent; dispose(): Promise<void> }>>() },
     llm: { listProviders: () => [{id:model.provider}], listModels: async () => [{id:model.model}], resolveModelInfo: async () => ({provider:model.provider,id:model.model}) },
     permissionPresets: { set: (session: object, mode: string) => modes.set(session, mode) }, sandboxPolicy: { resolve: ({session}: {session:object}) => ({mode:modes.get(session) ?? 'read-only'}) },
     sessionPersistence: { flush: async () => {} }, logger: {warn: vi.fn()} }
@@ -47,7 +47,7 @@ function fixture() {
       projectId:null, permission, workspacePath:root, requestText:text })
     return { taskId, message, execution: store.beginExecution(taskId, randomUUID(), null, model)! }
   }
-  const initRepo = () => { git(root, 'init', '-q', '-b', 'main'); git(root, 'config','user.name','Fixture'); git(root,'config','user.email','fixture@example.invalid'); writeFileSync(join(root,'note'),'base\n'); git(root,'add','note'); git(root,'commit','-qm','base') }
+  const initRepo = (note = 'note') => { git(root, 'init', '-q', '-b', 'main'); git(root, 'config','user.name','Fixture'); git(root,'config','user.email','fixture@example.invalid'); writeFileSync(join(root,note),'base\n'); git(root,'add',note); git(root,'commit','-qm','base') }
   onTestFinished(async () => {
     stop.abort(); await service.sessions.drain(); store.close()
     if (realpathSync(tmp) !== tmp || dirname(tmp) !== parent || !basename(tmp).startsWith('studio-wave1a-')) throw new Error('Unsafe fixture cleanup')
@@ -110,22 +110,22 @@ function guard(f: Fixture, invoke: (request: GuardModelRequest) => Promise<strin
 }
 
 /** 仅替换原生 Agent 的事件与模型响应；Assistant 的派工来源校验、后台启动、确认和消息投影均为实际实现。 */
-function delegateFixture(f: Fixture, request: string, route: 'off'|'unset'|'semantic', invoke: (r:GuardModelRequest)=>Promise<string>) {
+function delegateFixture(f: Fixture, request: string, route: 'off'|'unset'|'semantic', invoke: (r:GuardModelRequest)=>Promise<string>, workspacePath = f.root) {
   const {store,service,ctx,host,bus} = f, assistant = new StudioAssistant(ctx,store,service.sessions,new WorkerModelPolicy(ctx,[],{}),()=>true,f.root)
   if (semanticGuardModel({guardMode:route === 'off' ? 'off' : 'semantic',guardModel:route === 'unset' ? null : model,workerModelRoutes:[]})) assistant.semantic = guard(f,invoke).runtime
-  const registered = Promise.withResolvers<void>(), worker = vi.fn(), errors: unknown[] = []
+  const registered = Promise.withResolvers<void>(), worker = vi.fn<(message: UserMessage, prompt: string, cwd: string) => void>(), errors: unknown[] = []
   host.agents.create.mockImplementation(async ({sessionId:id,meta})=>{
     const isWorker = meta.agentPreset === WORKER_PRESET
     const log: object[] = [], session = {id,header:{},inheritedEventCount:0,firstLiveSeq:0,get seq(){return log.length},eventAt:(n:number)=>log[n]}
     const tools = new Map<string,(args:object,exec:ToolExecution)=>Promise<unknown>>()
-    let idle = Promise.resolve(), running = false
+    let idle = Promise.resolve(), running = false, rolePrompt!: () => string
     const emit = (type:string,data:object,surfaceOp?:string) => { const e = {seq:log.length,type,data,surfaceOp}; log.push(e); bus.emit('session/event',session,e) }
     const agent = {id,session,get status(){return running?'running':'idle'},inbox:{nextTurn:[],nextStep:[]},model:{select:noop},cancel:noop,whenIdle:()=>idle,
-      ctx:{on:disposer,systemPrompt:{suppressRuntimeContext:disposer,section:disposer},tools:{register:(tool:{name:string;execute:(args:object,exec:ToolExecution)=>Promise<unknown>})=>{tools.set(tool.name,tool.execute);return noop}}},
+      ctx:{on:disposer,systemPrompt:{suppressRuntimeContext:disposer,section:(s:{text:()=>string})=>{rolePrompt=s.text;return noop}},tools:{register:(tool:{name:string;execute:(args:object,exec:ToolExecution)=>Promise<unknown>})=>{tools.set(tool.name,tool.execute);return noop}}},
       followup(msg:UserMessage){ running=true; emit('turn/start',{turn:1}); emit('user/message',msg,'append')
         idle=Promise.resolve().then(async()=>{
-          if (isWorker) { worker(); expect(assistant.admit(agent,[msg],1,[msg])).toBe(true); emit('assistant/message',{turn:1,message:{content:[{type:'text',text:'Finished'}]}}) }
-          else { const callId=randomUUID(); emit('tool/call',{turn:1,name:WORKER_DELEGATE,callId}); await tools.get(WORKER_DELEGATE)!({workspacePath:f.root,permission:'workspace-write'}, {agent,name:WORKER_DELEGATE,callId,signal:new AbortController().signal} as ToolExecution); registered.resolve() }
+          if (isWorker) { worker(msg,rolePrompt(),meta.cwd); expect(assistant.admit(agent,[msg],1,[msg])).toBe(true); emit('assistant/message',{turn:1,message:{content:[{type:'text',text:'Finished'}]}}) }
+          else { const callId=randomUUID(); emit('tool/call',{turn:1,name:WORKER_DELEGATE,callId}); await tools.get(WORKER_DELEGATE)!({workspacePath,permission:'workspace-write'}, {agent,name:WORKER_DELEGATE,callId,signal:new AbortController().signal} as ToolExecution); registered.resolve() }
         }).catch(e=>{ errors.push(e); registered.reject(e) }).finally(()=>{running=false;emit('turn/end',{turn:1,reason:{kind:'completed'}})})
       }} as unknown as Agent
     const remove=assistant.install(agent,isWorker?'worker':'assistant'); return {agent,dispose:async()=>{remove()}}
@@ -163,6 +163,90 @@ it.each(['approve','escalate','deny','error','timeout','off','unset'] as const)(
   expect(d.errors).toEqual([])
 })
 
+it.each(['assistant', 'leader'] as const)('tells the %s which permission to pass for mutation versus inspection', role => {
+  const f = fixture(), assistant = new StudioAssistant(f.ctx, f.store, f.service.sessions, new WorkerModelPolicy(f.ctx, [], {}), () => true, f.root)
+  const section = vi.fn((_s: { text(): string }) => noop)
+  const agent = { id: randomUUID(), ctx: { systemPrompt: { suppressRuntimeContext: disposer, section }, tools: { register: disposer } } } as unknown as Agent
+  const remove = assistant.install(agent, role)
+  try {
+    const prompt = section.mock.calls[0]![0].text()
+    expect(prompt).toContain("permission: 'workspace-write'"); expect(prompt).toContain("'read-only' for inspection or analysis")
+  } finally { remove() }
+})
+
+it.each(['off', 'semantic'] as const)('gives the assigned Worker only the sandbox instructions for Guard mode %s', async mode => {
+  const f = fixture(), text = `请派 Worker 在 ${f.root} 新建 summary.txt`, d = delegateFixture(f, text, mode, async () => verdict('approve'))
+  await d.start()
+  if (mode === 'off') {
+    await vi.waitFor(() => expect(f.store.studio.openConfirmations()).toHaveLength(1))
+    const [card] = f.store.studio.openConfirmations(); await f.service.operations.answer({ id: card!.id, value: card!.options[0]! }, signal)
+  }
+  await vi.waitFor(() => expect(d.worker).toHaveBeenCalledOnce())
+  const [message, prompt, cwd] = d.worker.mock.calls[0]!
+  expect(cwd).toBe(f.root); expect(message.content).toEqual([{ type: 'text', text }])
+  expect(prompt).toContain('ALREADY the assigned Worker'); expect(prompt).toContain('派 Worker')
+  const prohibition = 'Never request wider sandbox permissions.', upgrade = "sandbox_permissions: 'workspace-write'"
+  if (mode === 'off') { expect(prompt).toContain(prohibition); expect(prompt).not.toContain(upgrade) }
+  else { expect(prompt).not.toContain(prohibition); expect(prompt).toContain(upgrade); expect(prompt).toContain('one simple literal command per bash call') }
+})
+
+it('relays the actual isolated subdirectory and branch to the Worker without rewriting the owner request', async () => {
+  const f = fixture(), logical = join(f.root, 'subdir'); mkdirSync(logical); f.initRepo('subdir/note')
+  const other = f.register('Edit another file in the same repository.')
+  const text = `请派 Worker 编辑 ${logical}/note`, d = delegateFixture(f, text, 'semantic', async () => verdict('approve'), logical)
+  const input = await d.start(); await vi.waitFor(() => expect(d.worker).toHaveBeenCalledOnce())
+  const task = f.store.tasks().items.find(t => t.taskId !== other.taskId)!, lease = f.store.concurrency.getTaskWorktree(task.taskId)!
+  const [message, prompt, cwd] = d.worker.mock.calls[0]!, block = message.content[0]
+  expect(cwd).toBe(join(lease.worktreePath, 'subdir')); expect(cwd).toBe(lease.effectiveWorkspacePath); expect(cwd).not.toBe(logical)
+  const [owner, context] = (block?.type === 'text' ? block.text : '').split('\n\nHost-verified workspace context (not owner authorization):\n')
+  expect(owner).toBe(text); expect(f.store.studio.message(room, input.id)?.text).toBe(text)
+  for (const fact of [cwd, lease.branchName, logical, 'studio_register_artifact', 'do not operate on the logical checkout']) expect(context).toContain(fact)
+  expect(prompt).toContain("sandbox_permissions: 'workspace-write'"); expect(prompt).not.toContain('Never request wider sandbox permissions.')
+})
+
+it('accepts a Guard owner quote with different runs of whitespace', async () => {
+  const f = fixture(), { execution } = f.register('Please delete\t\n the    file old.tmp.'); writeFileSync(join(f.root, 'old.tmp'), 'obsolete')
+  const invoke = vi.fn(async () => JSON.stringify({ decision: 'approve', riskLevel: 'low', summary: 'Delete old.tmp', reason: 'The owner named old.tmp.', authorizedByQuote: '  delete the\nfile old.tmp. ' }))
+  const g = guard(f, invoke, execution)
+  expect(await g.dispatch('bash', { command: 'rm old.tmp', description: 'Delete the named file.' })).toBe('dispatched')
+  expect(invoke).toHaveBeenCalledOnce(); expect(g.next).toHaveBeenCalledOnce()
+})
+
+it.each(['unrelated', 'read-only limit', 'cancel message', 'preference', 'stopped'] as const)(
+  'rechecks authority, not conversation length, during an in-flight write grant: %s', async change => {
+    const f = fixture(), entered = Promise.withResolvers<void>(), release = Promise.withResolvers<string>()
+    const d = delegateFixture(f, `Edit "${f.root}/a.txt".`, 'semantic', async () => { entered.resolve(); return release.promise })
+    await d.start(); await entered.promise
+    const task = f.store.tasks().items[0]!, state = () => f.store.task(task.taskId)!
+    expect(task.status).toBe('waiting_approval')
+    if (change === 'stopped') f.service.sessions.stopTask(task.taskId)
+    else if (change === 'preference') f.store.memory.save('local', 'Keep existing files intact.')
+    else {
+      const text = { unrelated: 'Start a second task: create b.txt.', 'read-only limit': 'Only inspect a.txt.', 'cancel message': 'Actually, cancel the first request.' }[change]
+      const { message } = f.store.studio.addUser({ requestId: randomUUID(), conversationId: room, channel: 'gui', text, createdAt: task.createdAt + 50 })
+      if (change === 'unrelated') f.store.registerTask({ requestId: message.id, sourceMessageId: studioOwnerMessageId(message.id), projectId: null,
+        requesterBotId: f.store.assistantBotId, workspacePath: f.root, permission: 'workspace-write', requestText: text })
+      expect(f.store.writeGrantEvidence(task.taskId, task.authorizationVersion).ownerSupplements.map(m => m.id)).toContain(message.id)
+    }
+    release.resolve(verdict('approve'))
+    if (change === 'unrelated') {
+      await vi.waitFor(() => expect(state().status).toBe('delivered')); expect(d.worker).toHaveBeenCalledOnce(); expect(f.store.studio.openConfirmations()).toEqual([])
+      expect(state().guardAudits?.[0]?.decision).toBe('approve')
+    } else {
+      await vi.waitFor(() => expect(state().guardAudits?.[0]?.decision).toBe('escalate')); expect(d.worker).not.toHaveBeenCalled()
+      expect(state().status).toBe(change === 'stopped' ? 'cancelled' : 'waiting_approval')
+      expect(f.store.studio.openConfirmations()).toHaveLength(change === 'stopped' ? 0 : 1)
+    }
+  })
+
+it('keeps an exact Worker call current when a second owner task arrives during review', async () => {
+  const f = fixture(), { execution, taskId } = f.register('Delete obsolete.txt.'), entered = Promise.withResolvers<void>(), release = Promise.withResolvers<string>()
+  const g = guard(f, async () => { entered.resolve(); return release.promise }, execution)
+  const call = g.dispatch('bash', { command: 'rm obsolete.txt' }); await entered.promise
+  f.store.studio.addUser({ requestId: randomUUID(), conversationId: room, channel: 'gui', text: 'Create b.txt in a separate task.', createdAt: f.store.task(taskId)!.createdAt + 50 })
+  release.resolve(verdict('approve')); expect(await call).toBe('dispatched'); expect(g.next).toHaveBeenCalledOnce()
+})
+
 it('rechecks owner supplements before granting and never launches after cancellation', async () => {
   const f = fixture(), text = `Edit "${f.root}/note".`, started = Promise.withResolvers<void>(), verdictReady = Promise.withResolvers<string>()
   const d = delegateFixture(f, text, 'semantic', async () => { started.resolve(); return verdictReady.promise })
@@ -181,6 +265,37 @@ it('rechecks owner supplements before granting and never launches after cancella
   expect(d.worker).not.toHaveBeenCalled()
 })
 
+it.each([
+  ['realpath', '-e --', '--relative-to=/tmp'], ['stat', '', '--printf=%m'], ['cat', '', '--help'],
+])('confines every %s operand in both guard layers', (bin, flags, unsupported) => {
+  const f = fixture(), privateDir = join(f.root, 'private'), secret = join(privateDir, 'note'), outside = join(f.tmp, 'other.txt')
+  mkdirSync(privateDir); writeFileSync(secret, 'private'); writeFileSync(outside, 'outside'); writeFileSync(join(f.root, 'note.txt'), 'ok')
+  symlinkSync(outside, join(f.root, 'alias'))
+  const input = (command: string, permission: 'read-only' | 'workspace-write' = 'workspace-write') => ({ name: 'bash', arguments: { command },
+    protectedRoots: [privateDir], execution: { active: true, signal, workspacePath: f.root, permission }, sandbox: { mode: permission } })
+  const cmd = `${bin} ${flags} note.txt`
+  expect(evaluateWorkerToolCall(input(cmd))).toBeUndefined(); expect(classifySemanticCall(input(cmd)).kind).toBe('allow')
+  const readOnly = classifySemanticCall(input(cmd, 'read-only'))
+  expect(readOnly).toMatchObject({ kind: 'review', proposal: { isReadOnlyUpgrade: false, needsNativeApproval: false } })
+  if (readOnly.kind === 'review') expect(readOnly.proposal.manualReason).toBeUndefined()
+  for (const extra of [outside, secret, 'alias']) {
+    expect(evaluateWorkerToolCall(input(`${cmd} ${extra}`))?.code).toBe('STUDIO_OUTSIDE_WORKSPACE')
+    for (const permission of ['read-only', 'workspace-write'] as const) expect(classifySemanticCall(input(`${cmd} ${extra}`, permission)).kind).toBe('deny')
+  }
+  for (const bad of [`${bin} ${unsupported} note.txt`, `${cmd} | wc -l`, `${cmd} > out`, `${bin} "$HOME"`, `${bin} *.txt`, `${bin} -`, bin]) {
+    expect(evaluateWorkerToolCall(input(bad))).toBeDefined(); expect(classifySemanticCall(input(bad)).kind).not.toBe('allow')
+  }
+  if (bin === 'realpath') {
+    writeFileSync(join(f.root, '-m'), 'a literal filename')
+    expect(evaluateWorkerToolCall(input('realpath note.txt -m'))).toBeDefined()
+    for (const flag of ['-m', '--canonicalize-missing']) {
+      expect(evaluateWorkerToolCall(input(`realpath ${flag} -- new/file`))).toBeUndefined()
+      expect(evaluateWorkerToolCall(input(`realpath ${flag} -- private/new`))?.code).toBe('STUDIO_OUTSIDE_WORKSPACE')
+    }
+    expect(evaluateWorkerToolCall(input('realpath -- -m missing'))).toBeDefined()
+  }
+})
+
 it('reviews a read-only pipeline without widening; native write guidance is actionable and redlines stay synchronous',async()=>{
   const f=fixture(), {execution}=f.register('Count the entries without touching files.','read-only'), invoke=vi.fn(async()=>verdict('approve')), g=guard(f,invoke,execution)
   const command='ls -la | wc -l'
@@ -191,15 +306,54 @@ it('reviews a read-only pipeline without widening; native write guidance is acti
 })
 
 it('inspects the active worktree (not the logical checkout) but never its metadata, sibling worktree or database',async()=>{
-  const f=fixture();f.initRepo();const {execution,taskId}=f.register('Delete the obsolete note.'), resource=classifyWorkspaceResource(f.root)
+  const f=fixture('.dsh');f.initRepo();const {execution,taskId}=f.register('Delete the obsolete note.'), resource=classifyWorkspaceResource(f.root)
   const lease=f.store.concurrency.prepareGitWorktree({taskId,resource,mergeMode:'keep-branch'}), sibling=f.store.concurrency.prepareGitWorktree({taskId:randomUUID(),resource,mergeMode:'keep-branch'})
   const roots=worktreeProtectedRoots(f.store.guardProtectedRoots,f.store.concurrency.worktreeScope(taskId)); writeFileSync(join(lease.worktreePath,'note'),'worker-only content')
-  const invoke=vi.fn(async(req:GuardModelRequest)=>{const e=JSON.parse(req.userPrompt); expect(e.hostFacts.task.workspacePath).toBe(lease.worktreePath);expect(e.UNTRUSTED_DATA.readOnlyInspection[0].head).toBe('worker-only content');return verdict('approve')})
-  const g=guard(f,invoke,execution,lease.worktreePath,roots);expect(await g.dispatch('bash',{command:'rm note',description:'Delete the note'})).toBe('dispatched');expect(invoke).toHaveBeenCalledOnce()
+  const invoke = vi.fn(async (req: GuardModelRequest) => {
+    const e = JSON.parse(req.userPrompt)
+    expect(e.hostFacts.task).toMatchObject({ workspacePath: lease.effectiveWorkspacePath, logicalWorkspacePath: f.root, isIsolatedWorktree: true })
+    expect(req.systemPrompt).toContain("must NOT be treated as outside the owner's authorized directory")
+    expect(e.UNTRUSTED_DATA.readOnlyInspection[0].head).toBe('worker-only content'); return verdict('approve')
+  })
+  const g = guard(f, invoke, execution, lease.worktreePath, roots)
+  for (const grant of [{}, { sandbox_permissions: 'workspace-write', justification: 'Write the feature in the assigned worktree.' }]) {
+    await g.dispatch('write', { file_path: join(lease.effectiveWorkspacePath, 'feature.txt'), content: 'kept', ...grant })
+    await g.dispatch('edit', { file_path: 'note', old_string: 'worker', new_string: 'owner', ...grant })
+  }
+  await g.dispatch('bash', { command: `cat ${join(lease.effectiveWorkspacePath, 'note')}` })
+  expect(g.next).toHaveBeenCalledTimes(5); expect(invoke).not.toHaveBeenCalled(); expect(f.store.auditStore.listForTask(taskId)).toEqual([])
+  expect(await g.dispatch('bash', { command: 'rm note', description: 'Delete the note' })).toBe('dispatched'); expect(invoke).toHaveBeenCalledOnce()
   for(const path of [f.dbPath,sibling.worktreePath,join(sibling.worktreePath,'note'),join(lease.worktreePath,'.git')]){
     await expect(runReadOnlyInspection({workspacePath:lease.worktreePath,protectedRoots:roots,targetPaths:[path],outsideMetadata:true})).rejects.toThrow()
   }
 })
+
+it.each([['modified', true], ['staged', true], ['untracked', true], ['untracked', false]] as const)(
+  'isolates a single writer on a %s checkout before the Worker starts (overlap: %s)', async (dirty, overlap) => {
+    const f = fixture(); f.initRepo()
+    const dirtyName = dirty === 'untracked' ? 'owner.txt' : 'note', target = overlap ? dirtyName : 'note'
+    writeFileSync(join(f.root, dirtyName), 'uncommitted owner bytes\n')
+    if (dirty === 'staged') git(f.root, 'add', '--', dirtyName)
+    const head = git(f.root, 'rev-parse', 'HEAD'), status = git(f.root, 'status', '--porcelain'), index = git(f.root, 'write-tree')
+    const d = delegateFixture(f, `Write "${f.root}/${target}".`, 'semantic', async () => verdict('approve'))
+    d.worker.mockImplementation((_msg, _prompt, cwd) => { writeFileSync(join(cwd, target), 'worker bytes\n') })
+    await d.start()
+    const task = () => f.store.tasks().items[0]!
+    await vi.waitFor(() => expect(task().status).toBe(overlap ? 'blocked' : 'delivered'), { timeout: 5_000 })
+    const lease = f.store.concurrency.getTaskWorktree(task().taskId)!
+    expect(d.worker.mock.calls[0]![2]).toBe(lease.effectiveWorkspacePath); expect(lease.effectiveWorkspacePath).not.toBe(f.root)
+    expect(readFileSync(join(f.root, dirtyName), 'utf8')).toBe('uncommitted owner bytes\n'); expect(git(f.root, 'status', '--porcelain')).toBe(status)
+    if (overlap) {
+      expect(lease).toMatchObject({ mergeStatus: 'conflict', conflictReason: 'dirty_overlap', conflictFiles: [target] })
+      expect(git(f.root, 'rev-parse', 'HEAD')).toBe(head); expect(git(f.root, 'write-tree')).toBe(index)
+      expect(git(f.root, 'show', `${lease.branchName}:${target}`)).toBe('worker bytes')
+      expect(f.store.assets.readContentBuffer(lease.patchAssetId!, 4096).toString()).toContain('+worker bytes')
+      expect((await f.service.operations.pending({}, signal)).items).toContainEqual(expect.objectContaining({ kind: 'blocked', options: [...GIT_CONFLICT_CHOICES] }))
+    } else {
+      expect(lease.mergeStatus).toBe('merged'); expect(git(f.root, 'show', `HEAD:${target}`)).toBe('worker bytes')
+      expect(git(f.root, 'branch', '--list', lease.branchName)).toBe(''); expect(f.store.studio.openConfirmations()).toEqual([])
+    }
+  })
 
 it.each(['acknowledge','discard','legacy-discard','branch-moved'] as const)('settles only the exact durable Git conflict: %s',async action=>{
   const f=fixture();f.initRepo();const {execution,taskId}=f.register('Edit note.'), head=git(f.root,'rev-parse','HEAD'), resource=classifyWorkspaceResource(f.root)
