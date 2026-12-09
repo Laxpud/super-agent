@@ -42,8 +42,8 @@ function AssetPreview({ asset }: { asset: StudioAssetSummary }) {
   </div>
 }
 
-export function AssetCard({ asset, onPinned, mergePatchRef }: {
-  asset: StudioAssetSummary; onPinned?: (asset: StudioAssetSummary) => void; mergePatchRef?: Ref<HTMLDivElement>
+export function AssetCard({ asset, onPinned, showSourcePath, mergePatchRef }: {
+  asset: StudioAssetSummary; onPinned?: (asset: StudioAssetSummary) => void; showSourcePath?: boolean; mergePatchRef?: Ref<HTMLDivElement>
 }) {
   const { t } = useStudio(), action = useAction()
   const [open, setOpen] = useState(false)
@@ -63,21 +63,23 @@ export function AssetCard({ asset, onPinned, mergePatchRef }: {
   })
   return <div className="as-asset" role="group" aria-label={asset.filename} ref={mergePatchRef}
     tabIndex={mergePatchRef ? -1 : undefined} data-merge-patch={mergePatchRef ? true : undefined}>
-    <div className="as-meta"><strong>{asset.filename}</strong><span>{formatBytes(asset.sizeBytes)}</span>
-      {mergePatchRef && <span className="as-pill">{t('taskPatch')}</span>}</div>
+    <strong>{asset.filename}</strong>
     {asset.label && asset.label !== asset.filename && <span>{asset.label}</span>}
-    {onPinned && asset.storageMode === 'reference' && asset.sourcePath && <code className="as-muted">{asset.sourcePath}</code>}
-    <div className="as-meta"><span className="as-pill">{t(`assetMode.${asset.storageMode}`)}</span>
-      <span className="as-pill" data-tone={available ? 'success' : 'warn'}>{t(`assetState.${asset.state}`)}</span>
-      <span className="as-pill">{t(`assetOrigin.${asset.originChannel}`)}</span></div>
+    {showSourcePath && asset.storageMode === 'reference' && asset.sourcePath && <code className="as-muted">{asset.sourcePath}</code>}
+    <div className="as-asset-meta as-muted">
+      <span>{formatBytes(asset.sizeBytes)}</span><span>{t(`assetMode.${asset.storageMode}`)}</span><span>{t(`assetOrigin.${asset.originChannel}`)}</span>
+      {mergePatchRef && <span>{t('taskPatch')}</span>}
+      {!available && <span data-tone={asset.state === 'expired' ? 'muted' : 'warn'}>{t(`assetState.${asset.state}`)}</span>}
+    </div>
     <div className="as-actions">
       {preview && <Button aria-expanded={open} onClick={() => setOpen(!open)}>{t(open ? 'assetClosePreview' : 'assetPreview')}</Button>}
       <Button disabled={!available || action.busy} onClick={() => void download()}>{t('assetDownload')}</Button>
-      {onPinned && <Button disabled={action.busy || (asset.state === 'expired' && !asset.pinned)} onClick={() => void action.run(async () => {
+      {onPinned && <Button aria-pressed={asset.pinned} title={t(asset.pinned ? 'assetUnpin' : 'assetPin')}
+        disabled={action.busy || (asset.state === 'expired' && !asset.pinned)} onClick={() => void action.run(async () => {
         const receipt = await setAssetPinned(asset.assetId, !asset.pinned)
         if (receipt.assetId !== asset.assetId || receipt.pinned === asset.pinned) throw new StudioApiError('badResponse', 200)
         onPinned(receipt)
-      })}>{t(asset.pinned ? 'assetUnpin' : 'assetPin')}</Button>}
+      })}>{t(asset.pinned ? 'assetPinned' : 'assetPin')}</Button>}
     </div>
     {action.failure !== undefined && <FailureNotice failure={action.failure} />}
     {preview && open && <AssetPreview asset={asset} />}

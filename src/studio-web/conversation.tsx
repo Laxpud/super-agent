@@ -1,9 +1,9 @@
 /** 主时间线、独立话题和跨分页的原消息入口。 */
 import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
-import { ASSISTANT_CONVERSATION, STUDIO_TEXT_LIMIT, type StudioActivity, type StudioMessage, type StudioPending, type StudioResult } from '../studio/protocol.ts'
+import { ASSISTANT_CONVERSATION, STUDIO_TEXT_LIMIT, type StudioActivity, type StudioAssetSummary, type StudioMessage, type StudioPending, type StudioResult } from '../studio/protocol.ts'
 import { registerAssetReference, uploadAsset } from './api.ts'
 import { AssetCard, formatBytes } from './assets.tsx'
-import { GuardAudits } from './guard-audits.tsx'
+import { GuardAudits, GuardInterceptions } from './guard-audits.tsx'
 import { setSendKeyMode, useSendKeyMode } from './input-prefs.ts'
 import { Markdown } from './markdown.tsx'
 import { PendingCard } from './pending.tsx'
@@ -68,7 +68,13 @@ function Avatar({ role }: { role: StudioMessage['role'] }) {
 }
 
 type MessageGroup = 'single' | 'start' | 'middle' | 'end'
-function Message({ message, group = 'single', quoteRole, inTopic = false, focused = false, readOnly = false, children }: {
+type PinReceipt = (asset: StudioAssetSummary) => void
+function updateMessageAsset(message: StudioMessage, receipt: StudioAssetSummary): StudioMessage {
+  return message.assets?.some(asset => asset.assetId === receipt.assetId)
+    ? { ...message, assets: message.assets.map(asset => asset.assetId === receipt.assetId ? receipt : asset) } : message
+}
+function Message({ message, group = 'single', quoteRole, inTopic = false, focused = false, readOnly = false, showSynced = true, onPinned, children }: {
+  showSynced?: boolean; onPinned: PinReceipt
   message: StudioMessage; group?: MessageGroup; quoteRole?: StudioMessage['role']; inTopic?: boolean; focused?: boolean; readOnly?: boolean; children?: ReactNode
 }) {
   const { t, open } = useStudio()
@@ -77,7 +83,8 @@ function Message({ message, group = 'single', quoteRole, inTopic = false, focuse
   useEffect(() => { if (focused) original.current?.focus() }, [focused, message.id])
   const first = group === 'single' || group === 'start'
   const author = t(`role.${message.role}`)
-  const hasTools = !readOnly || !!message.source, hasStatus = !!(message.status || message.feishuDelivery)
+  const delivery = message.feishuDelivery === 'sent' && !showSynced ? undefined : message.feishuDelivery
+  const hasTools = !readOnly || !!message.source, hasStatus = !!(message.status || delivery)
   return <article ref={original} className="as-message" aria-label={author} data-role={message.role} data-message-id={message.id}
     data-group={group} data-channel={message.channel} data-focused={focused || undefined} tabIndex={focused ? -1 : undefined}>
     {first && <Avatar role={message.role} />}
@@ -91,7 +98,8 @@ function Message({ message, group = 'single', quoteRole, inTopic = false, focuse
         <div className="as-bubble">
           {message.quote && <QuoteJump conversationId={message.conversationId} id={message.quote.messageId} text={message.quote.text} role={quoteRole} />}
           {children ?? (message.text && (message.role === 'user' ? <div className="as-message-text">{message.text}</div> : <Markdown text={message.text} t={t} />))}
-          {message.assets?.map(asset => <AssetCard key={asset.assetId} asset={asset} />)}
+          {message.assets?.map(asset => <AssetCard key={asset.assetId} asset={asset}
+            onPinned={!readOnly && asset.storageMode === 'managed' && asset.state === 'available' ? onPinned : undefined} />)}
           {message.error && <p className="as-error">{message.error}</p>}
           {!!message.artifacts?.length && <div className="as-artifacts">
             {message.artifacts.map((artifact, index) => <details key={index} className="as-artifact">
@@ -106,6 +114,7 @@ function Message({ message, group = 'single', quoteRole, inTopic = false, focuse
         <summary>{message.guardApprovals.length === 1 ? t('guardApprovedOne') : t('guardApprovedMany', { count: message.guardApprovals.length })}</summary>
         <GuardAudits entries={message.guardApprovals} />
       </details>}
+      {!!message.guardInterceptions?.length && <GuardInterceptions entries={message.guardInterceptions} />}
       {(hasTools || hasStatus) && <div className="as-message-foot" data-has-status={hasStatus}>
         <div className="as-message-foot-row">
           {hasTools && <div className="as-message-tools"><div className="as-actions" role="group" aria-label={t('messageActions')}>
@@ -116,8 +125,8 @@ function Message({ message, group = 'single', quoteRole, inTopic = false, focuse
           {hasStatus && <div className="as-meta as-message-status">
             {message.status && <span className="as-pill" data-tone={message.status === 'failed' ? 'error'
               : message.status === 'interrupted' ? 'warn' : undefined}>{t(`status.${message.status}`)}</span>}
-            {message.feishuDelivery && <span className="as-pill" data-tone={message.feishuDelivery === 'unconfirmed' ? 'warn' : undefined}>
-              {t(`delivery.${message.feishuDelivery}`)}</span>}
+            {delivery && <span className="as-delivery" data-tone={delivery === 'unconfirmed' ? 'error' : delivery === 'pending' ? 'warn' : undefined}>
+              {t(`delivery.${delivery}`)}</span>}
           </div>}
         </div>
       </div>}
@@ -129,14 +138,12 @@ function Message({ message, group = 'single', quoteRole, inTopic = false, focuse
   </article>
 }
 
-function Composer({ address, refresh }: { address: Address; refresh: () => void }) {
+function Composer({ address, refresh, addFiles }: { address: Address; refresh: () => void; addFiles: (files: File[]) => void }) {
   const { drafts, call, t } = useStudio()
   const draft = useSyncExternalStore(drafts.subscribe, () => drafts.get(address), () => drafts.get(address))
   const inputId = useId()
   const input = useRef<HTMLTextAreaElement>(null)
   const picker = useRef<HTMLInputElement>(null), [showPath, setShowPath] = useState(false), [path, setPath] = useState('')
-  const addFiles = (files: File[]) => drafts.attach(address, files.map(file => ({ name: file.name,
-    load: () => uploadAsset(file, address.conversationId) })), t('assetLimit'))
   const addPath = async () => {
     if (!path.trim() || draft.attaching || draft.sending) return
     if (await drafts.attach(address, [{ name: path, load: () => registerAssetReference(path.trim(), address.conversationId) }], t('assetLimit'))) {
@@ -152,12 +159,7 @@ function Composer({ address, refresh }: { address: Address; refresh: () => void 
     if (draft.text) node.style.height = `${node.scrollHeight + node.offsetHeight - node.clientHeight}px`
   }, [draft.text])
   useEffect(() => { if (drafts.consumeFocus(address)) input.current?.focus() }, [address, draft.version, drafts])
-  return <form className="as-composer" onDragOver={event => {
-    if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = draft.sending ? 'none' : 'copy' }
-  }} onDrop={event => {
-    if (!event.dataTransfer.files.length) return
-    event.preventDefault(); void addFiles(Array.from(event.dataTransfer.files))
-  }} onSubmit={async event => {
+  return <form className="as-composer" onSubmit={async event => {
     event.preventDefault()
     if (await drafts.send(address, call)) refresh()
   }}>
@@ -226,14 +228,19 @@ function ArchivedComposer() {
   </div>
 }
 
-function TopicRoot({ conversationId, topicId, readOnly }: Required<Address> & { readOnly: boolean }) {
-  const { call, t } = useStudio()
+function TopicRoot({ conversationId, topicId, readOnly, showSynced }: Required<Address> & { readOnly: boolean; showSynced: boolean }) {
+  const { call, t, observe } = useStudio()
   const query = useMemo(() => createQuery(signal => call('message', { conversationId, id: topicId }, signal)), [call, conversationId, topicId])
   const result = useQuery(query)
+  // 话题起点不在回复页里；它的投递状态也要随该对话的更新重新读取。
+  useEffect(() => observe(event => {
+    if (event.kind === 'update' && (!event.conversationId || event.conversationId === conversationId)) query.reload()
+  }), [observe, conversationId, query])
   return <section className="as-topic-root" aria-label={t('topicRoot')}>
     <p className="as-meta">{t('topicRoot')}</p>
     <QueryStatus query={result} reload={query.reload} />
-    {result.data && <Message message={result.data} readOnly={readOnly} inTopic />}
+    {result.data && <Message message={result.data} readOnly={readOnly} inTopic showSynced={showSynced}
+      onPinned={receipt => query.reconcile(current => current && updateMessageAsset(current, receipt))} />}
   </section>
 }
 
@@ -243,7 +250,8 @@ function consecutive(a: StudioMessage, b: StudioMessage) {
 }
 
 /** 本页锚点保留待办及其决定：优先替换通知正文，否则挂在来源消息下。只有仍待处理的无锚点项留在输入框之前。 */
-function TimelineItems({ items, pending = [], refresh, readOnly, inTopic }: {
+function TimelineItems({ items, pending = [], refresh, readOnly, inTopic, latestSyncedId, onPinned }: {
+  latestSyncedId?: string; onPinned: PinReceipt
   items: StudioMessage[]; pending?: StudioPending[]; refresh: () => void; readOnly: boolean; inTopic: boolean
 }) {
   const byId = new Map(items.map(message => [message.id, message]))
@@ -267,7 +275,8 @@ function TimelineItems({ items, pending = [], refresh, readOnly, inTopic }: {
     const notice = notices.get(message.id), next = joinsPrevious[index + 1]
     const group = joinsPrevious[index] ? next ? 'middle' : 'end' : next ? 'start' : 'single'
     return <Fragment key={message.id}>
-      <Message message={message} group={group} quoteRole={message.quote && byId.get(message.quote.messageId)?.role} readOnly={readOnly} inTopic={inTopic}>
+      <Message message={message} group={group} showSynced={message.id === latestSyncedId} onPinned={onPinned}
+        quoteRole={message.quote && byId.get(message.quote.messageId)?.role} readOnly={readOnly} inTopic={inTopic}>
         {notice && <PendingCard item={notice} refresh={refresh} inMessage />}
       </Message>
       {attached.get(message.id)?.map(card)}
@@ -306,7 +315,7 @@ function activeWork(page?: StudioResult<'timeline'>) {
 
 /** 旧页固定在服务端游标上，但和最新页一样刷新卡片状态。原消息按 id 读取，不逐页遍历。 */
 export function Conversation({ view }: { view: ChatView }) {
-  const { t, call, state, open, observe } = useStudio()
+  const { t, call, state, open, observe, drafts } = useStudio()
   const { conversationId, topicId, cursors = [] } = view
   const before = cursors.at(-1)
   const query = useMemo(() => createQuery(signal => call('timeline', { conversationId, topicId, before }, signal), 4000), [call, conversationId, topicId, before])
@@ -335,7 +344,29 @@ export function Conversation({ view }: { view: ChatView }) {
   const project = projectById(state, conversationId)
   const archived = project?.state === 'archived'
   const writable = conversationId === ASSISTANT_CONVERSATION || project?.state === 'active'
-  return <section className="as-chat">
+  const latestSyncedId = result.data?.items.findLast(item => item.feishuDelivery === 'sent')?.id
+  const canCompose = writable && before === undefined
+  const addFiles = (files: File[]) => drafts.attach(view, files.map(file => ({ name: file.name,
+    load: () => uploadAsset(file, conversationId) })), t('assetLimit'))
+  const canDrop = () => canCompose && !drafts.get(view).sending
+  // 拖过子元素也会触发进出事件；最后一次离开面板或松手时才撤去提示。
+  const depth = useRef(0), [dragging, setDragging] = useState(false)
+  return <section className="as-chat" onDragEnter={event => {
+    if (!event.dataTransfer.types.includes('Files')) return
+    event.preventDefault()
+    if (canDrop() && ++depth.current === 1) setDragging(true)
+  }} onDragOver={event => {
+    if (!event.dataTransfer.types.includes('Files')) return
+    event.preventDefault(); event.dataTransfer.dropEffect = canDrop() ? 'copy' : 'none'
+  }} onDragLeave={event => {
+    if (!event.dataTransfer.types.includes('Files') || !depth.current) return
+    if (--depth.current === 0) setDragging(false)
+  }} onDrop={event => {
+    if (!event.dataTransfer.types.includes('Files')) return
+    event.preventDefault(); depth.current = 0; setDragging(false)
+    if (canDrop()) void addFiles(Array.from(event.dataTransfer.files))
+  }}>
+    {dragging && canCompose && <div className="as-drop-overlay" role="status"><strong>{t('assetDropHere')}</strong></div>}
     <PageHeading title={topicId ? `${title} · ${t('topic')}` : title}
       detail={topicId || archived ? undefined : t(conversationId === ASSISTANT_CONVERSATION ? 'assistantHint' : 'projectHint')} />
     {project && <ProjectBar project={project} refreshTimeline={query.reload} />}
@@ -346,13 +377,15 @@ export function Conversation({ view }: { view: ChatView }) {
       const node = event.currentTarget
       atBottom.current = node.scrollHeight - node.scrollTop - node.clientHeight < 64
     }}>
-      {topicId && <TopicRoot conversationId={conversationId} topicId={topicId} readOnly={!writable} />}
+      {topicId && <TopicRoot conversationId={conversationId} topicId={topicId} readOnly={!writable} showSynced={latestSyncedId === undefined} />}
       <QueryStatus query={result} reload={query.reload} />
       {result.data && !result.data.items.length && !result.data.pending?.length && <p className="as-empty">{t(topicId ? 'emptyTopic' : archived ? 'emptyArchivedChat' : 'emptyChat')}</p>}
-      {result.data && <TimelineItems {...result.data} refresh={query.reload} readOnly={!writable} inTopic={topicId !== undefined} />}
+      {result.data && <TimelineItems {...result.data} refresh={query.reload} readOnly={!writable} inTopic={topicId !== undefined}
+        latestSyncedId={latestSyncedId} onPinned={receipt => query.reconcile(current => current && { ...current,
+          items: current.items.map(message => updateMessageAsset(message, receipt)) })} />}
       {before === undefined && <Working role={role} phase={phase} />}
     </div>
-    {archived ? <ArchivedComposer /> : before === undefined && writable && <Composer address={view} refresh={query.reload} />}
+    {archived ? <ArchivedComposer /> : canCompose && <Composer address={view} refresh={query.reload} addFiles={addFiles} />}
   </section>
 }
 
@@ -366,7 +399,8 @@ export function Original({ conversationId, messageId }: { conversationId: string
     <PageHeading title={`${t('original')} · ${chatTitle(t, state, conversationId)}`} detail={t('originalHint')} />
     <QueryStatus query={result} reload={query.reload} />
     {message && <>
-      <Message message={message} focused readOnly={conversationId !== ASSISTANT_CONVERSATION && projectById(state, conversationId)?.state !== 'active'} />
+      <Message message={message} focused onPinned={receipt => query.reconcile(current => current && updateMessageAsset(current, receipt))}
+        readOnly={conversationId !== ASSISTANT_CONVERSATION && projectById(state, conversationId)?.state !== 'active'} />
       <Button onClick={() => open({ kind: 'chat', conversationId, topicId: message.topicId }, true)}>
         {t(message.topicId ? 'topic' : 'openConversation')}
       </Button>

@@ -194,7 +194,7 @@ export function classifySemanticCall(input: WorkerGuardInput): GuardClassificati
   if (worktreeScope(protectedRoots) && mode && mode !== ex.permission) return hard('STUDIO_ESCALATION_FORBIDDEN', 'An isolated worktree cannot request a broader sandbox.')
   if (name === 'write' && !text(args.content) || name === 'edit' && (!text(args.old_string) || !args.old_string
     || !text(args.new_string) || args.old_string === args.new_string || !optional(args.replace_all, x => typeof x === 'boolean'))) return bad('Invalid file mutation arguments.')
-  if (name === 'bash' && (!nonblank(args.description) || !nonblank(args.command) || !optional(args.timeoutMs, n => positive(n) && n <= 120_000)
+  if (name === 'bash' && (!optional(args.description, nonblank) || !nonblank(args.command) || !optional(args.timeoutMs, n => positive(n) && n <= 120_000)
     || !optional(args.workdir, nonblank) || !optional(args.run_in_background, v => typeof v === 'boolean'))) return bad('Invalid shell arguments.')
   if (name === 'bash' && args.run_in_background) return hard('STUDIO_TOOL_FORBIDDEN', 'Background shell jobs cannot be authorized.')
   // 只用现行规则核验常规载荷。这里的分类副本不送执行器；实际策略仍是前面核实的只读/工作区可写策略。
@@ -257,10 +257,15 @@ export function classifySemanticCall(input: WorkerGuardInput): GuardClassificati
       if (base && name === REGISTER_ARTIFACT) return hard('STUDIO_TOOL_FORBIDDEN', 'Only bound workspace files can be registered as task outputs.')
       if (base && (name === STUDIO_LIST_DIRECTORY || name === 'grep' && lstatSync(targets[0]!).isDirectory())) manualReason = 'External directory enumeration or recursive content reads require manual inspection.'
     }
-  } catch { return hard('STUDIO_TOOL_FORBIDDEN', 'Protected, aliased, missing or unverifiable target.') }
+  } catch (error) {
+    if (error instanceof WorkspacePathError && error.code === 'STUDIO_OUTSIDE_WORKSPACE') return hard(error.code, error.message)
+    return hard('STUDIO_TOOL_FORBIDDEN', 'Protected, aliased, missing or unverifiable target.')
+  }
   const readOnlyShell = name === 'bash' && ex.permission === 'read-only'
   const upgrade = mutation && !shellReadOnly && ex.permission === 'read-only', externalWrite = mutation && !shellReadOnly && targets.some(p => !inGuardRoot(root, p))
-  if (upgrade && !mode || externalWrite && mode !== 'danger-full-access') return bad('This mutation requires an explicit call-local sandbox mode and nonblank justification.')
+  if (externalWrite && mode !== 'danger-full-access') return bad("An external mutation requires sandbox_permissions: 'danger-full-access' and a nonblank justification.")
+  // 不透明 shell 未请求提权也必须展示风险；manualReason 保证模型不能把它批准为可执行动作。
+  if (upgrade && !mode && !(readOnlyShell && manualReason)) return bad("To write inside this read-only task, retry the exact call with sandbox_permissions: 'workspace-write' and a nonblank justification.")
   if (!base && !mode && !upgrade && !externalWrite && !readOnlyShell) return { kind: 'allow' }
   return { kind: 'review', proposal: { toolName: name, canonicalArgs: args, targetPaths: targets, requestedSandboxMode: mode ?? null,
     denyCode: externalWrite ? 'STUDIO_OUTSIDE_WORKSPACE' : upgrade || readOnlyShell ? 'STUDIO_READ_ONLY_VIOLATION' : base?.code ?? 'STUDIO_ESCALATION_FORBIDDEN',

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { CARD_CONTENT_BYTES, formatFeishuMarkdown, messageCards } from '../src/studio/feishu-message.ts'
+import { CARD_CONTENT_BYTES, cardWithApprovals, deliveryParts, formatFeishuMarkdown, messageCards } from '../src/studio/feishu-message.ts'
+import type { StudioGuardAuditSummary } from '../src/studio/protocol.ts'
 
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value), 'utf8')
 
@@ -61,6 +62,57 @@ describe('Feishu mobile Markdown', () => {
     const outside = '[fake] [inside] [日志][log]'
     expect(formatFeishuMarkdown(`${examples}\r\n${outside}\r\n[log]: /tmp/ok`))
       .toBe(`${examples}\r\n[fake] [inside] \`日志\`\r\n`)
+  })
+})
+
+describe('Feishu Guard approval panel', () => {
+  const approval: StudioGuardAuditSummary = { auditId: 'audit', taskId: 'task', toolName: 'write', targetSummary: 'report.md', requestedMode: null,
+    decision: 'approve', riskLevel: 'low', reason: '限定报告目录', authorizedByQuote: '请更新报告', summary: '报告', isReview: false, reviewAttempt: 0, createdAt: 1 }
+  const footer = '已由 Guard 自动放行 1 项动作，详见任务收据'
+  const oneCard = (text: string, gui: boolean, entries: StudioGuardAuditSummary[]) => {
+    const parts = Array.from(deliveryParts(text, gui, entries))
+    expect(parts).toHaveLength(1)
+    const [part] = parts
+    if (!part || !('card' in part)) throw new Error('Expected a single card')
+    expect(bytes(part.card)).toBeLessThanOrEqual(28_000)
+    return part.card
+  }
+
+  it('renders a native collapsed panel with literal, bounded mobile details and a total count', () => {
+    const second = { ...approval, toolName: 'bash', targetSummary: 'git diff', riskLevel: 'medium' as const,
+      reason: '仅查看差异', authorizedByQuote: null }
+    const { body } = oneCard('完成', false, [approval, second])
+    expect(body.elements).toEqual([{ tag: 'markdown', content: '完成' }, {
+      tag: 'collapsible_panel', expanded: false, header: { title: { tag: 'plain_text', content: '已由 Guard 自动放行 2 项动作' },
+        icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', size: '16px 16px' }, icon_position: 'right', icon_expanded_angle: -180 },
+      border: { color: 'grey', corner_radius: '6px' }, vertical_spacing: '4px', padding: '8px 10px 8px 10px',
+      elements: [{ tag: 'markdown', content: '- write · report.md（低风险）：限定报告目录；授权原话：「请更新报告」\n- bash · git diff（中风险）：仅查看差异' }],
+    }])
+    const many = Array.from({ length: 500 }, () => ({ ...approval, authorizedByQuote: '<at id=all></at>\n' + '🧪'.repeat(400) }))
+    const panel = oneCard('完成', false, many).body.elements[1] as { elements: { content: string }[] }
+    const content = panel.elements[0]!.content
+    expect(content).toContain('另有 488 项'); expect(content).not.toContain('<at'); expect(content).toContain('…')
+    expect(content).not.toContain('🧪'.repeat(64)); expect(content.isWellFormed()).toBe(true)
+  })
+
+  it.each([false, true])('keeps the detailed panel at the exact UTF-8 boundary, then compacts or falls back in-place (gui=%s)', gui => {
+    const entries = [{ ...approval, targetSummary: '🧪'.repeat(80), reason: '中'.repeat(90) }]
+    const prefix = '中🧪\\"', full = oneCard(prefix, gui, entries)
+    const exact = prefix + 'x'.repeat(28_000 - bytes(full))
+    const boundary = oneCard(exact, gui, entries)
+    expect(bytes(boundary)).toBe(28_000); expect(boundary.body.elements[1]).toEqual(full.body.elements[1])
+    const compact = oneCard(exact + 'x', gui, entries).body.elements[1]
+    expect(compact).toMatchObject({ tag: 'collapsible_panel', expanded: false, elements: [{ tag: 'markdown', content: expect.stringContaining('…') }] })
+    expect(bytes(compact)).toBeLessThan(bytes(full.body.elements[1]))
+    const summary = { tag: 'div', text: { tag: 'plain_text', content: '附件仅支持在 Web Studio 下载。' } }
+    const patched = cardWithApprovals({ ...boundary, body: { elements: [boundary.body.elements[0], summary] } }, entries)!
+    expect(patched.body.elements).toEqual([boundary.body.elements[0], summary, compact]); expect(bytes(patched)).toBeLessThanOrEqual(28_000)
+    const base = Array.from(messageCards('', gui))[0]!, block = { tag: 'div', text: { tag: 'plain_text', content: footer } }
+    const footerBoundary = 'x'.repeat(28_000 - bytes({ ...base, body: { elements: [...base.body.elements, block] } }))
+    const short = oneCard(footerBoundary, gui, entries)
+    expect(bytes(short)).toBe(28_000); expect(short.body.elements[1]).toEqual(block)
+    expect(Array.from(deliveryParts(footerBoundary + 'x', gui, entries))).toEqual([{ text: `${footerBoundary}x\n\n${footer}` }])
+    expect(Array.from(deliveryParts('完成', gui, []))).toEqual([{ card: Array.from(messageCards('完成', gui))[0] }])
   })
 })
 

@@ -33,6 +33,7 @@ export type StudioGuardDecision = 'approve' | 'escalate' | 'deny'
 export type StudioGuardRiskLevel = 'low' | 'medium' | 'high'
 /** 对话与任务详情共享这份裁决摘要；动作参数、指纹和单次许可不进入展示协议。 */
 export interface StudioGuardAuditSummary {
+  source?: 'semantic' | 'hard-redline'
   auditId: string; taskId: string; toolName: string; targetSummary: string; requestedMode: string | null
   decision: StudioGuardDecision; riskLevel: StudioGuardRiskLevel; summary: string; reason: string; authorizedByQuote: string | null
   isReview: boolean; reviewAttempt: number; createdAt: number
@@ -57,6 +58,7 @@ export interface StudioMessage {
   artifacts?: StudioArtifact[]
   assets?: StudioAssetSummary[]
   guardApprovals?: StudioGuardAuditSummary[]
+  guardInterceptions?: StudioGuardAuditSummary[]
   feishuDelivery?: 'pending' | 'sent' | 'unconfirmed'
 }
 
@@ -262,7 +264,11 @@ export const GUARD_PENDING_PREFIX = 'guard-intercept:'
 export const GUARD_PENDING_CHOICES = ['取消任务', '仅解除等待（不重放被拒动作）'] as const
 export const GUARD_PENDING_TEXT_HINT = '直接回复确认消息，或在私聊发送「取消任务 <待办 ID>」或「仅解除等待 <待办 ID>」。解除等待不会重放被拒动作。'
 
+export const GIT_CONFLICT_CHOICES = ['已知晓，自行合并', '丢弃任务分支'] as const
+export interface StudioGitConflict { reason: string; branchName: string; baseCommit?: string; conflictFiles: string[]; patchAssetId?: string }
+
 export interface StudioPending {
+  conflict?: StudioGitConflict
   id: string
   kind: 'confirmation' | 'question' | 'blocked'
   conversationId: string

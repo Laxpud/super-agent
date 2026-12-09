@@ -186,7 +186,7 @@ export function StorageSettings({ value, change, disabled, gcLocked }: Fields & 
           setReceipt({ count: result.expiredCount, size: formatBytes(result.freedBytes) }); query.reconcile(() => result.stats)
         } catch (error) { query.reload(); throw error }
       })}>{t('assetGc')}</Button></div>
-      {receipt && <p role="status" className="as-muted">{t('assetGcResult', receipt)}</p>}
+      {receipt && <p role="status" className="as-muted">{t(receipt.count ? 'assetGcResult' : 'assetGcNone', receipt)}</p>}
       {gc.failure !== undefined && <FailureNotice failure={gc.failure} />}
     </section></>
 }

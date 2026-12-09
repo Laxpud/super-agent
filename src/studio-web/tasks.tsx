@@ -193,7 +193,7 @@ function TaskDetail({ taskId, close, updated, stopped, refresh }: {
         <strong>{t('resumeConditions')}</strong><p>{task.blockedReason.resumeConditions}</p></section>}
       {(['inputs', 'outputs'] as const).map(key => task[key] && <section key={key} className="as-fields as-task-section">
         <h4>{t(`assetSection.${key}`)}</h4>
-        {task[key].length ? task[key].map(asset => <AssetCard key={asset.assetId} asset={asset}
+        {task[key].length ? task[key].map(asset => <AssetCard key={asset.assetId} asset={asset} showSourcePath
           mergePatchRef={key === 'outputs' && asset.assetId === patchId ? patchCard : undefined} onPinned={receipt => {
             query.reconcile(current => current && { ...current, [key]: current[key]?.map(item => item.assetId === receipt.assetId ? receipt : item) })
           }} />) : <p className="as-muted">{t('assetNone')}</p>}

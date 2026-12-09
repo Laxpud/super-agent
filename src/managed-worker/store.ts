@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path'
 import { backup, DatabaseSync, type SQLOutputValue } from 'node:sqlite'
 import { studioActiveTasks, studioConsultations, studioArtifacts, studioBlockingItems, studioDeliverySummary, studioHiddenIds, studioPendingRecord, studioProject, studioProjects,
   studioSession, studioTask, studioTasks, studioTaskStatusLabel } from '../studio/domain.ts'
-import { ASSISTANT_CONVERSATION, STUDIO_TEXT_LIMIT, GUARD_PENDING_CHOICES, GUARD_PENDING_PREFIX, type StudioBlockedReason, type StudioCheckResult, type StudioPending, type StudioRecordRole,
+import { ASSISTANT_CONVERSATION, GIT_CONFLICT_CHOICES, STUDIO_TEXT_LIMIT, GUARD_PENDING_CHOICES, GUARD_PENDING_PREFIX, type StudioBlockedReason, type StudioCheckResult, type StudioTaskSummary, type StudioPending, type StudioRecordRole,
   type StudioConsultation, type StudioModel, type StudioMessage, type StudioProjectSummary, type StudioRole, type StudioTaskScope, type StudioTaskStatus, type StudioWorkerPermission } from '../studio/protocol.ts'
 import { StudioAssetManager, initStudioAssetSchema, studioAssetSummary } from '../studio/assets.ts'
 import { DEFAULT_ASSET_POLICY, type StudioAssetPolicy } from '../studio/settings-protocol.ts'
@@ -21,7 +21,8 @@ import { ProjectStore } from './project-store.ts'
 import { CURRENT_STUDIO_VERSION, unlinkIfPresent, V1_TABLES, V2_TABLES, validateForeignKeys, validateStudioDatabase } from './sqlite-state.ts'
 import { StudioGuardAuditStore, buildGuardEvidenceBundle } from './semantic-guard.ts'
 import { readRouteControl } from '../studio/owner-text.ts'
-import type { SemanticProposal, WorkerGuardDenial } from './worker-guard.ts'
+import { guardActionFingerprint, type SemanticProposal, type WorkerGuardDenial } from './worker-guard.ts'
+import { evidenceExcerpt } from './worker-evidence.ts'
 import { WorkspaceConcurrencyManager } from './workspace-concurrency.ts'
 import { canonicalizeWorkspaceRoot, protectedHostRoots } from './workspace.ts'
 
@@ -349,6 +350,7 @@ export interface StudioTaskInput {
   assetIds?: string[]
   retryTaskId?: string; routeId?: string | null; model?: StudioModel; newStrategy?: string; newEvidence?: string
 }
+export type TaskConfirmation = Omit<StudioPending, 'id' | 'taskId'>
 export interface StudioExecution {
   taskId: string; executionEpoch: number; authorizationVersion: number; sessionId: string; runId: string; managementEpoch: number | null
 }
@@ -659,7 +661,7 @@ export class ManagedWorkerStore {
     this.assets.bindToTask(scoped, taskId, input.projectId)
   }
 
-  registerTask(input: StudioTaskInput, confirmation?: Omit<StudioPending, 'id' | 'taskId'>, finishing?: (id: string) => boolean): { taskId: string; created: boolean } {
+  registerTask(input: StudioTaskInput, confirmation?: TaskConfirmation, finishing?: (id: string) => boolean, deferConfirmation = false): { taskId: string; created: boolean } {
     return this.write(() => {
       if (input.projectId !== null) {
         const current = this.projects.currentLeader(input.leader?.sessionId ?? '')
@@ -715,7 +717,7 @@ export class ManagedWorkerStore {
         if (input.projectId) this.#db.prepare(`UPDATE studio_project_forward SET status = 'delegated' WHERE project_message_id = ?
           AND project_id = ? AND management_epoch = ? AND status = 'running'`).run(input.requestId, input.projectId, input.leader?.managementEpoch ?? null)
         this.bindTaskInputs(input, id)
-        if (confirmation) this.studio.addPendingInTx({ ...confirmation, id: `${TASK_WRITE_PENDING_PREFIX}${id}:${version}`, taskId: id })
+        if (confirmation && !deferConfirmation) this.studio.addPendingInTx({ ...confirmation, id: `${TASK_WRITE_PENDING_PREFIX}${id}:${version}`, taskId: id })
         return { taskId: id, created: true }
       }
       const taskId = randomUUID()
@@ -731,11 +733,26 @@ export class ManagedWorkerStore {
         WHERE project_message_id = ? AND project_id = ? AND management_epoch = ? AND status = 'running'`)
         .run(input.requestId, input.projectId, input.leader?.managementEpoch ?? null)
       this.bindTaskInputs(input, taskId)
-      if (confirmation) {
+      if (confirmation && !deferConfirmation) {
         this.studio.addPendingInTx({ ...confirmation, id: `${TASK_WRITE_PENDING_PREFIX}${taskId}`, taskId })
         this.#notifyForwardTaskInTx(taskId, true)
       }
       return { taskId, created: true }
+    })
+  }
+
+  /** 审查尚未发卡的本次写授权；晚到的裁决不能恢复已取消、已换任或已重试的任务。 */
+  settleWriteGrant(taskId: string, version: number, decision: 'approve' | 'deny' | 'escalate', summary: string, card: TaskConfirmation): boolean {
+    return this.write(() => {
+      const task = this.task(taskId)
+      if (task?.status !== 'waiting_approval' || task.permission !== 'workspace-write' || task.authorizationVersion !== version) return false
+      const id = `${TASK_WRITE_PENDING_PREFIX}${taskId}${version === 1 ? '' : `:${version}`}`
+      if (this.studio.pendingItem(id)) return false
+      if (decision === 'escalate') this.studio.addPendingInTx({ ...card, createdAt: Date.now(), id, taskId, guardSummary: summary })
+      else this.#db.prepare(`UPDATE studio_task SET status=?, authorization_version=authorization_version+1, updated_at=?, result_summary=? WHERE task_id=?`)
+        .run(decision === 'approve' ? 'queued' : 'cancelled', studioNow(), decision === 'deny' ? summary : null, taskId)
+      this.#notifyForwardTaskInTx(taskId, decision === 'escalate')
+      return true
     })
   }
 
@@ -790,7 +807,7 @@ export class ManagedWorkerStore {
       : detail?.slice(0, 1_000).toWellFormed()
     return this.studio.forwardNoticeInTx(route, `${task.taskId}:${task.status}:${task.authorizationVersion}`,
       `项目「${route.projectName}」｜受理 ${route.forwardId}｜任务 ${task.taskId}：${studioTaskStatusLabel[task.status]}。${summary ? `\n${summary}` : ''}`,
-      status, skipFeishu, task.status === 'delivered' ? taskId : undefined)
+      status, skipFeishu, task.status === 'delivered' || task.guardAudits?.some(a => a.decision !== 'escalate') ? taskId : undefined)
   }
 
   /** 仅投递宿主保存的原请求、当前所有者原文与标明来源的策略材料，不从模型自述恢复授权。 */
@@ -883,9 +900,24 @@ export class ManagedWorkerStore {
   }
 
   /** 由派工的原生消息 ID 反查经过认证的入口原文；项目转发只接受已登记且正文相同的原始用户消息。 */
-  guardEvidence(execution: StudioExecution, proposedCall: SemanticProposal) {
+  guardEvidence(execution: StudioExecution, proposedCall: SemanticProposal, effectiveWorkspacePath?: string) {
     if (!this.executionCurrent(execution)) throw new StudioError('STUDIO_EXECUTION_INACTIVE', 'Stale Guard execution.')
-    const t = this.task(execution.taskId)!, room = t.conversationId
+    const t = this.task(execution.taskId)!
+    return this.taskGuardEvidence(t, proposedCall, execution.executionEpoch, effectiveWorkspacePath ?? t.workspacePath)
+  }
+
+  writeGrantEvidence(taskId: string, version: number) {
+    const t = this.task(taskId)
+    if (!t?.workspacePath || t.permission !== 'workspace-write' || t.status !== 'waiting_approval' || t.authorizationVersion !== version) {
+      throw new StudioError('STUDIO_EXECUTION_INACTIVE', 'Stale task write grant.')
+    }
+    return this.taskGuardEvidence({ ...t, permission: 'read-only' }, { toolName: 'workspace-write', canonicalArgs: { workspacePath: t.workspacePath },
+      denyCode: 'STUDIO_READ_ONLY_VIOLATION', targetPaths: [t.workspacePath], requestedSandboxMode: 'workspace-write', isReadOnlyUpgrade: true,
+      needsNativeApproval: false }, this.nextExecutionEpoch(taskId), t.workspacePath)
+  }
+
+  private taskGuardEvidence(t: StudioTaskSummary, proposedCall: SemanticProposal, executionEpoch: number, workspacePath: string | null) {
+    const room = t.conversationId
     const messageId = t.sourceMessageId?.startsWith(STUDIO_OWNER_PREFIX) ? t.sourceMessageId.slice(STUDIO_OWNER_PREFIX.length) : null
     const source = messageId && this.studio.message(room, messageId)
     const route = source && source.channel === 'studio' ? this.studio.forwardByProjectMessage(source.id) : undefined
@@ -903,8 +935,23 @@ export class ManagedWorkerStore {
     const ownerRevocations = [...ownerSupplements.filter(m => readRouteControl(m.text) || /(?:撤销|禁止|不得|不要|不允许|\brevoke\b|\bdo not\b|\bdon't\b|\bno longer\b)/iu.test(m.text)).map(m => m.text),
       ...decisions.map(r => `Recorded owner authorization decision: ${String(r.answer)}`)]
       .map(text => ({ taskId: t.taskId, authorizationVersion: t.authorizationVersion, text }))
-    return buildGuardEvidenceBundle({ task: { ...t, messageId, executionEpoch: execution.executionEpoch }, proposedCall,
+    return buildGuardEvidenceBundle({ task: { ...t, messageId, executionEpoch, workspacePath }, proposedCall,
       ownerRequestText, ownerSupplements, ownerRevocations, activePreferences: this.memory.forPrompt(t.projectId, -1).items })
+  }
+
+  /** 硬红线不送模型；审计只保存工具、命令或路径和宿主拒绝理由，不记录文件内容或 justification。 */
+  recordHardRedline(execution: StudioExecution, name: string, args: unknown, refusal: WorkerGuardDenial): void {
+    if (!['STUDIO_TOOL_FORBIDDEN', 'STUDIO_OUTSIDE_WORKSPACE', 'STUDIO_ESCALATION_FORBIDDEN'].includes(refusal.code)) return
+    this.write(() => {
+      if (!this.executionCurrent(execution)) return
+      const task = this.task(execution.taskId)!, fields = args as Record<string, unknown> | null
+      const target = [fields?.command, fields?.file_path, fields?.path, fields?.workdir, task.workspacePath].find(v => typeof v === 'string')
+      this.auditStore.recordHardDenial({ taskId: task.taskId, projectId: task.projectId, conversationId: task.conversationId,
+        messageId: this.#latestSource(task.taskId, task.sourceMessageId) ?? null, toolName: name.slice(0, 128),
+        executionEpoch: execution.executionEpoch, authorizationVersion: execution.authorizationVersion,
+        targetSummary: evidenceExcerpt(String(target ?? name), 1000), reason: refusal.reason.slice(0, 1000), requestedMode: null,
+        actionFingerprint: guardActionFingerprint(name, args, refusal.code) })
+    })
   }
 
   /** 只记录这次拒绝；未到止损阈值的执行仍可改走安全路径或复核，不建立权限卡或改变任务版本。 */
@@ -968,7 +1015,7 @@ export class ManagedWorkerStore {
       this.studio.addPendingInTx({ id, kind: 'confirmation', taskId: task.taskId, conversationId,
         ...(user?.role === 'user' && (!source?.topicId || source.topicId === topicId) && { messageId: user.id, ...(topicId && { topicId }) }),
         ...(guardSummary && { guardSummary }), requester: 'Agent Studio', title: `Worker 操作已拦截（${denial.code}）`,
-        detail: `原因：${denial.reason}\n动作：${actionSummary.slice(0, 240).toWellFormed()}\n旧执行已撤权。解除等待不会重放该动作；如需继续，请另发合规范围的新请求。`,
+        detail: `原因：${denial.reason}\n${guardSummary ? '' : '动作：'}${actionSummary.slice(0, 2_000).toWellFormed()}\n旧执行已撤权。解除等待不会重放该动作；如需继续，请另发合规范围的新请求。`,
         options: [...GUARD_PENDING_CHOICES], acceptsText: false, mobile: 'card', state: 'pending', createdAt: Date.now() })
       this.#notifyForwardTaskInTx(task.taskId, true)
       return id
@@ -1007,6 +1054,34 @@ export class ManagedWorkerStore {
       this.#db.prepare("UPDATE studio_task_execution SET ended_at = ?, outcome = 'blocked' WHERE task_id = ? AND ended_at IS NULL").run(at, taskId)
       this.#notifyForwardTaskInTx(taskId)
       return true
+    })
+  }
+
+  /** 按卡片绑定的授权版本处理 Git 冲突；确认自行合并不宣称已合并，丢弃只影响任务分支。 */
+  resolveGitConflict(id: string, taskId: string, version: number, value: string, by: 'gui' | 'feishu'): StudioPending | undefined {
+    return this.write(() => {
+      const card = this.studio.pendingItem(id), task = this.task(taskId), lease = this.concurrency.getTaskWorktree(taskId)
+      if (card?.kind !== 'blocked' || card.state !== 'pending' || card.taskId !== taskId || id !== `task-block:${taskId}:${version}`
+        || task?.status !== 'blocked' || task.authorizationVersion !== version || !card.conflict || lease?.mergeStatus !== 'conflict'
+        || lease.branchName !== card.conflict.branchName || lease.baseCommit !== card.conflict.baseCommit || lease.patchAssetId !== (card.conflict.patchAssetId ?? null)) return
+      if (!GIT_CONFLICT_CHOICES.some(choice => choice === value)) throw new StudioError('INVALID_ANSWER', 'Choose a Git conflict action.')
+      const discard = value === GIT_CONFLICT_CHOICES[1]
+      if (discard) {
+        try {
+          // 强制丢弃前确认补丁仍可实际下载，不能只信任历史 asset ID。
+          if (!lease.patchAssetId) throw new Error('Missing preserved patch.')
+          const { record } = this.assets.openContent(lease.patchAssetId)
+          if (record.taskId !== taskId || record.originChannel !== 'worktree' || record.direction !== 'output') throw new Error('Invalid patch provenance.')
+          this.concurrency.discardTaskBranch(taskId, record.sha256)
+        } catch { throw new StudioError('GIT_BRANCH_CHANGED', 'The preserved branch or patch could not be verified. No discard was confirmed.', 409) }
+      }
+      const note = discard ? `所有者已丢弃任务分支 ${lease.branchName}，补丁仍保留。` : `所有者已知晓，将自行合并 ${lease.branchName}；任务分支已保留。`
+      this.#db.prepare(`UPDATE studio_task SET status=?, authorization_version=authorization_version+1, blocked_reason=NULL, result_summary=?, updated_at=? WHERE task_id=?`)
+        .run(discard ? 'cancelled' : 'interrupted', note, studioNow(), taskId)
+      const settled = this.studio.settleTaskPendingInTx(id, 'resolved', value, by)
+      if (!settled) throw new Error('Git decision lost its pending item.')
+      this.#notifyForwardTaskInTx(taskId)
+      return settled
     })
   }
 

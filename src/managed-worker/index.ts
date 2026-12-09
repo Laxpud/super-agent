@@ -64,7 +64,7 @@ export interface StudioHostConfig {
 
 /** 没有代批模型时保留 V1 原有的权限与工具展示；不借用普通 Worker 路由或宿主默认模型。 */
 export function semanticGuardModel(config: Pick<StudioHostConfig, 'guardMode' | 'guardModel' | 'workerModelRoutes'>): StudioModel | undefined {
-  if ((config.guardMode ?? DEFAULT_GUARD_MODE) !== 'semantic') return
+  if ((config.guardMode ?? DEFAULT_GUARD_MODE) !== 'semantic' || config.guardModel === null) return
   const route = config.guardModel ?? config.workerModelRoutes.find(r => r.allowedRoles?.includes('guard'))
   return route && { provider: route.provider, model: route.model, ...(route.reasoningEffort && { reasoningEffort: route.reasoningEffort }) }
 }
@@ -315,9 +315,13 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
   if (guardModel) assistant.semantic = new StudioGuardRuntime({
     store, model: guardModel, maxReviews: config.guardMaxReviews ?? DEFAULT_GUARD_MAX_REVIEWS,
     execution: agent => !revokedExecutions.has(agent) && ready(agent, 'worker') && assistant.executionCurrent(agent) ? assistant.workerAuthority(agent)?.execution : undefined,
+    inspection: agent => {
+      const active = assistant.workerAuthority(agent)
+      return active?.workspacePath ? { workspacePath: active.workspacePath, protectedRoots: active.workspace.scope ? active.protectedRoots : store.guardProtectedRoots } : undefined
+    },
     classify: (agent, call) => workerClassification(agent, call), observe: (exec, proposal) => { assistant.guardFileBaseline(exec, proposal); assistant.observeDispatch(exec, proposal) },
     invoke: async (request, projectId) => (await assistant.advisor.isolatedTurn({ ...request, projectId, current: () => channelReady() && !writesPaused() })).text,
-    intercept: (agent, refusal, fp, summary) => intercept(agent, refusal, fp, '语义 Guard 转人工确认', summary),
+    intercept: (agent, refusal, fp, summary, action) => intercept(agent, refusal, fp, action, summary),
     denied(agent, fingerprint) {
       const active = assistant.workerExecution(agent)
       if (active && store.recordSemanticDenial(active.execution, fingerprint, active.evidence.result())) { revoke(agent); sessions.notifyForwardTask(active.execution.taskId) }
@@ -421,6 +425,11 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
     if (taskId && store.auditStore.isReviewInFlight(taskId)) return { kind: 'deny', refusal: {
       code: 'STUDIO_TOOL_FORBIDDEN', reason: 'No action may execute during a correction review.', needsOwnerDecision: false } }
     const decision = workerClassification(agent, exec)
+    assistant.semantic?.observeProposal(agent, decision, exec)
+    if (!assistant.semantic && decision.kind === 'deny') {
+      const active = assistant.workerExecution(agent)
+      if (active?.active) store.recordHardRedline(active.execution, exec.name, exec.arguments, decision.refusal)
+    }
     if (decision.kind === 'deny' && decision.refusal.needsOwnerDecision) intercept(agent, decision.refusal,
       guardActionFingerprint(exec.name, exec.arguments, decision.refusal.code), summarizeGuardAction(exec.name))
     return decision
@@ -441,7 +450,6 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
       if (record?.role === 'advisor') return denied
       if (role === 'worker') {
         const decision = classifyOrIntercept(agent, exec)
-        assistant.semantic?.observeProposal(agent, decision)
         return decision.kind === 'deny' ? workerGuardResult(decision.refusal) : undefined
       }
       if (!role || exec.parent !== undefined || !ready(agent, role) || !sessions.canAsk(agent)) return denied

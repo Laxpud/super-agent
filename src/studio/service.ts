@@ -386,7 +386,7 @@ export class StudioService {
     if (this.runtime?.draining() || this.runtime?.probation?.()) return
     const current = new Map(this.domain.studioBlockingItems().map(item => [item.id, item]))
     const previous = new Map(this.store.openBlockers().map(item => [item.id, item]))
-    for (const item of current.values()) if (!previous.has(item.id)) this.store.addPending(item)
+    for (const item of current.values()) if (!previous.has(item.id) || item.conflict && !previous.get(item.id)?.conflict) this.store.addPending(item)
     for (const item of previous.values()) if (!current.has(item.id)) this.store.settlePending(item.id, 'expired')
   }
 
@@ -410,6 +410,12 @@ export class StudioService {
     const item = this.store.pendingItem(id)
     if (!target || !item || item.kind !== 'blocked' || item.state !== 'pending' || item.taskId !== target.taskId) {
       throw new StudioError('BLOCK_NOT_CURRENT', 'The task is no longer waiting on this block.', 409)
+    }
+    if (item.conflict) {
+      const settled = this.domain.resolveGitConflict(id, target.taskId, target.version, value, channel)
+      if (!settled) throw new StudioError('BLOCK_NOT_CURRENT', 'The Git conflict is no longer current.', 409)
+      this.sessions.terminateInvalidated([target.taskId]); this.wake()
+      return settled
     }
     if (!value.trim() || value.length > 1_000 || !value.isWellFormed() || value.includes('\0')) {
       throw new StudioError('INVALID_ANSWER', 'Describe the condition you verified in at most 1000 characters.')
@@ -578,7 +584,10 @@ export class StudioService {
   private answerCard({ scope, messageId, pendingId, value }: Parameters<StudioFeishuPort['answer']>[0]): boolean {
     const item = this.store.feishuQuestion(scope, messageId)
     if (!item || item.id !== pendingId || item.state !== 'pending' || item.mobile !== 'card' || !item.options.includes(value)) return false
-    try { return this.answerConfirmation(item.id, value, 'feishu', 'card').state === 'resolved' }
+    try {
+      this.assertAccepting()
+      return (item.kind === 'blocked' && item.conflict ? this.answerBlock(item.id, value, 'feishu') : this.answerConfirmation(item.id, value, 'feishu', 'card')).state === 'resolved'
+    }
     catch (error) { if (error instanceof StudioError) return false; throw error }
   }
 

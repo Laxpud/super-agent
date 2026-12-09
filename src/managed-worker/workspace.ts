@@ -27,6 +27,45 @@ function within(root: string, target: string): boolean {
   return !isAbsolute(rel) && rel.split(sep)[0] !== '..'
 }
 
+/** 只采纳完整的绝对路径词元；文件可以指明所属项目，但不能据此把系统顶层目录当作工作区。 */
+export function namesWorkspace(request: string, workspace: string): boolean {
+  if (!request.isWellFormed() || request.includes('\0') || !isAbsolute(workspace) || parts(workspace).includes('..')) return false
+  const quotes = new Map([['`', '`'], ['"', '"'], ["'", "'"], ['“', '”'], ['‘', '’'], ['「', '」'], ['『', '』']])
+  // 保留已有目录（包括带空格的目录）在原文中的精确匹配。
+  for (let from = 0; from < request.length; ) {
+    const at = request.indexOf(workspace, from)
+    if (at < 0) break
+    const before = request.charAt(at - 1), after = request.charAt(at + workspace.length)
+    if (before && quotes.get(before) === after || (!before || /[\s(（:：=,，。；;]/u.test(before)) && (!after || /[\s)）:：,，。；;]/u.test(after))) return true
+    from = at + 1
+  }
+  // 尚未创建的文件按最近的真实祖先解析；断链或访问错误都不能用作授权。
+  const canonical = (path: string): string => {
+    const suffix: string[] = []
+    for (let cursor = resolve(path); ; cursor = dirname(cursor)) {
+      try { return join(realpathSync.native(cursor), ...suffix) }
+      catch (error) {
+        if (!missing(error) || existing(cursor) || cursor === dirname(cursor)) throw error
+        suffix.unshift(parse(cursor).base)
+      }
+    }
+  }
+  let root: string
+  try { assertPath(workspace); root = canonical(workspace) } catch { return false }
+  if ([root, resolve(workspace)].some(p => parts(p.slice(parse(p).root.length)).length < 2)) return false
+  const tokens = /`([^`\n]+)`|"([^"\n]+)"|'([^'\n]+)'|“([^”\n]+)”|‘([^’\n]+)’|「([^」\n]+)」|『([^』\n]+)』|(?:^|[\s(（:：=,，。；;])((?:[a-z]:[\\/]|\/)[^\s)）:：,，。；;`"'“”‘’「」『』]*)/giu
+  for (const token of request.matchAll(tokens)) {
+    const raw = token.slice(1).find(Boolean)
+    if (!raw || !isAbsolute(raw) || parts(raw).includes('..')) continue
+    try {
+      assertPath(raw)
+      const target = canonical(raw)
+      if (target !== root && within(root, dirname(target))) return true
+    } catch { /* 不可核实的路径不代表其工作区。 */ }
+  }
+  return false
+}
+
 function assertPath(value: string): void {
   if (typeof value !== 'string' || !value.trim() || !value.isWellFormed() || value.includes('\0')) {
     throw invalid('A non-empty, valid workspace path is required.')
@@ -70,7 +109,7 @@ export function worktreeProtectedRoots(roots: readonly string[], scope: Worktree
   return scoped
 }
 export const worktreeScope = (roots: readonly string[]) => worktreeScopes.get(roots)
-function protectedTarget(root: string, target: string, roots: readonly string[]): boolean {
+export function protectedTarget(root: string, target: string, roots: readonly string[]): boolean {
   const scope = worktreeScope(roots)
   return roots.some(host => within(host, target) && !(scope && root === scope.effectiveWorkspacePath
     && within(host, scope.worktreePath) && within(root, target)))

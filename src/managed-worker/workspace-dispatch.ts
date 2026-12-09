@@ -141,7 +141,7 @@ export class WorkspaceDispatch {
         }
       }
     }, beforeMerge: current })
-    if (result.patchText) this.store.write(() => {
+    if (result.patchText !== undefined) this.store.write(() => {
       const patch = this.store.assets.storeManagedBuffer({ taskId, conversationId, projectId, filename: `${result.branchName.replaceAll('/', '-')}.patch`,
         mimeType: 'text/x-diff', direction: 'output', originChannel: 'worktree', buffer: Buffer.from(result.patchText!) })
       manager.setPatchAssetId(taskId, patch.assetId)

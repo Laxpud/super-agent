@@ -26,6 +26,7 @@ export type StudioPendingInput = Omit<StudioPending, 'recordSessionId'>
 export interface StudioFeishuDelivery {
   outputs?: StudioAssetSummary[]
   guardApprovals?: StudioGuardAuditSummary[]
+  guardInterceptions?: StudioGuardAuditSummary[]
   id: string
   kind: 'message' | 'pending' | 'pending-update'
   text?: string
@@ -246,6 +247,7 @@ interface PendingRow {
   title: string
   detail: string
   guard_summary: string | null
+  conflict_json: string | null
   options: string
   accepts_text: number
   mobile: StudioPending['mobile']
@@ -284,7 +286,7 @@ const MESSAGES = `SELECT m.*, link.output_task_id, COALESCE(m.source_session_id,
   FROM agent_studio_message m LEFT JOIN agent_studio_reply_segment seg ON seg.message_id = m.id
     LEFT JOIN agent_studio_delivery_task link ON link.message_id = m.id`
 
-function decodeMessage(row: MessageRow, guardApprovals?: StudioGuardAuditSummary[]): StudioMessage {
+function decodeMessage(row: MessageRow): StudioMessage {
   const delivery = row.feishu_delivery
   return {
     id: row.id, sequence: row.sequence, conversationId: row.conversation_id, role: row.role, channel: row.channel,
@@ -298,7 +300,6 @@ function decodeMessage(row: MessageRow, guardApprovals?: StudioGuardAuditSummary
       source: { sessionId: row.resolved_session_id, eventSeq: row.resolved_event_seq },
     }),
     ...(row.artifacts !== null && { artifacts: JSON.parse(row.artifacts) as StudioArtifact[] }),
-    ...(guardApprovals?.length ? { guardApprovals } : {}),
     ...(delivery !== null && { feishuDelivery: delivery === 'queued' || delivery === 'claimed' ? 'pending' : delivery }),
   }
 }
@@ -308,6 +309,7 @@ function decodePending(row: PendingRow): StudioPending {
     id: row.id, kind: row.kind, conversationId: row.conversation_id, requester: row.requester,
     title: row.title, detail: row.detail, options: JSON.parse(row.options) as string[], acceptsText: row.accepts_text === 1,
     mobile: row.mobile, state: row.state, createdAt: row.created_at,
+    ...(row.conflict_json ? { conflict: JSON.parse(row.conflict_json) as NonNullable<StudioPending['conflict']> } : {}),
     ...(row.guard_summary ? { guardSummary: row.guard_summary } : {}),
     ...(row.topic_id !== null && { topicId: row.topic_id }), ...(row.message_id !== null && { messageId: row.message_id }),
     ...(row.task_id !== null && { taskId: row.task_id }), ...(row.answer !== null && { answer: row.answer }),
@@ -361,6 +363,9 @@ export class StudioStore {
         message_id TEXT PRIMARY KEY REFERENCES agent_studio_message(id), output_task_id TEXT NOT NULL) STRICT`)
       if (!db.prepare("SELECT 1 FROM pragma_table_info('agent_studio_pending') WHERE name = 'guard_summary'").get()) {
         db.exec('ALTER TABLE agent_studio_pending ADD COLUMN guard_summary TEXT')
+      }
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('agent_studio_pending') WHERE name = 'conflict_json'").get()) {
+        db.exec('ALTER TABLE agent_studio_pending ADD COLUMN conflict_json TEXT')
       }
       if (assets) db.exec(`CREATE TABLE IF NOT EXISTS studio_delivered_asset (
         message_id TEXT NOT NULL REFERENCES agent_studio_message(id), asset_id TEXT NOT NULL REFERENCES studio_asset(asset_id),
@@ -432,13 +437,15 @@ export class StudioStore {
     return studioGuardAudits(this.db, [taskId], true).get(taskId) ?? []
   }
 
-  private approvals(row: MessageRow, byTask?: ReadonlyMap<string, StudioGuardAuditSummary[]>): StudioGuardAuditSummary[] {
-    if (!row.output_task_id) return []
-    return byTask ? byTask.get(row.output_task_id) ?? [] : this.taskGuardApprovals(row.output_task_id)
+  private guardReceipts(row: MessageRow, byTask?: ReadonlyMap<string, StudioGuardAuditSummary[]>) {
+    if (!row.output_task_id) return {}
+    const audits = (byTask ?? studioGuardAudits(this.db, [row.output_task_id])).get(row.output_task_id) ?? []
+    const guardApprovals = audits.filter(item => item.decision === 'approve'), guardInterceptions = audits.filter(item => item.decision === 'deny')
+    return { ...(guardApprovals.length && { guardApprovals }), ...(guardInterceptions.length && { guardInterceptions }) }
   }
 
   private view(row: MessageRow, byTask?: ReadonlyMap<string, StudioGuardAuditSummary[]>): StudioMessage {
-    const message = decodeMessage(row, this.approvals(row, byTask))
+    const message = { ...decodeMessage(row), ...this.guardReceipts(row, byTask) }
     const assets = row.role === 'user' ? this.assets?.list({ messageId: row.id, direction: 'input' }).map(studioAssetSummary) : this.deliveredAssets(row.id)
     return assets?.length ? { ...message, assets } : message
   }
@@ -597,8 +604,8 @@ export class StudioStore {
     const rows = this.db.prepare(`${MESSAGES} WHERE m.conversation_id = ? AND m.topic_id IS ? ${before === undefined ? '' : 'AND m.sequence < ?'}
       ORDER BY m.sequence DESC LIMIT ?`).all(conversationId, topicId ?? null, ...(before === undefined ? [] : [before]), STUDIO_PAGE_SIZE + 1) as unknown as MessageRow[]
     const taskIds = rows.slice(0, STUDIO_PAGE_SIZE).flatMap(row => row.output_task_id ? [row.output_task_id] : [])
-    const approvals = studioGuardAudits(this.db, taskIds, true)
-    return page(rows, row => this.view(row, approvals), row => row.sequence, true)
+    const audits = studioGuardAudits(this.db, taskIds)
+    return page(rows, row => this.view(row, audits), row => row.sequence, true)
   }
 
   /** 即使长轮次的原请求已经翻出最新页，也保留该时间线的工作态；不跨话题选择。 */
@@ -753,7 +760,7 @@ export class StudioStore {
       const duplicate = this.messageBySource(source)
       if (duplicate) {
         if (duplicate.role === 'user' || duplicate.reply_to !== request.id) throw new Error('Studio reply source already belongs to another message')
-        return decodeMessage(duplicate, this.approvals(duplicate))
+        return this.view(duplicate)
       }
     }
     const id = randomUUID()
@@ -871,13 +878,19 @@ export class StudioStore {
     const existing = this.pendingRow(item.id)
     if (existing) {
       if (existing.conversation_id !== item.conversationId) throw new Error('Studio pending item already belongs to another conversation')
+      if (existing.state === 'pending' && existing.kind === 'blocked' && item.conflict && !existing.conflict_json) {
+        this.db.prepare(`UPDATE agent_studio_pending SET conflict_json=?, title=?, detail=?, options=?, mobile=?, accepts_text=0 WHERE id=?`)
+          .run(JSON.stringify(item.conflict), item.title, item.detail, JSON.stringify(item.options), item.mobile, item.id)
+        this.enqueuePendingUpdate(item.id)
+        return decodePending(this.pendingRow(item.id)!)
+      }
       return decodePending(existing)
     }
     requireTime(item.createdAt, 'pending item timestamp')
     this.db.prepare(`INSERT INTO agent_studio_pending (id, kind, conversation_id, topic_id, message_id, task_id, requester,
-      title, detail, guard_summary, options, accepts_text, mobile, state, created_at, answer, answered_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      title, detail, guard_summary, conflict_json, options, accepts_text, mobile, state, created_at, answer, answered_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(item.id, item.kind, item.conversationId, item.topicId ?? null, item.messageId ?? null, item.taskId ?? null, item.requester,
-        item.title, item.detail, item.guardSummary || null, JSON.stringify(item.options), Number(item.acceptsText), item.mobile, item.state, item.createdAt,
+        item.title, item.detail, item.guardSummary || null, item.conflict ? JSON.stringify(item.conflict) : null, JSON.stringify(item.options), Number(item.acceptsText), item.mobile, item.state, item.createdAt,
         item.answer ?? null, item.answeredBy ?? null)
     if (item.kind === 'confirmation' && item.messageId) {
       const request = this.messageRow(item.messageId, item.conversationId)
@@ -1088,7 +1101,7 @@ export class StudioStore {
   findMessageByFeishuRemoteId(remoteId: string, scope?: string): StudioMessage | undefined {
     this.assertReadable()
     const binding = this.binding(scope), row = binding && this.feishuMessageRow(binding.generation, remoteId)
-    return row && decodeMessage(row, this.approvals(row))
+    return row && this.view(row)
   }
 
   feishuMessage(scope: string, remoteId: string): StudioMessage | undefined {
@@ -1099,7 +1112,7 @@ export class StudioStore {
     this.assertReadable()
     const binding = this.binding(scope)
     const root = binding && this.threadRoot(binding.generation, threadId)
-    return root && decodeMessage(root, this.approvals(root))
+    return root && this.view(root)
   }
 
   feishuQuestion(scope: string, remoteId: string): StudioPending | undefined {
@@ -1142,8 +1155,8 @@ export class StudioStore {
         if (row.kind === 'message') {
           const message = this.messageRow(row.message_id!)!
           const text = message.quote_text === null ? message.text : `引用：${message.quote_text}\n\n${message.text}`
-          const outputs = this.deliveredAssets(message.id), guardApprovals = this.approvals(message)
-          delivery = { id: row.id, kind: row.kind, text, ...(outputs.length > 0 && { outputs }), ...(guardApprovals.length ? { guardApprovals } : {}),
+          const outputs = this.deliveredAssets(message.id)
+          delivery = { id: row.id, kind: row.kind, text, ...(outputs.length > 0 && { outputs }), ...this.guardReceipts(message),
             channel: message.channel === 'gui' ? 'gui' : 'studio',
             ...(row.parent_remote !== null && { parentId: row.parent_remote, ...(message.topic_id === null ? { inThread: false } : {}) }) }
         } else {

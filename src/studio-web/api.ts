@@ -88,7 +88,8 @@ const assetList = (v: unknown) => items(v, asset)
 const storageStats = (v: unknown): v is StudioAssetStorageStats => object(v) && [v.managedBytes, v.quotaBytes, v.managedCount,
   v.referenceCount, v.pinnedCount, v.expiredCount, v.reclaimableBytes, v.reclaimableCount].every(whole)
 const guardAudit = (v: unknown): v is StudioGuardAuditSummary => object(v) && [v.auditId, v.taskId, v.toolName, v.targetSummary, v.summary, v.reason].every(text)
-  && nullableText(v.requestedMode) && nullableText(v.authorizedByQuote) && choice(v.decision, ['approve', 'escalate', 'deny'])
+  && optional(v.source, kind => choice(kind, ['semantic', 'hard-redline'])) && choice(v.decision, ['approve', 'escalate', 'deny'])
+  && nullableText(v.requestedMode) && nullableText(v.authorizedByQuote)
   && choice(v.riskLevel, ['low', 'medium', 'high']) && boolean(v.isReview) && whole(v.reviewAttempt) && whole(v.createdAt)
 const artifact = (value: unknown) => object(value) && text(value.title) && text(value.text) && source(value.source)
 const checkReceipt = (value: unknown) => nullableText(value) || (object(value) && value.version === 1
@@ -119,6 +120,8 @@ const intake = (value: Record<string, unknown>) => boolean(value.accepted) && nu
   && (value.messageStatus === null || choice(value.messageStatus, ['queued', 'running', 'completed', 'failed', 'interrupted'])) && items(value.tasks, task)
 const pending = (value: unknown) => object(value) && [value.id, value.conversationId, value.title, value.detail, value.requester].every(text)
   && [value.messageId, value.topicId, value.taskId, value.recordSessionId, value.answer, value.guardSummary].every(field => optional(field, text))
+  && optional(value.conflict, v => object(v) && text(v.reason) && text(v.branchName) && items(v.conflictFiles, text)
+    && optional(v.baseCommit, text) && optional(v.patchAssetId, text))
   && whole(value.createdAt) && typeof value.acceptsText === 'boolean' && items(value.options, text)
   && choice(value.kind, ['confirmation', 'question', 'blocked']) && choice(value.mobile, ['card', 'topic', 'unsupported'])
   && choice(value.state, ['pending', 'resolved', 'expired']) && optional(value.answeredBy, field => choice(field, ['gui', 'feishu']))
@@ -130,6 +133,7 @@ const message = (value: unknown) => object(value) && [value.id, value.conversati
   && optional(value.quote, quote => object(quote) && text(quote.messageId) && text(quote.text))
   && optional(value.artifacts, list => items(list, artifact)) && optional(value.assets, assetList)
   && optional(value.guardApprovals, list => items(list, v => guardAudit(v) && v.decision === 'approve'))
+  && optional(value.guardInterceptions, list => items(list, v => guardAudit(v) && v.decision === 'deny'))
 
 /** 先核对视图要使用的数据。旧版宿主返回的有效 JSON 若不符合契约，也不能替换已显示的快照。 */
 function readable(op: StudioOp, value: unknown): boolean {

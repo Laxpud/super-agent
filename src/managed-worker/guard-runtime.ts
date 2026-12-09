@@ -8,6 +8,7 @@ import { StudioError } from '../studio/pending.ts'
 import type { StudioModel } from '../studio/protocol.ts'
 import { evaluateSemanticGuard, validateReviewRequest, type GuardAuditRecord, type GuardModelRequest, type GuardReviewRequest, type GuardTicket } from './semantic-guard.ts'
 import type { ManagedWorkerStore, StudioExecution } from './store.ts'
+import { evidenceExcerpt } from './worker-evidence.ts'
 import { guardActionFingerprint, type GuardClassification, type SemanticProposal, type WorkerGuardDenial } from './worker-guard.ts'
 
 export const correctionArgs = z.strictObject({ toolName: z.string().min(1), arguments: z.record(z.string(), z.unknown()),
@@ -17,9 +18,10 @@ type NativeRequest = { agent: Agent; toolName: string; callId?: string; signal?:
 interface RuntimeDeps {
   store: ManagedWorkerStore; model: StudioModel; maxReviews: number
   execution(agent: Agent): StudioExecution | undefined
+  inspection?(agent: Agent): { workspacePath: string; protectedRoots: readonly string[] } | undefined
   classify(agent: Agent, call: Call): GuardClassification
   invoke(request: GuardModelRequest, projectId: string | null): Promise<string>
-  intercept(agent: Agent, refusal: WorkerGuardDenial, fingerprint: string, guardSummary: string): void
+  intercept(agent: Agent, refusal: WorkerGuardDenial, fingerprint: string, guardSummary: string, action: string): void
   denied(agent: Agent, fingerprint: string): void
   observe(exec: ToolExecution, proposal?: SemanticProposal): void
 }
@@ -30,6 +32,7 @@ const evidenceKey = (bundle: unknown) => createHash('sha256').update(JSON.string
   value && typeof value === 'object' && !Array.isArray(value) ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : value)).digest('hex')
 const locked = () => new StudioError('STUDIO_GUARD_REVIEW_IN_FLIGHT', 'No action may execute during a correction review.')
 const proposedReadOnlyLimit = (text: string) => /(?:^|[.!?;。；！？]\s*)(?:please\s+)?(?:only\s+(?:inspect|read|review)\b|(?:inspect|read|review)\s+only\b|(?:do not|don't|never)\s+(?:edit|modify|write)\b|(?:请)?(?:仅|只)(?:查看|检查|读取)|(?:禁止|不要|不得)(?:修改|写入))/iu.test(text)
+const auditSummary = (a: GuardAuditRecord) => `${a.riskLevel} · ${a.summary.slice(0, 180)} — ${a.reason.slice(0, 320)}`.toWellFormed()
 const fingerprint = (p: SemanticProposal) => guardActionFingerprint(p.toolName, p.canonicalArgs, p.denyCode)
 
 /** 按 Worker 实例隔离复核结果；同一 Agent 的并行调用也必须具有自己的异步派发现场，不能套用另一调用的审批。 */
@@ -38,8 +41,26 @@ export class StudioGuardRuntime {
   readonly #native = new AsyncLocalStorage<{ agent: Agent; ticket: GuardTicket; executionId: string; callId: string; current(): boolean }>()
   constructor(private readonly deps: RuntimeDeps) {}
 
+  /** 写任务的常设沙箱先由相同的隔离模型审查；这里只产生审计，不授予派发票据或直接改变任务状态。 */
+  async evaluateWriteGrant(taskId: string, version: number, signal: AbortSignal) {
+    const { store, model } = this.deps, evidence = () => store.writeGrantEvidence(taskId, version)
+    const bundle = evidence(), context = evidenceKey(bundle)
+    const current = () => {
+      try { return !signal.aborted && evidenceKey(evidence()) === context } catch { return false }
+    }
+    const manualReason = [bundle.ownerRequestText, ...bundle.ownerSupplements.map(m => m.text)].some(proposedReadOnlyLimit)
+      ? 'The owner explicitly limited the task to inspection.' : undefined
+    const audit = await evaluateSemanticGuard({ model, auditStore: store.auditStore, isCurrent: current, manualReason,
+      invokeModel: request => this.deps.invoke(request, bundle.task.projectId), inspection: { protectedRoots: store.guardProtectedRoots } }, bundle, signal)
+    return { decision: audit.decision, summary: auditSummary(audit), current }
+  }
+
   /** 即使不匹配的下一提案已在同步守卫返回，也不能保留早前的复核批准等到第三次调用。 */
-  observeProposal(agent: Agent, decision: GuardClassification): void {
+  observeProposal(agent: Agent, decision: GuardClassification, call?: Pick<Call, 'name' | 'arguments'>): void {
+    if (decision.kind === 'deny' && call) {
+      const execution = this.deps.execution(agent)
+      if (execution) this.deps.store.recordHardRedline(execution, call.name, call.arguments, decision.refusal)
+    }
     const reviewed = this.#reviewed.get(agent)
     if (reviewed && (decision.kind !== 'review' || reviewed.ticket.actionFingerprint !== fingerprint(decision.proposal))) this.#reviewed.delete(agent)
   }
@@ -58,13 +79,14 @@ export class StudioGuardRuntime {
   private prepare(agent: Agent, call: Call, proposal: SemanticProposal) {
     const { store } = this.deps, execution = this.deps.execution(agent)
     if (!execution) throw stale()
-    const bundle = store.guardEvidence(execution, proposal), context = evidenceKey(bundle)
+    const inspection = this.deps.inspection?.(agent)
+    const bundle = store.guardEvidence(execution, proposal, inspection?.workspacePath), context = evidenceKey(bundle)
     const current = () => {
       if (call.signal.aborted || this.deps.execution(agent)?.sessionId !== execution.sessionId || !store.executionCurrent(execution)) return false
       const live = this.deps.classify(agent, call)
-      return live.kind === 'review' && live.proposal.manualReason === proposal.manualReason && evidenceKey(store.guardEvidence(execution, live.proposal)) === context
+      return live.kind === 'review' && live.proposal.manualReason === proposal.manualReason && evidenceKey(store.guardEvidence(execution, live.proposal, inspection?.workspacePath)) === context
     }
-    return { execution, bundle, context, current, fields: { taskId: execution.taskId, executionEpoch: execution.executionEpoch,
+    return { execution, bundle, context, current, protectedRoots: inspection?.protectedRoots ?? store.guardProtectedRoots, fields: { taskId: execution.taskId, executionEpoch: execution.executionEpoch,
       authorizationVersion: execution.authorizationVersion, agentId: agent.id, toolName: proposal.toolName, actionFingerprint: fingerprint(proposal),
       requestedMode: proposal.requestedSandboxMode, needsNativeApproval: proposal.needsNativeApproval } }
   }
@@ -75,11 +97,12 @@ export class StudioGuardRuntime {
     const inspectOnly = proposedReadOnlyLimit(bundle.ownerRequestText) && proposal.isReadOnlyUpgrade
     const manualReason = proposal.manualReason ?? (inspectOnly ? 'The original owner instruction explicitly limits this task to inspection.' : undefined)
     const audit = await evaluateSemanticGuard({ model, maxReviews, auditStore: store.auditStore, review, isCurrent: current, manualReason,
-      invokeModel: request => this.deps.invoke(request, bundle.task.projectId), inspection: { protectedRoots: store.guardProtectedRoots, outsideMetadata: true } }, bundle, call.signal)
+      invokeModel: request => this.deps.invoke(request, bundle.task.projectId), inspection: { protectedRoots: prepared.protectedRoots, outsideMetadata: true } }, bundle, call.signal)
     if (!current()) throw stale()
     if (audit.decision === 'escalate') {
-      const summary = `${audit.riskLevel} · ${audit.summary.slice(0, 180)} — ${audit.reason.slice(0, 320)}`.toWellFormed()
-      this.deps.intercept(agent, { code: proposal.denyCode, reason: 'Semantic Guard requires owner confirmation.', needsOwnerDecision: true }, audit.actionFingerprint, summary)
+      const action = [`工具：${proposal.toolName}`, ...(proposal.toolName === 'bash' ? [`命令：${evidenceExcerpt(String(proposal.canonicalArgs.command), 900)}`] : []),
+        `目标：${evidenceExcerpt(proposal.targetPaths.join(', '), 900)}`].join('\n')
+      this.deps.intercept(agent, { code: proposal.denyCode, reason: 'Semantic Guard requires owner confirmation.', needsOwnerDecision: true }, audit.actionFingerprint, auditSummary(audit), action)
     } else if (audit.decision === 'deny') this.deps.denied(agent, audit.actionFingerprint)
     return audit
   }

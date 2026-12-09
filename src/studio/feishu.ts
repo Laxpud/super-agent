@@ -4,7 +4,7 @@ import { win32 } from 'node:path'
 import { setImmediate as yieldToHost, setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { feishuSourceScope, validateFeishuInbox, type FeishuBindingConfig } from './feishu-binding.ts'
-import { CARD_CONTENT_BYTES, messageCards } from './feishu-message.ts'
+import { CARD_CONTENT_BYTES, cardWithApprovals, deliveryParts, type DeliveryCard } from './feishu-message.ts'
 import { isFeishuCheck } from './owner-text.ts'
 import { StudioError } from './pending.ts'
 import { classifyFeishuOutboundAsset, FEISHU_FILE_MAX_BYTES, FEISHU_IMAGE_MAX_BYTES, type StudioFeishuCardResponse, type StudioFeishuSdk } from './feishu-sdk.ts'
@@ -202,6 +202,10 @@ function pendingCardStatus(pending: StudioPending, hasChoices: boolean) {
     const waiting = { template: 'blue', token: 'info_outlined' }
     if (pending.kind === 'confirmation') return { ...waiting, subtitle: '待你确认',
       note: guard ? `${GUARD_PENDING_TEXT_HINT}\n待办 ID：${pending.id}` : '可直接回复这条消息说「批准」或「拒绝」，或在私聊用文字明确说明事项和决定。' }
+    if (pending.kind === 'blocked' && (hasChoices || pending.acceptsText)) {
+      return { template: 'orange', token: 'info_outlined', subtitle: '任务受阻', note: hasChoices
+        ? '请选择下方的处理方式。' : '请在 Web Studio 填写处理说明后解除阻塞。' }
+    }
     if (pending.mobile === 'topic' && pending.kind === 'question' && pending.acceptsText) {
       return { ...waiting, subtitle: '待你处理', note: '请在话题里直接回复这张卡片，Studio 才能将文字登记到此问题。' }
     }
@@ -212,6 +216,7 @@ function pendingCardStatus(pending: StudioPending, hasChoices: boolean) {
   const { answer, options } = pending
   const reply = answer ? `答复：${excerpt(answer, 800)}` : ''
   if (guard) return { template: 'grey', token: 'close_outlined', subtitle: !answer ? '已处理' : answer === options[0] ? '已取消任务' : '已解除等待', note: reply }
+  if (pending.kind === 'blocked') return { template: 'grey', token: 'done_outlined', subtitle: '已处理', note: reply }
   if (pending.kind !== 'confirmation') return { template: 'green', token: 'done_outlined', subtitle: '已答复', note: reply }
   if (answer && answer === options[0]) return { template: 'green', token: 'done_outlined', subtitle: '已批准', note: '已记录批准，动作结果另行回报。' }
   const cancelled = answer?.startsWith('取消') || options[1]?.startsWith('取消')
@@ -222,7 +227,7 @@ const guardRisk = (pending: StudioPending) => pending.kind === 'confirmation' &&
 
 /** 卡片只使用事项摘要；自由文本不作为 Markdown，交互控件保留全部原始选项或完全不展示。 */
 function renderPending(pending: StudioPending, appId: string): object {
-  const choices = pending.state === 'pending' && pending.mobile === 'card'
+  const choices = pending.state === 'pending' && pending.mobile === 'card' && !(pending.kind === 'blocked' && pending.acceptsText)
     && pending.options.length <= MAX_CARD_CHOICES && pending.options.every(choice => callbackChoice.safeParse(choice).success)
     ? pending.options : []
   const context = pending.conversationId === ASSISTANT_CONVERSATION ? 'Assistant 对话' : `项目对话：${excerpt(pending.conversationId, 120)}`
@@ -231,10 +236,8 @@ function renderPending(pending: StudioPending, appId: string): object {
   const { subtitle, template, token, note } = pendingCardStatus(pending, choices.length > 0), risk = guardRisk(pending)
   const source = pending.answeredBy ? ` · 来自 ${pending.answeredBy === 'gui' ? 'GUI' : '飞书'}` : ''
   const resolution = pending.state === 'resolved' ? [subtitle + source, note].filter(Boolean).join('\n') : note
-  // 将范围分段显示，不把原先用于限制卡片按钮的简短摘要当作完整确认信息。
-  const detailChars = Array.from(pending.kind === 'confirmation' ? pending.detail : excerpt(pending.detail, 2_000))
-  const details: string[] = []
-  for (let i = 0; i < detailChars.length; i += 1_500) details.push(detailChars.slice(i, i + 1_500).join(''))
+  // 确认范围原样放在一个纯文本块里，保持命令与目标的换行；整卡过大时 send 会改发完整文字。
+  const detail = pending.kind === 'confirmation' ? pending.detail : excerpt(pending.detail, 2_000)
   return {
     schema: '2.0', config: { update_multi: true, enable_forward: false },
     header: {
@@ -246,7 +249,7 @@ function renderPending(pending: StudioPending, appId: string): object {
         { tag: 'column', width: 'weighted', weight: 1, padding: '8px', elements: [block(where), block(who)] },
       ] },
       ...(pending.kind === 'confirmation' ? [block(pending.title)] : []),
-      ...(risk ? [block(risk)] : []), ...details.map(block),
+      ...(risk ? [block(risk)] : []), ...(detail ? [block(detail)] : []),
       block(resolution),
       ...choices.map((value, index) => ({
         tag: 'button', text: plain(value), type: index === 0 ? 'primary_filled' : 'default', width: 'fill',
@@ -261,23 +264,6 @@ function confirmationText(item: StudioPending): string {
   const { subtitle, note } = pendingCardStatus(item, false), risk = guardRisk(item)
   return `${subtitle} · ${item.requester}\n${item.title}（${item.id}）${item.taskId ? `\n任务：${item.taskId}` : ''}`
     + (risk ? `\n\n${risk}` : '') + (item.state === 'pending' ? `\n\n${item.detail}` : '') + (note ? `\n\n${note}` : '')
-}
-
-type DeliveryCard = { body: { elements: unknown[] } }
-
-/** 先按原规则切分表格与围栏，末片才附 Guard 页脚；末片已满则整片改发文字，不截正文、不另发通知。 */
-function* deliveryParts(text: string, gui: boolean, approvals: number): Generator<{ card: DeliveryCard } | { text: string }> {
-  const cards = messageCards(text, gui)
-  if (!approvals) { for (const card of cards) yield { card }; return }
-  const parts = Array.from(cards), last = parts.pop()!
-  for (const card of parts) yield { card }
-  const footer = `已由 Guard 自动放行 ${approvals} 项动作，详见任务收据`
-  const card = { ...last, body: { elements: [...last.body.elements, block(footer)] } }
-  if (Buffer.byteLength(JSON.stringify(card)) <= CARD_CONTENT_BYTES) yield { card }
-  else {
-    const body = last.body.elements[0]!
-    yield { text: `${body.content ?? body.columns![0]!.elements[1]!.text.content}\n\n${footer}` }
-  }
 }
 
 /** 为一个已配置的所有者私聊管理长连接；输入和投递结果均由宿主账本登记。 */
@@ -653,7 +639,7 @@ export class StudioFeishuConversation {
       let first: string | undefined, firstCard: DeliveryCard | undefined, index = 0
       const generation = this.port.ledger()?.feishuBindingGeneration(this.scope)
       if (delivery.outputs?.length && generation === undefined) return
-      for (const part of deliveryParts(delivery.text, delivery.channel === 'gui', delivery.guardApprovals?.length ?? 0)) {
+      for (const part of deliveryParts(delivery.text, delivery.channel === 'gui', delivery.guardApprovals)) {
         if (signal.aborted || !this.ready()) return
         const partKey = `${key}-${index}`
         const receipt = 'card' in part
@@ -672,6 +658,8 @@ export class StudioFeishuConversation {
         }
       }
       if (!delivery.outputs?.length || !first || generation === undefined) return first
+      // 附件摘要总是补到首片；只有正文未分片时才需要在同一张卡上重新计算 Guard 页脚的空间。
+      const rootApprovals = index === 1 ? delivery.guardApprovals : undefined
       const seen = new Set<string>(), summaries: string[] = []
       let uncertain = false
       for (const asset of delivery.outputs) {
@@ -686,9 +674,8 @@ export class StudioFeishuConversation {
       for (const [page, text] of Array.from(summaryPages(summaries)).entries()) {
         if (!this.mediaActive(generation, signal)) return
         if (page === 0 && firstCard) {
-          const [body, ...footer] = firstCard.body.elements
-          const card = { ...firstCard, body: { ...firstCard.body, elements: [body, block(text), ...footer] } }
-          if (Buffer.byteLength(JSON.stringify(card)) <= CARD_CONTENT_BYTES) {
+          const card = cardWithApprovals({ ...firstCard, body: { ...firstCard.body, elements: [firstCard.body.elements[0], block(text)] } }, rootApprovals)
+          if (card) {
             try { await this.sdk.patchCard(first, card, signal); continue }
             catch { /* 没有卡片更新权限时，以同一根消息下的文字分片交付摘要。 */ }
           }

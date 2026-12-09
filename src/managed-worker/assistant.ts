@@ -21,7 +21,7 @@ import { WorkspaceDispatch, type DispatchWorkspace } from './workspace-dispatch.
 import { WorkerEvidence } from './worker-evidence.ts'
 import { correctionArgs, type StudioGuardRuntime } from './guard-runtime.ts'
 import { evaluateWorkerToolCall, inGuardRoot, type SemanticProposal, STUDIO_LIST_DIRECTORY, workerSandboxMatches, type WorkerGuardExecution, type WorkerSandboxPolicy } from './worker-guard.ts'
-import { canonicalizeWorkspaceRoot, listWorkspaceDirectory, resolveWorkspaceTarget, verifyWorkspaceIdentity, WORKSPACE_LIST_LIMIT, WorkspacePathError,
+import { assertWorkspaceTraversal, canonicalizeWorkspaceRoot, listWorkspaceDirectory, namesWorkspace, resolveWorkspaceTarget, verifyWorkspaceIdentity, WORKSPACE_LIST_LIMIT, WorkspacePathError,
   type WorkspaceBinding, worktreeProtectedRoots } from './workspace.ts'
 
 export const ASSISTANT_PRESET = 'agent-studio-assistant'
@@ -30,8 +30,8 @@ const WORKER_TIMEOUT_MS = 180_000
 const noArgs = z.strictObject({})
 const boundedText = (max: number) => z.string().min(1).max(max).refine(value => value.isWellFormed() && !value.includes('\0') && !!value.trim())
 const delegateArgs = z.strictObject({
-  workspacePath: boundedText(4_096).exactOptional().describe('Assistant: absolute directory explicitly stated by the owner. Leader: omit to use the project workspace.'),
-  permission: z.enum(['read-only', 'workspace-write']).exactOptional().describe('Defaults to read-only. Workspace write requires a bound workspace and explicit owner confirmation.'),
+  workspacePath: boundedText(4_096).exactOptional().describe('Assistant: absolute directory explicitly named by the owner, or a project directory containing an explicitly named absolute file. Leader: omit to use the project workspace.'),
+  permission: z.enum(['read-only', 'workspace-write']).exactOptional().describe('Defaults to read-only. Workspace write requires a bound workspace and host-verified owner authorization.'),
   assetIds: z.array(z.uuid()).max(32).exactOptional().describe('Optional input asset IDs from this conversation. Current message attachments are included automatically.'),
   routeId: boundedText(256).exactOptional(), taskProfile: z.enum(taskProfiles).exactOptional(), minCapability: z.enum(capabilities).exactOptional(),
   retryTaskId: z.uuid().exactOptional().describe('Resume this failed task when the owner names its ID or replies in its thread.'),
@@ -47,19 +47,6 @@ const forwardArgs = z.strictObject({
   projectId: boundedText(256).describe('The exact ID of the existing project named by the owner.'),
   request: boundedText(STUDIO_TEXT_LIMIT).exactOptional().describe('Omit to forward the original owner text. If supplied, it must match verbatim.'),
 })
-
-/** 只接受原文中的完整路径；引号、反引号或明确分隔符可将路径和正文分开。 */
-function namesWorkspace(request: string, path: string): boolean {
-  const quotes = new Map([['`', '`'], ['"', '"'], ["'", "'"], ['“', '”'], ['‘', '’'], ['「', '」'], ['『', '』']])
-  for (let from = 0; ; ) {
-    const at = request.indexOf(path, from)
-    if (at < 0) return false
-    const before = request.charAt(at - 1), after = request.charAt(at + path.length)
-    if (before && quotes.get(before) === after) return true
-    if ((!before || /[\s(（:：=,，。；;]/u.test(before)) && (!after || /[\s)）:：,，。；;]/u.test(after))) return true
-    from = at + 1
-  }
-}
 
 const prompts: Record<StudioRole, string> = {
   assistant: `You are the Agent Studio Assistant. For ordinary requests other than a Studio self-update, choose exactly one of these paths:
@@ -206,7 +193,7 @@ export class StudioAssistant {
   private systemPrompt(agent: Agent, role: StudioRole): string {
     if (role === 'worker' && this.workerAuthority(agent)?.workspace.lease) return `${prompts.worker} Use relative paths in this task’s isolated Git worktree; never use the owner's logical directory for file operations.`
     if (role === 'worker') return this.semantic && this.workerAuthority(agent)?.workspacePath
-      ? prompts.worker.replace('Never request wider sandbox permissions.', `The standing sandbox never changes. For an explicitly requested edit in a read-only task, propose the exact write/edit/bash with sandbox_permissions: workspace-write (danger-full-access for external mutations) and a nonblank justification. A denial is not permission. Only use ${GUARD_REVIEW} with concrete new evidence, narrowed scope or a specific contradiction; after approval repeat the exact reviewed call once.`)
+      ? prompts.worker.replace('Never request wider sandbox permissions.', `The standing sandbox never changes. For an explicitly requested edit in a read-only task, propose the exact write/edit/bash with sandbox_permissions: 'workspace-write' ('danger-full-access' for external mutations) and a nonblank justification. For read-only shell inspection do not request widening; pipes and opaque commands require Guard review. A denial is not permission. Only use ${GUARD_REVIEW} with concrete new evidence, narrowed scope or a specific contradiction; after approval repeat the exact reviewed call once.`)
       : prompts.worker
     const project = role === 'leader' ? this.sessions.activeLeader(agent) : undefined
     const updateHint = this.canPresentSelfUpdate(agent, role)
@@ -345,6 +332,11 @@ Even on ACP routes with local tools, change Studio source through the explicit p
           }
           const workspace = leader ? leaderDispatchWorkspace(leader, path, permission, this.store.protectedRoots)
             : path === undefined ? null : canonicalizeWorkspaceRoot(path, this.store.protectedRoots)
+          // 常设写授权不能覆盖宿主凭据或包含控制面的目录；此检查在创建任务前完成，不可由模型或确认卡覆盖。
+          if (permission === 'workspace-write' && workspace && this.semantic) {
+            canonicalizeWorkspaceRoot(workspace.root, this.store.guardProtectedRoots)
+            assertWorkspaceTraversal(workspace.root, this.store.guardProtectedRoots)
+          }
           exec.signal.throwIfAborted()
           const selected = this.models.selectWorkerRoute(role, { ...fields, task: { permission, workspacePath: workspace?.root ?? null,
             projectId: leader?.id ?? null }, fallback: () => this.sessions.modelFor(role) })
@@ -358,10 +350,10 @@ Even on ACP routes with local tools, change Studio source through the explicit p
             ...(leader ? { leader: { sessionId: agent.id, managementEpoch: leader.managementEpoch } } : {}),
           }, (taskId, signal) => this.runWorker(taskId, leader?.managementEpoch ?? null, selected,
             this.store.workerRequest(taskId, source.requestText), workspace, signal),
-          taskId => this.snapshotForStop(taskId), workspace ?? undefined)
+          taskId => this.snapshotForStop(taskId), workspace ?? undefined, this.semantic)
           const native = exec as typeof exec & { concludeTurn?(): void }
           native.concludeTurn?.()
-          return { text: `Studio task ${task.taskId} ${!task.created ? 'already registered' : permission === 'workspace-write' ? 'registered and waiting for owner approval' : 'registered'}.` }
+          return { text: `Studio task ${task.taskId} ${!task.created ? 'already registered' : permission === 'workspace-write' ? this.semantic ? 'registered for Guard review' : 'registered and waiting for owner approval' : 'registered'}.` }
         },
       }))
       disposers.push(agent.ctx.tools.register({ name: WORKER_READ, description: 'Read the exact saved status or delivered result of a task in your conversation.',

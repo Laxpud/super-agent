@@ -1,5 +1,6 @@
 /** 普通消息卡的显示与分段独立于确认卡协议；不向正文注入按钮或回调数据。 */
 import { fenceEnd, fenceStart, localDestination, markdownDefinition, markdownLink, markdownReference } from './markdown-links.ts'
+import type { StudioGuardAuditSummary } from './protocol.ts'
 
 export const CARD_CONTENT_BYTES = 28_000
 const linesWithEndings = /[^\n]*\n|[^\n]+$/g
@@ -189,4 +190,62 @@ export function* messageCards(text: string, gui: boolean) {
     }
     if (chunk) yield messageCard(chunk, gui)
   }
+}
+
+const riskLabel = { low: '低风险', medium: '中风险', high: '高风险' }
+const PANEL_ITEM_LIMIT = 12
+
+/** 审计字段是字面文本：折叠空白、在完整码点间截短，再按飞书富文本规则转义，以免引文变成链接或 @ 提醒。 */
+function auditField(text: string, limit: number): string {
+  const chars = Array.from(text.replace(/\s+/gu, ' ').trim())
+  const value = chars.length > limit ? `${chars.slice(0, limit - 1).join('')}…` : chars.join('')
+  return value.replace(/[&<>`\\*_~[\]()!:|#]/gu, char => `&#${char.charCodeAt(0)};`)
+}
+
+const approvalTitle = (count: number) => `已由 Guard 自动放行 ${count} 项动作`
+const approvalFooter = (count: number) => `${approvalTitle(count)}，详见任务收据`
+
+function approvalPanel(approvals: readonly StudioGuardAuditSummary[], compact: boolean) {
+  const items = approvals.slice(0, PANEL_ITEM_LIMIT).map(entry => {
+    const tool = auditField(entry.toolName, compact ? 16 : 48), target = auditField(entry.targetSummary, compact ? 24 : 96)
+    const reason = auditField(entry.reason, compact ? 24 : 120), quote = auditField(entry.authorizedByQuote ?? '', compact ? 16 : 64)
+    return `- ${tool} · ${target}（${riskLabel[entry.riskLevel]}）：${reason}${quote ? `；授权原话：「${quote}」` : ''}`
+  })
+  if (approvals.length > items.length) items.push(`另有 ${approvals.length - items.length} 项，详见任务收据。`)
+  return { tag: 'collapsible_panel', expanded: false, header: {
+    title: { tag: 'plain_text', content: approvalTitle(approvals.length) }, icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', size: '16px 16px' },
+    icon_position: 'right', icon_expanded_angle: -180,
+  }, border: { color: 'grey', corner_radius: '6px' }, vertical_spacing: '4px', padding: '8px 10px 8px 10px',
+  elements: [{ tag: 'markdown', content: items.join('\n') }] }
+}
+
+export type DeliveryCard = { body: { elements: unknown[] } }
+type DeliveryPart = { card: DeliveryCard } | { text: string }
+
+const fitsCard = (card: DeliveryCard) => Buffer.byteLength(JSON.stringify(card)) <= CARD_CONTENT_BYTES
+
+/** 首次投递与补写附件摘要共用整卡预算：依次尝试明细、短明细、单行摘要，均不合适时交给调用方降级。 */
+export function cardWithApprovals(base: DeliveryCard, approvals: readonly StudioGuardAuditSummary[] = []): DeliveryCard | undefined {
+  if (!approvals.length) return fitsCard(base) ? base : undefined
+  for (const mode of ['full', 'compact', 'footer'] as const) {
+    const element = mode === 'footer' ? plainBlock(approvalFooter(approvals.length)) : approvalPanel(approvals, mode === 'compact')
+    const card = { ...base, body: { ...base.body, elements: [...base.body.elements, element] } }
+    if (fitsCard(card)) return card
+  }
+}
+
+/** 页脚不参与正文分页：只留住末片，按整卡 JSON 的 UTF-8 大小选择页脚，绝不为页脚新增消息。 */
+export function* deliveryParts(text: string, gui: boolean, approvals: readonly StudioGuardAuditSummary[] = []): Generator<DeliveryPart> {
+  const cards = messageCards(text, gui)
+  if (!approvals.length) { for (const card of cards) yield { card }; return }
+  let last: ReturnType<typeof messageCard> | undefined
+  for (const card of cards) {
+    if (last) yield { card: last }
+    last = card
+  }
+  if (!last) return
+  const card = cardWithApprovals(last, approvals)
+  if (card) { yield { card }; return }
+  const body = last.body.elements[0]!
+  yield { text: `${body.content ?? body.columns![0]!.elements[1]!.text.content}\n\n${approvalFooter(approvals.length)}` }
 }

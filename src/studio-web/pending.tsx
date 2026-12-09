@@ -1,6 +1,6 @@
 /** 待处理事项只对仍有效的明确选项或文本开放回答。 */
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { GUARD_PENDING_CHOICES, GUARD_PENDING_PREFIX, type StudioPending } from '../studio/protocol.ts'
+import { GIT_CONFLICT_CHOICES, GUARD_PENDING_CHOICES, GUARD_PENDING_PREFIX, type StudioPending } from '../studio/protocol.ts'
 import { StudioApiError } from './api.ts'
 import { createQuery, nextPage, useQuery } from './query.ts'
 import { Button, chatTitle, FailureNotice, PageHeading, Pager, QueryStatus, Time, useStudio } from './ui.tsx'
@@ -28,6 +28,12 @@ export function PendingCard({ item: snapshot, refresh, onAnswered, inMessage = f
   const running = useRef(false)
   const inputId = useId()
   const blocked = item.kind === 'blocked'
+  const choiceBlock = blocked && !item.acceptsText && item.options.length > 0
+  const conflict = choiceBlock ? item.conflict : undefined
+  const conflictTitle = conflict?.reason === 'dirty_overlap' ? 'gitDirtyConflict'
+    : conflict?.reason === 'branch_changed' || conflict?.reason === 'detached_head' ? 'gitTargetChanged' : 'gitMergeConflict'
+  const optionLabel = (value: string) => !conflict ? value : value === GIT_CONFLICT_CHOICES[0] ? t('gitKeepBranch')
+    : value === GIT_CONFLICT_CHOICES[1] ? t('gitDiscardBranch') : value
   const guard = item.id.startsWith(GUARD_PENDING_PREFIX)
   const badge = pendingBadge(item, guard)
   const answer = async (value: string) => {
@@ -57,29 +63,38 @@ export function PendingCard({ item: snapshot, refresh, onAnswered, inMessage = f
     else open({ kind: 'chat', conversationId: item.conversationId, topicId: item.topicId })
   }
   const Container = inMessage ? 'section' : 'article'
-  return <Container className={inMessage ? 'as-fields as-pending-item' : 'as-card as-pending-item'} data-pending-id={item.id}>
+  return <Container className={inMessage ? 'as-fields as-pending-item' : 'as-card as-pending-item'} data-pending-id={item.id} data-choice-block={choiceBlock || undefined}>
     <div className="as-meta">
-      <span className="as-pill">{t(`pendingKind.${item.kind}`)}</span>
+      {conflict ? <h3 className="as-pill" data-tone="warn">{t(conflictTitle)}</h3>
+        : <span className="as-pill" data-tone={choiceBlock ? 'warn' : undefined}>{t(`pendingKind.${item.kind}`)}</span>}
       <span className="as-pill as-pending-badge" data-state={badge.state} data-tone={badge.tone}>{t(`pendingState.${badge.state}`)}</span>
       {!inMessage && <Time value={item.createdAt} />}
     </div>
-    <h3>{item.title}</h3>
+    {!conflict && <h3>{item.title}</h3>}
     <div className="as-meta">
       <strong>{chatTitle(t, state, item.conversationId)}</strong><span>{t('requester', { name: item.requester })}</span>
       {item.taskId && <span>{t('task', { id: item.taskId })}</span>}
     </div>
-    {item.detail && <p className="as-message-text">{item.detail}</p>}
+    {conflict ? <>
+      <dl className="as-facts"><div><dt>{t(item.state === 'pending' ? 'gitPreservedBranch' : 'taskBranch')}</dt><dd><code>{conflict.branchName}</code></dd></div>
+        {conflict.baseCommit && <div><dt>{t('baseCommit')}</dt><dd><code title={conflict.baseCommit}>{conflict.baseCommit.slice(0, 8)}</code></dd></div>}</dl>
+      {!!conflict.conflictFiles.length && <div><strong>{t('conflictFiles')}</strong><ul className="as-task-files">
+        {conflict.conflictFiles.map(path => <li key={path}><code>{path}</code></li>)}</ul></div>}
+      <p>{t(conflict.patchAssetId ? 'gitPatchSaved' : 'gitPatchMissing')}</p>
+    </> : item.detail && <p className="as-message-text">{item.detail}</p>}
     {item.guardSummary && <div className="as-warning"><strong>{t('guardRiskSummary')}</strong>
       <p className="as-message-text">{item.guardSummary}</p></div>}
     <div className="as-actions">
-      <Button onClick={source}>{t(item.messageId || item.recordSessionId ? 'source' : item.topicId ? 'topic' : 'openConversation')}</Button>
-      {item.state === 'pending' && <span className="as-pill" data-tone={item.kind !== 'confirmation' && item.mobile === 'unsupported' ? 'warn' : undefined}>
+      {conflict && item.taskId ? <Button onClick={() => open({ kind: 'tasks', taskId: item.taskId })}>{t('taskDetails')}</Button>
+        : <Button onClick={source}>{t(item.messageId || item.recordSessionId ? 'source' : item.topicId ? 'topic' : 'openConversation')}</Button>}
+      {!conflict && item.state === 'pending' && <span className="as-pill" data-tone={item.kind !== 'confirmation' && item.mobile === 'unsupported' ? 'warn' : undefined}>
         {t(guard ? 'guardDecisionText' : item.kind === 'confirmation' ? 'decisionText' : `mobile.${item.mobile}`)}</span>}
     </div>
     {failure !== undefined && <FailureNotice failure={failure} />}
     {item.state === 'pending' ? <>
       {!!item.options.length && <div className="as-actions">
-        {item.options.map(value => <Button key={value} disabled={busy} onClick={() => void answer(value)}>{value}</Button>)}
+        {item.options.map(value => <Button key={value} disabled={busy || (!!conflict && !conflict.patchAssetId && value === GIT_CONFLICT_CHOICES[1])}
+          onClick={() => void answer(value)}>{optionLabel(value)}</Button>)}
       </div>}
       {item.acceptsText && <form className="as-fields" onSubmit={event => { event.preventDefault(); void answer(text) }}>
         <label htmlFor={inputId}>{t(blocked ? 'unblockLabel' : 'answerLabel')}</label>
@@ -90,7 +105,7 @@ export function PendingCard({ item: snapshot, refresh, onAnswered, inMessage = f
       </form>}
       {busy && !item.acceptsText && <p className="as-muted" role="status">{t('answering')}</p>}
     </> : item.state === 'resolved' && <div className="as-fields">
-      {item.answer && <p className="as-message-text">{item.answer}</p>}
+      {item.answer && <p className="as-message-text">{optionLabel(item.answer)}</p>}
       {item.answeredBy && <p className="as-meta">{t(`answerFrom.${item.answeredBy}`)}</p>}
     </div>}
   </Container>

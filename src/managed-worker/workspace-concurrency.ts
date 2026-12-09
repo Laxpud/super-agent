@@ -27,7 +27,7 @@ export interface BaselineConflict { conflict: true; filePath: string; reason: 'm
 type WorktreeRecord = GitWorktreeLease & {
   mergeStatus: GitWorktreeFinalizeResult['status'] | 'active' | 'aborted'; mergeCommit: string | null
   conflictReason: NonNullable<GitWorktreeFinalizeResult['reason']> | null; conflictFiles: string[]; patchAssetId: string | null
-  createdAt: number; updatedAt: number
+  createdAt: number; updatedAt: number; retainedTip: string | null
 }
 type DirLock = { resourceKey: string; taskId: string; executionEpoch: number }
 
@@ -53,6 +53,7 @@ export function initStudioWorkspaceConcurrencySchema(db: DatabaseSync): void {
     ) STRICT;
     CREATE INDEX IF NOT EXISTS studio_worktree_active ON studio_task_worktree(repo_root, merge_status);
     INSERT INTO studio_schema_extension VALUES ('stage-d-1');`)
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('studio_task_worktree') WHERE name='retained_tip'").get()) db.exec('ALTER TABLE studio_task_worktree ADD COLUMN retained_tip TEXT')
     if (!db.prepare('PRAGMA table_info(studio_task_worktree)').all().some(row => row.name === 'cleanup_hold')) {
       db.exec('ALTER TABLE studio_task_worktree ADD COLUMN cleanup_hold INTEGER NOT NULL DEFAULT 0')
     }
@@ -141,6 +142,7 @@ async function withMergeLock<T>(repo: string, fn: () => T): Promise<T> {
 }
 const dirtyPaths = (root: string, ignored = false) => nulList(git(root, 'status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all',
   ...(ignored ? ['--ignored=matching'] : []))).map(entry => entry.slice(3).replace(/\/$/u, ''))
+const taskPatch = (cwd: string, range: string) => git(cwd, 'diff', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', '--binary', range, '--')
 function safeTaskId(taskId: string): string {
   if (/^[a-z\d_-]{1,100}$/iu.test(taskId) && !/^(con|prn|aux|nul|com\d|lpt\d)$/iu.test(taskId)) return taskId
   return `id-${createHash('sha256').update(taskId).digest('hex').slice(0, 24)}`
@@ -187,7 +189,7 @@ export class WorkspaceConcurrencyManager {
   getTaskWorktree(taskId: string): WorktreeRecord | undefined {
     const row = this.#db.prepare(`SELECT task_id taskId, repo_root repoRoot, worktree_path worktreePath, relative_subpath relativeSubpath,
       branch_name branchName, base_commit baseCommit, target_branch targetBranch, merge_mode mergeMode, merge_status mergeStatus,
-      merge_commit mergeCommit, conflict_reason conflictReason, conflict_files_json conflictFilesJson, patch_asset_id patchAssetId,
+      merge_commit mergeCommit, conflict_reason conflictReason, conflict_files_json conflictFilesJson, patch_asset_id patchAssetId, retained_tip retainedTip,
       created_at createdAt, updated_at updatedAt FROM studio_task_worktree WHERE task_id=?`).get(taskId)
     if (!row) return
     const { relativeSubpath, conflictFilesJson, ...rest } = row
@@ -299,6 +301,7 @@ export class WorkspaceConcurrencyManager {
       const finish = (result: GitWorktreeFinalizeResult) => {
         if (result.status === 'conflict' || result.status === 'kept_branch') {
           // 先记下须保留的分支。即使清理中断，下一次恢复也不能把这些分支当作孤立活动租约删掉。
+          this.#db.prepare('UPDATE studio_task_worktree SET retained_tip=? WHERE task_id=?').run(oneLine(git(wt, 'rev-parse', '--verify', 'HEAD^{commit}')), taskId)
           this.#setStatus(taskId, result.status, result); this.#cleanup(lease, 'keep')
         } else {
           this.#cleanup(lease, result.status === 'merged' ? 'merged' : 'discard'); this.#setStatus(taskId, result.status, result)
@@ -307,7 +310,7 @@ export class WorkspaceConcurrencyManager {
       }
       if (!changedFiles.length && !commits) return finish({ ...summary, status: 'no_changes' })
       const branchRef = `refs/heads/${branchName}`
-      const patch = () => git(wt, 'diff', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', '--binary', range, '--')
+      const patch = () => taskPatch(wt, range)
       if (mergeMode === 'keep-branch') return finish({ ...summary, status: 'kept_branch', patchText: patch(), mergeHint: `git merge -- ${branchRef}` })
       const conflict = (reason: NonNullable<GitWorktreeFinalizeResult['reason']>, conflictFiles: string[] = []) =>
         finish({ ...summary, status: 'conflict', reason, conflictFiles, patchText: patch() })
@@ -345,6 +348,29 @@ export class WorkspaceConcurrencyManager {
   holdGitWorktree(taskId: string): void {
     this.#db.prepare("UPDATE studio_task_worktree SET cleanup_hold=1, merge_status='kept_branch', updated_at=? WHERE task_id=? AND merge_status='active'")
       .run(Date.now(), taskId)
+  }
+
+  /** 只删除该任务收尾时保留的同一分支。若用户移动了分支、另行签出或缺少补丁回执，则拒绝丢弃。 */
+  discardTaskBranch(taskId: string, savedPatchSha256?: string): void {
+    const lease = this.getTaskWorktree(taskId), stem = `studio/task-${safeTaskId(taskId).slice(0, 16)}`
+    if (lease?.mergeStatus !== 'conflict' || !lease.patchAssetId
+      || !(lease.branchName === stem || lease.branchName.startsWith(stem) && /^-e[1-9]\d*$/u.test(lease.branchName.slice(stem.length)))) {
+      throw new Error('No verifiable preserved task branch and patch.')
+    }
+    this.#checkRepository(lease.repoRoot)
+    const ref = `refs/heads/${lease.branchName}`
+    const current = optionalGit(lease.repoRoot, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`)
+    if (current !== null) {
+      // 老账本没有 tip，只能验证宿主从该基线生成的单个提交及完整补丁；不能据同名分支删除后来的手工提交。
+      const matches = lease.retainedTip ? current === lease.retainedTip : !!savedPatchSha256
+        && oneLine(git(lease.repoRoot, 'show', '-s', '--format=%P%n%an%n%ae%n%s', current, '--'))
+          === `${lease.baseCommit}\nAgent Studio Worker\nstudio@local\nRecord Agent Studio task changes`
+        && createHash('sha256').update(taskPatch(lease.repoRoot, `${lease.baseCommit}..${current}`)).digest('hex') === savedPatchSha256
+      if (!matches || optionalGit(lease.repoRoot, 'symbolic-ref', '--quiet', ref) !== null) throw new Error('Preserved branch identity changed.')
+      git(lease.repoRoot, 'branch', '-D', '--', lease.branchName)
+    }
+    // 外部删除已完成但 SQLite 尚未提交时，重复的同一决定仍能结算；补丁记录始终保留。
+    this.#db.prepare("UPDATE studio_task_worktree SET merge_status='aborted', updated_at=? WHERE task_id=? AND merge_status='conflict'").run(Date.now(), taskId)
   }
 
   abortGitWorktree(taskId: string): boolean {

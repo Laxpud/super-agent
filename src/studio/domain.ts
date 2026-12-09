@@ -1,7 +1,7 @@
 /** 只读投影不授予 Bot、会话或任务执行权限。 */
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { z } from 'zod'
-import { ASSISTANT_CONVERSATION, isStudioInternalSession, STUDIO_ACTIVE_TASK_STATUSES, STUDIO_PAGE_SIZE, STUDIO_TEXT_LIMIT, type StudioArtifact, type StudioConsultation, type StudioCheckResult, type StudioPage,
+import { ASSISTANT_CONVERSATION, GIT_CONFLICT_CHOICES, isStudioInternalSession, STUDIO_ACTIVE_TASK_STATUSES, STUDIO_PAGE_SIZE, STUDIO_TEXT_LIMIT, type StudioArtifact, type StudioConsultation, type StudioCheckResult, type StudioPage,
   type StudioTaskConcurrencySummary, type StudioGuardAuditSummary, type StudioPending, type StudioProjectSummary, type StudioRecordRole, type StudioSessionRecord, type StudioTaskScope, type StudioTaskStatus, type StudioTaskSummary } from './protocol.ts'
 
 const at = (value: unknown) => typeof value === 'string' ? Date.parse(value) || 0 : 0
@@ -182,12 +182,13 @@ function taskRow(row: Row): StudioTaskSummary {
 export function studioGuardAudits(db: DatabaseSync, taskIds: readonly string[], approvalsOnly = false): Map<string, StudioGuardAuditSummary[]> {
   const byTask = new Map<string, StudioGuardAuditSummary[]>()
   if (!taskIds.length || !db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'studio_guard_audit'").get()) return byTask
-  const rows = db.prepare(`SELECT audit_id, task_id, tool_name, target_summary, requested_mode, decision, risk_level, summary, reason,
+  const origin = db.prepare("SELECT 1 FROM pragma_table_info('studio_guard_audit') WHERE name='audit_source'").get() ? 'audit_source' : "'semantic'"
+  const rows = db.prepare(`SELECT ${origin} AS source, audit_id, task_id, tool_name, target_summary, requested_mode, decision, risk_level, summary, reason,
     authorized_by_quote, is_review, review_attempt, created_at FROM studio_guard_audit WHERE task_id IN (SELECT value FROM json_each(?))
     ${approvalsOnly ? "AND decision = 'approve'" : ''} ORDER BY created_at ASC, rowid ASC`).iterate(JSON.stringify(taskIds))
   for (const row of rows) {
     const taskId = String(row.task_id), items = byTask.get(taskId) ?? []
-    items.push({ auditId: String(row.audit_id), taskId, toolName: String(row.tool_name), targetSummary: String(row.target_summary),
+    items.push({ source: row.source === 'hard-redline' ? 'hard-redline' : 'semantic', auditId: String(row.audit_id), taskId, toolName: String(row.tool_name), targetSummary: String(row.target_summary),
       requestedMode: nullable(row.requested_mode), decision: row.decision as StudioGuardAuditSummary['decision'],
       riskLevel: row.risk_level as StudioGuardAuditSummary['riskLevel'], summary: String(row.summary), reason: String(row.reason),
       authorizedByQuote: nullable(row.authorized_by_quote), isReview: row.is_review === 1, reviewAttempt: Number(row.review_attempt), createdAt: Number(row.created_at) })
@@ -209,7 +210,7 @@ function attachTaskReceipts(db: DatabaseSync, tasks: StudioTaskSummary[]): void 
       targetBranch: nullable(row.target_branch), mergeMode: row.merge_mode as NonNullable<StudioTaskConcurrencySummary['mergeMode']>,
       mergeStatus: row.merge_status as NonNullable<StudioTaskConcurrencySummary['mergeStatus']>, ...(typeof row.merge_commit === 'string' && { mergeCommit: String(row.merge_commit) }),
       ...(typeof row.conflict_reason === 'string' && { conflictReason: String(row.conflict_reason) }), ...(Array.isArray(files) && { conflictFiles: files }),
-      ...(typeof row.patch_asset_id === 'string' && { patchAssetId: String(row.patch_asset_id) }) }
+      ...(typeof row.patch_asset_id === 'string' && { ...(typeof row.patch_asset_id === 'string' && { patchAssetId: row.patch_asset_id }) }) }
   }
   if (has('studio_workspace_lock')) for (const row of db.prepare(`SELECT task_id FROM studio_workspace_lock WHERE resource_kind='dir'
     AND task_id IN (SELECT value FROM json_each(?))`).iterate(ids)) {
@@ -268,12 +269,23 @@ export function studioArtifacts(db: DatabaseSync, room: string, messageId: strin
 
 const BLOCK_PREFIX = 'task-block:'
 export function studioBlockingItems(db: DatabaseSync): StudioPending[] {
-  return db.prepare("SELECT * FROM studio_task WHERE status = 'blocked' ORDER BY rowid DESC").all().map(row => ({
-    id: `${BLOCK_PREFIX}${String(row.task_id)}:${String(row.authorization_version)}`, kind: 'blocked', taskId: String(row.task_id),
-    conversationId: nullable(row.project_id) ?? ASSISTANT_CONVERSATION, requester: 'Agent Studio', title: String(row.title || 'Studio task is blocked'),
-    detail: blockedReason.safeParse(json(row.blocked_reason, null)).success ? studioTaskText(taskRow(row)) : nullable(row.check_result) ?? 'Confirm the blocking condition has been resolved. Clearing does not rerun the task.',
-    options: [], acceptsText: true, mobile: 'unsupported', state: 'pending', createdAt: at(row.updated_at),
-  }))
+  const rows = db.prepare(`SELECT t.*, w.branch_name, w.base_commit, w.conflict_reason, w.conflict_files_json, w.patch_asset_id
+    FROM studio_task t LEFT JOIN studio_task_worktree w ON w.task_id=t.task_id AND w.merge_status='conflict'
+    WHERE t.status='blocked' ORDER BY t.rowid DESC`).all()
+  return rows.map(row => {
+    const common = { id: `${BLOCK_PREFIX}${row.task_id}:${row.authorization_version}`, kind: 'blocked' as const, taskId: String(row.task_id),
+      conversationId: nullable(row.project_id) ?? ASSISTANT_CONVERSATION, requester: 'Agent Studio', state: 'pending' as const, createdAt: at(row.updated_at) }
+    if (row.conflict_reason) {
+      const files = json(row.conflict_files_json, []), conflict = { reason: String(row.conflict_reason), branchName: String(row.branch_name),
+        baseCommit: String(row.base_commit), conflictFiles: Array.isArray(files) ? files.map(String) : [], ...(typeof row.patch_asset_id === 'string' && { patchAssetId: row.patch_asset_id }) }
+      const label = conflict.reason === 'dirty_overlap' ? '主工作区存在未提交改动冲突' : conflict.reason === 'merge_conflict' ? 'Git 合并冲突' : 'Git 目标分支已变更'
+      return { ...common, conflict, title: `${label}（${conflict.patchAssetId ? '已保留分支与补丁' : '已保留分支'}）`, detail: `冲突文件：${conflict.conflictFiles.map(f => JSON.stringify(f)).join('、') || '无具体文件'}\n保留分支：${conflict.branchName}\n基线提交：${conflict.baseCommit}\n${conflict.patchAssetId ? '补丁已保存为任务产物' : '未找到补丁产物，不能安全丢弃分支'}，主工作区未受影响。`,
+        options: [...GIT_CONFLICT_CHOICES], acceptsText: false, mobile: 'card' }
+    }
+    return { ...common, title: String(row.title || 'Studio task is blocked'),
+      detail: blockedReason.safeParse(json(row.blocked_reason, null)).success ? studioTaskText(taskRow(row)) : nullable(row.check_result) ?? 'Confirm the blocking condition has been resolved. Clearing does not rerun the task.',
+      options: [], acceptsText: true, mobile: 'unsupported' }
+  })
 }
 
 export function studioBlockTarget(id: string): { taskId: string; version: number } | undefined {

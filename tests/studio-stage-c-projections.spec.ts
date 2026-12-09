@@ -41,7 +41,8 @@ function audit(db: DatabaseSync, taskId: string, auditId: string, decision: Stud
     action_fingerprint, target_summary, requested_mode, decision, risk_level, summary, reason, authorized_by_quote, is_review, review_attempt, created_at)
     VALUES (?, ?, ?, 1, 2, 'write', 'not public', 'report.md', ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
     .run(auditId, taskId, room, mode, decision, riskLevel, `Action ${auditId}`, `Reason ${auditId}`, quote, +review, +review, createdAt)
-  return { auditId, taskId, toolName: 'write', targetSummary: 'report.md', requestedMode: mode, decision, riskLevel,
+  const origin = db.prepare('SELECT * FROM studio_guard_audit WHERE audit_id = ?').get(auditId)?.audit_source
+  return { auditId, taskId, ...(origin === 'semantic' && { source: origin }), toolName: 'write', targetSummary: 'report.md', requestedMode: mode, decision, riskLevel,
     summary: `Action ${auditId}`, reason: `Reason ${auditId}`, authorizedByQuote: quote, isReview: review, reviewAttempt: +review, createdAt }
 }
 
@@ -118,12 +119,13 @@ it('returns the complete chronological audit trail on task detail and list and t
   expect((await service.operations.timeline({ conversationId: room }, signal)).pending).toContainEqual(item)
 })
 
-it('delivers one literal risk block per confirmation, a full text fallback, and exactly one compact footer inside each task delivery', async () => {
+it('preserves confirmation commands, targets and risk literally, and appends approvals only to the final delivery part', async () => {
   const { db, store, service } = fixture(), sdk = new StudioFeishuSdk(binding.appId, 'fixture-secret')
   store.activateFeishu(scope, 0)
   initStudioGuardAuditSchema(db)
   audit(db, 'task', 'allow-1', 'approve', 1); audit(db, 'task', 'allow-2', 'approve', 2); audit(db, 'task', 'deny', 'deny', 3)
-  store.createPending({ ...pending, guardSummary: risk })
+  const command = `命令：git diff -- ${'长🧪'.repeat(800)}.md\n目标：docs/report.md`
+  store.createPending({ ...pending, id: 'guard-intercept:task', detail: command, guardSummary: risk })
   const detail = '完整范围'.repeat(3_000)
   store.createPending({ ...pending, id: 'oversize', detail, guardSummary: risk })
   const root = store.addUser({ channel: 'feishu', conversationId: room, requestId: 'om_input', text: 'deliver', createdAt: 1, feishu: { scope, id: 'om_input' } }).message
@@ -145,16 +147,63 @@ it('delivers one literal risk block per confirmation, a full text fallback, and 
     expect(warn).not.toHaveBeenCalled()
     const block = (content: string) => ({ tag: 'div', text: { tag: 'plain_text', content } })
     expect(sendCard).toHaveBeenCalledTimes(1)
-    expect(sendCard.mock.calls[0]![2]).toMatchObject({ schema: '2.0', body: { elements: expect.arrayContaining([block(`Guard 风险说明：${risk}`)]) } })
+    expect(sendCard.mock.calls[0]![2]).toMatchObject({ schema: '2.0', body: { elements: expect.arrayContaining([block(command), block(`Guard 风险说明：${risk}`)]) } })
     expect(sendText).toHaveBeenCalledTimes(1)
     expect(sendText.mock.calls[0]![2]).toContain(detail); expect(sendText.mock.calls[0]![2]).toContain(risk)
     const footer = '已由 Guard 自动放行 2 项动作，详见任务收据'
     const cards = replies.mock.calls.map(call => call[2]); expect(cards).toHaveLength(tableCards.length + 1)
-    expect(cards[0]).toMatchObject({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: '完成' }, block(footer)] } })
+    const panel = { tag: 'collapsible_panel', expanded: false, header: { title: { content: '已由 Guard 自动放行 2 项动作' } },
+      elements: [{ tag: 'markdown', content: expect.stringMatching(/write · report\.md.*Reason allow-1.*Update the report.*Reason allow-2/su) }] }
+    expect(cards[0]).toMatchObject({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: '完成' }, panel] } })
     expect(cards.slice(1, -1)).toEqual(tableCards.slice(0, -1))
-    expect(cards.at(-1)).toMatchObject({ body: { elements: [...tableCards.at(-1)!.body.elements, block(footer)] } })
+    expect(cards.at(-1)).toMatchObject({ body: { elements: [...tableCards.at(-1)!.body.elements, panel] } })
     for (const card of cards) expect(Buffer.byteLength(JSON.stringify(card))).toBeLessThanOrEqual(CARD_CONTENT_BYTES)
     expect(text).toHaveBeenCalledExactlyOnceWith(binding.chatId, 'om_input', `${exact}\n\n${footer}`, expect.any(String), expect.any(AbortSignal), false)
     expect(store.nextFeishu(scope)).toBeUndefined()
+  } finally { stop.abort(); await run }
+})
+
+const conflictChoices = ['已知晓，自行合并', '丢弃任务分支']
+it.each(conflictChoices)('records the owner’s conflict button %s and patches only its original card', async choice => {
+  const { store, service } = fixture(), sdk = new StudioFeishuSdk(binding.appId, 'fixture-secret')
+  store.activateFeishu(scope, 0)
+  const conflict = store.createPending({ ...pending, id: 'task-block:git:1', taskId: 'git', title: '合并冲突', detail: '分支：studio/git\n冲突文件：report.md',
+    kind: 'blocked', acceptsText: false, options: conflictChoices })
+  store.createPending({ ...conflict, id: 'task-block:legacy:1', taskId: 'legacy', mobile: 'unsupported', acceptsText: true, options: [] })
+  // 此处隔离 Git 分支操作，只检验飞书适配器到持久账本的边界；成功应答仍通过正式出箱更新原卡。
+  const answer = vi.fn<typeof service.feishu.answer>(({ scope, messageId, pendingId, value }) => {
+    const item = store.feishuQuestion(scope, messageId)
+    return item?.id === pendingId && item.state === 'pending' && item.options.includes(value) && !!store.settlePending(pendingId, 'resolved', value, 'feishu')
+  })
+  const stop = new AbortController(), warn = vi.fn()
+  const channel = new StudioFeishuConversation(sdk, binding, { ...service.feishu, answer, next: scope => store.nextFeishu(scope) }, () => true, warn)
+  const send = vi.spyOn(sdk, 'sendCard').mockResolvedValueOnce('om_conflict').mockResolvedValueOnce('om_legacy')
+  const patch = vi.spyOn(sdk, 'patchCard').mockResolvedValue(undefined)
+  vi.spyOn(sdk, 'botOpenId').mockResolvedValue(binding.botOpenId)
+  const listen = vi.spyOn(sdk, 'listen').mockImplementation(async (signal, hooks) => { hooks.ready(); await new Promise<void>(done => signal.addEventListener('abort', () => done(), { once: true })) })
+  const run = channel.run(stop.signal)
+  try {
+    await vi.waitFor(() => expect(store.feishuQuestion(scope, 'om_legacy')).toBeDefined())
+    const card = send.mock.calls[0]![2] as { body: { elements: { tag: string; text?: { content: string }; behaviors?: { value: unknown }[] }[] } }
+    expect(card).toMatchObject({ schema: '2.0', header: { template: 'orange', subtitle: { content: '任务受阻' } } })
+    expect(JSON.stringify(card)).not.toContain('原有的控制流程')
+    const buttons = card.body.elements.filter(element => element.tag === 'button')
+    expect(buttons.map(button => button.text?.content)).toEqual(conflictChoices)
+    const payload = buttons.find(button => button.text?.content === choice)!.behaviors![0]!.value
+    expect(payload).toEqual({ studio: 'pending-answer', appId: binding.appId, pendingId: conflict.id, value: choice })
+    const legacy = JSON.stringify(send.mock.calls[1]![2])
+    expect(legacy).toContain('请在 Web Studio 填写处理说明后解除阻塞'); expect(legacy).not.toContain('"tag":"button"')
+    const tap = (open_message_id: string, open_id = binding.ownerOpenId) => listen.mock.calls[0]![1].card!({
+      schema: '2.0', event_type: 'card.action.trigger', app_id: binding.appId, operator: { open_id },
+      context: { open_chat_id: binding.chatId, open_message_id }, action: { tag: 'button', value: payload },
+    })
+    expect(tap('om_conflict', 'ou_other')).toBeUndefined(); expect(answer).not.toHaveBeenCalled()
+    expect(tap('om_legacy')?.toast.type).toBe('warning')
+    expect(tap('om_conflict')?.toast.type).toBe('success'); expect(answer).toHaveBeenLastCalledWith({ scope, messageId: 'om_conflict', pendingId: conflict.id, value: choice })
+    expect(tap('om_conflict')?.toast.type).toBe('warning')
+    expect(store.pendingItem(conflict.id)).toMatchObject({ state: 'resolved', answer: choice, answeredBy: 'feishu' })
+    await vi.waitFor(() => expect(patch).toHaveBeenCalledExactlyOnceWith('om_conflict', expect.objectContaining({ header: expect.objectContaining({ template: 'grey' }) }), expect.any(AbortSignal)))
+    const settled = JSON.stringify(patch.mock.calls[0]![1]); expect(settled).toContain(`答复：${choice}`); expect(settled).not.toContain('"tag":"button"')
+    expect(send).toHaveBeenCalledTimes(2); expect(warn).not.toHaveBeenCalled()
   } finally { stop.abort(); await run }
 })

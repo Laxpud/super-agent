@@ -10,12 +10,13 @@ import { apply } from '../src/studio-web/index.tsx'
 import { STUDIO_WEB_BUILD_ID } from '../src/studio-web/api.ts'
 import { subscribeStudioEvents } from '../src/studio-web/events.ts'
 import { createQuery } from '../src/studio-web/query.ts'
-import { GUARD_PENDING_CHOICES, GUARD_PENDING_PREFIX, SELF_UPDATE_CHOICES, STUDIO_HEALTH, type StudioSelfUpdateRecord } from '../src/studio/protocol.ts'
+import { GIT_CONFLICT_CHOICES, GUARD_PENDING_CHOICES, GUARD_PENDING_PREFIX, SELF_UPDATE_CHOICES, STUDIO_HEALTH, type StudioSelfUpdateRecord } from '../src/studio/protocol.ts'
 import { en, NS, zh, type T } from '../src/studio-web/locales.ts'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
-const t = ((key: keyof typeof en, vars?: Record<string, unknown>) => en[key].replace(/\{(\w+)\}/g,
+const translator = (dict: typeof zh) => ((key: keyof typeof en, vars?: Record<string, unknown>) => dict[key].replace(/\{(\w+)\}/g,
   (match, id: string) => String(vars?.[id] ?? match))) as T
+const t = translator(en)
 
 interface Entry {
   options: { name: string; id?: string; key?: string; label?: () => string; locale?: string }
@@ -44,7 +45,7 @@ async function render({ Component }: Entry, props: Record<string, unknown> = {})
   const host = document.body.appendChild(document.createElement('div'))
   const root = createRoot(host)
   roots.push({ root, host })
-  await act(async () => { root.render(<Component {...props} t={t} />) })
+  await act(async () => { root.render(<Component t={t} {...props} />) })
   return host
 }
 afterEach(() => {
@@ -370,14 +371,18 @@ it('places pending cards once at their anchors or above the composer and refresh
   expect(node('[data-pending-id="self-update"]').textContent).toContain('Assistant')
 })
 
-it('keeps approvals collapsed below their message and shows every Guard decision in the task audit trail', async () => {
+it.each(['en', 'zh'] as const)('shows collapsed approvals, visible interceptions and the task audit trail in %s', async locale => {
+  const copy = locale === 'zh' ? zh : en, translate = translator(copy)
   const approve: StudioGuardAuditSummary = { auditId: 'approved', taskId: 'task-1', toolName: 'edit', targetSummary: 'reports/draft.md',
     requestedMode: null, decision: 'approve', riskLevel: 'low', summary: 'Update the draft', reason: 'The edit matches the named file.',
     authorizedByQuote: 'Update <draft> only.', isReview: true, reviewAttempt: 1, createdAt: at }
   const other: StudioGuardAuditSummary = { ...approve, auditId: 'second', toolName: 'read', targetSummary: '/materials/notes.md',
     summary: 'Read the notes', reason: 'The owner named this file.', authorizedByQuote: null, isReview: false, reviewAttempt: 0 }
-  const guardAudits: StudioGuardAuditSummary[] = [
-    { ...other, auditId: 'denied', decision: 'deny', riskLevel: 'high', targetSummary: 'reports/', reason: 'The request covers only one file.' },
+  const denied: StudioGuardAuditSummary = { ...approve, auditId: 'denied', source: 'semantic', decision: 'deny', riskLevel: 'high',
+    targetSummary: 'reports/', reason: 'The request covers only one file.' }
+  const hard: StudioGuardAuditSummary = { ...other, auditId: 'redline', source: 'hard-redline', decision: 'deny', riskLevel: 'high',
+    targetSummary: '/protected/store', reason: 'This location is protected.' }
+  const guardAudits: StudioGuardAuditSummary[] = [denied, hard,
     approve, other, { ...other, auditId: 'escalated', decision: 'escalate', riskLevel: 'medium', reason: 'The destination is unclear.' },
   ]
   const task: StudioTaskSummary = { taskId: approve.taskId, title: 'Prepare report', requestText: 'Update the draft.', status: 'delivered',
@@ -385,32 +390,63 @@ it('keeps approvals collapsed below their message and shows every Guard decision
     assigneeBotId: null, requesterBotId: null, workspacePath: '/work', permission: 'workspace-write', authorizationVersion: 1,
     resultSummary: null, checkResult: null, externalJob: null, artifacts: [], createdAt: at, updatedAt: at }
   server(({ op }) => op === 'task' ? { ...task, guardAudits } : op === 'tasks' ? { items: [task] } : op === 'timeline' ? { items: [
-    message('ordinary', 'No decisions', { guardApprovals: [] }), message('report', 'Updated.', { role: 'assistant', guardApprovals: [approve, other] }),
+    message('ordinary', 'No decisions', { guardApprovals: [] }), message('report', 'Updated.', { role: 'assistant', guardApprovals: [approve, other], guardInterceptions: [denied, hard] }),
   ] } : undefined)
-  const panel = await render(slots().main)
+  const panel = await render(slots().main, { t: translate })
   expect(node('[data-message-id="ordinary"]', panel).querySelector('details')).toBeNull()
   const disclosure = node<HTMLDetailsElement>('[data-message-id="report"] .as-bubble-wrap + details', panel), summary = node('summary', disclosure)
-  expect(disclosure.open).toBe(false); expect(summary.textContent).toBe('Guard auto-approved 2 actions')
+  expect(disclosure.open).toBe(false); expect(summary.textContent).toBe(translate('guardApprovedMany', { count: 2 }))
+  const cards = node('[data-message-id="report"] .as-guard-interceptions', panel)
+  expect(disclosure.nextElementSibling).toBe(cards)
+  for (const [entry, tone, badge] of [[denied, 'warn', locale === 'zh' ? 'Guard 拒绝拦截' : 'Guard denied'],
+    [hard, 'error', locale === 'zh' ? '硬红线拦截' : 'Hard-redline blocked']] as const) {
+    const card = node(`li[data-severity="${tone}"]`, cards)
+    expect(node(`[data-tone="${tone}"]`, card).textContent).toBe(badge)
+    for (const text of [entry.toolName, entry.targetSummary, entry.reason]) expect(card.textContent).toContain(text)
+    expect(card.textContent!.includes(copy['guardRisk.high'])).toBe(entry === denied)
+    expect(card.textContent!.includes(translate('guardReviewAttempt', { count: 1 }))).toBe(entry === denied)
+  }
   await click(summary); expect(disclosure.open).toBe(true)
   const actions = [...disclosure.querySelectorAll('li')]
   expect(actions.map(action => node('code', action).textContent)).toEqual([approve.toolName, other.toolName])
   expect(node('blockquote', actions[0]).textContent).toBe(approve.authorizedByQuote)
   expect(actions[1]!.querySelector('blockquote')).toBeNull()
-  for (const text of [approve.targetSummary, en['guardRisk.low'], approve.summary, approve.reason, t('guardReviewAttempt', { count: 1 })]) {
+  for (const text of [approve.targetSummary, copy['guardRisk.low'], approve.summary, approve.reason, translate('guardReviewAttempt', { count: 1 })]) {
     expect(actions[0]!.textContent).toContain(text)
   }
   expect(node<HTMLTimeElement>('time', actions[0]).dateTime).toBe(new Date(at).toISOString())
   await click(summary); expect(disclosure.open).toBe(false)
-  await click(en.tasks, panel); await click(node('.as-task-row', panel))
-  const trail = [...node('.as-task-detail', panel).querySelectorAll('section')].find(section => section.querySelector('h4')?.textContent === en.guardAudits)!
+  await click(copy.tasks, panel); await click(node('.as-task-row', panel))
+  const trail = [...node('.as-task-detail', panel).querySelectorAll('section')].find(section => section.querySelector('h4')?.textContent === copy.guardAudits)!
   const rows = [...trail.querySelectorAll('li')]; expect(rows).toHaveLength(guardAudits.length)
   for (const [index, entry] of guardAudits.entries()) {
-    for (const text of [en[`guardDecision.${entry.decision}`], en[`guardRisk.${entry.riskLevel}`], entry.toolName, entry.targetSummary, entry.reason]) {
+    if (entry === hard) expect(node('.as-pill[data-tone="error"]', rows[index]).textContent).toBe(copy.guardHardRedline)
+    for (const text of [entry === hard ? copy.guardHardRedline : copy[`guardDecision.${entry.decision}`], copy[`guardRisk.${entry.riskLevel}`], entry.toolName, entry.targetSummary, entry.reason]) {
       expect(rows[index]!.textContent).toContain(text)
     }
-    expect(rows[index]!.textContent!.includes(t('guardReviewAttempt', { count: 1 }))).toBe(entry.isReview)
+    expect(rows[index]!.textContent!.includes(translate('guardReviewAttempt', { count: 1 }))).toBe(entry.isReview)
     expect(rows[index]!.querySelector('blockquote')?.textContent ?? null).toBe(entry.authorizedByQuote)
   }
+})
+
+it.each(['merge_conflict', 'dirty_overlap'] as const)('shows %s as a choice-only Git conflict without replacing the manual blocker form', async reason => {
+  const files = ['notes.md', 'src/two words.ts'], branchName = 'studio/report-7'
+  const conflict: StudioPending = { ...confirmation, id: 'conflict', kind: 'blocked', conversationId: 'assistant',
+    options: [...GIT_CONFLICT_CHOICES], acceptsText: false, conflict: { reason, branchName, conflictFiles: files, patchAssetId: 'patch' } }
+  const manual = { ...conflict, id: 'manual', conflict: undefined, acceptsText: true, options: [] }
+  const app = server(({ op, input }) => op === 'timeline' ? { items: [], pending: [conflict, manual] }
+    : op === 'answer' ? { ...conflict, state: 'resolved', answeredBy: 'gui', answer: input.value } : undefined)
+  const panel = await render(slots().main, { t: translator(zh) }), card = node('[data-pending-id="conflict"]', panel)
+  expect(node('[data-tone="warn"]', card).textContent).toBe(reason === 'dirty_overlap' ? '工作区未提交改动冲突' : '合并冲突')
+  expect(card.textContent).toContain(branchName); expect(card.textContent).toContain('主工作区未被覆盖，.patch 补丁已保存为任务产物。')
+  expect([...card.querySelectorAll('li code')].map(file => file.textContent)).toEqual(files)
+  expect(card.querySelector('textarea')).toBeNull(); expect(card.textContent).not.toContain(zh.unblockHint)
+  expect(node('[data-pending-id="manual"] label', panel).textContent).toBe('你已核实的情况')
+  expect(node('[data-pending-id="manual"] textarea', panel)).toBeInstanceOf(HTMLTextAreaElement)
+  for (const choice of GIT_CONFLICT_CHOICES) expect(button(choice, card).disabled).toBe(false)
+  const value = GIT_CONFLICT_CHOICES[reason === 'merge_conflict' ? 0 : 1]; await click(value, card)
+  expect(app.requests.filter(req => req.op === 'answer').map(req => req.input)).toEqual([{ id: conflict.id, value }])
+  expect(card.textContent).toContain(zh['answerFrom.gui']); expect(card.querySelector('textarea')).toBeNull()
 })
 
 it('shows the Guard risk summary before answering either the inline confirmation or the standalone card', async () => {
@@ -507,8 +543,8 @@ it('fits text and confirmation cards within the reading width and only relaxes t
 })
 
 it('places message actions below the bubble before its status and labels Feishu mirror states in both languages', async () => {
-  const delivery = ['pending', 'sent', 'unconfirmed'] as const
-  const items = [message('plain', 'No badges'), ...delivery.map(feishuDelivery => message(feishuDelivery, 'Mirror', {
+  const delivery = ['pending', 'unconfirmed', 'sent'] as const
+  const items = [message('plain', 'No badges'), message('older-sent', 'Old receipt', { feishuDelivery: 'sent' }), ...delivery.map(feishuDelivery => message(feishuDelivery, 'Mirror', {
     feishuDelivery, ...(feishuDelivery === 'sent' && { status: 'completed', source: { sessionId: record.id, eventSeq: 3 } }),
   }))]
   server(({ op }) => op === 'timeline' ? { items } : undefined)
@@ -521,9 +557,25 @@ it('places message actions below the bubble before its status and labels Feishu 
   expect(Array.from(tools.querySelectorAll('button'), el => el.textContent)).toEqual([en.quote, en.reply, en.source])
   expect(tools.nextElementSibling).toBe(node('.as-message-status', sent))
   expect(node('.as-message-status .as-pill', sent).textContent).toBe('Completed')
-  expect(delivery.map(id => node('.as-message-status .as-pill:last-child', foot(id, true)).textContent))
-    .toEqual(['Waiting to sync to Feishu', 'Synced to Feishu', 'Feishu sync unconfirmed'])
-  expect(delivery.map(id => zh[`delivery.${id}`])).toEqual(['等待同步至飞书', '已同步至飞书', '未确认同步至飞书'])
+  expect(foot('older-sent', false).querySelector('.as-message-status')).toBeNull()
+  expect(delivery.map(id => node('.as-delivery', foot(id, true)).textContent))
+    .toEqual(['Waiting to sync to Feishu', 'Feishu sync unconfirmed', 'Synced to Feishu'])
+  expect(delivery.map(id => node('.as-delivery', foot(id, true)).dataset.tone)).toEqual(['warn', 'error', undefined])
+  expect(delivery.map(id => zh[`delivery.${id}`])).toEqual(['等待同步至飞书', '未确认同步至飞书', '已同步至飞书'])
+})
+
+it('moves the single synced badge from the topic root to the latest visible synced reply', async () => {
+  const root = message('root', 'Start here', { feishuDelivery: 'sent', replyCount: 1 })
+  const replies = [message('pending', 'Waiting', { topicId: root.id, feishuDelivery: 'pending' }),
+    message('unconfirmed', 'Check delivery', { topicId: root.id, feishuDelivery: 'unconfirmed' })]
+  const events = eventStream()
+  server(({ op, input }) => op === 'message' ? root : op === 'timeline' ? { items: input.topicId ? replies : [root] } : undefined, events.open)
+  const panel = await render(slots().main, { t: translator(zh) }); await click(zh.openTopicOne, panel)
+  expect(node('.as-topic-root .as-delivery', panel).textContent).toBe('已同步至飞书')
+  for (const id of ['first', 'latest']) replies.push(message(id, id, { topicId: root.id, feishuDelivery: 'sent' }))
+  await events.frame(studioUpdate)
+  expect([...panel.querySelectorAll('.as-delivery')].map(el => [el.closest('article')?.dataset.messageId, el.textContent]))
+    .toEqual([['pending', '等待同步至飞书'], ['unconfirmed', '未确认同步至飞书'], ['latest', '已同步至飞书']])
 })
 
 it('reveals the appropriate footer dimension on focus and eases the grouped gap unless motion is reduced', async () => {
@@ -939,9 +991,9 @@ it('attaches picked, dropped and pasted files and a local reference to the corre
   const addFiles = async (...files: File[]) => act(async () => {
     Object.defineProperty(picker, 'files', { configurable: true, value: files }); picker.dispatchEvent(new Event('change', { bubbles: true }))
   })
-  const transfer = async (target: HTMLElement, type: 'drop' | 'paste', data: object) => act(async () => {
+  const transfer = async (target: HTMLElement, type: 'dragenter' | 'dragover' | 'dragleave' | 'drop' | 'paste', data: object) => act(async () => {
     const event = new Event(type, { bubbles: true, cancelable: true })
-    Object.defineProperty(event, type === 'drop' ? 'dataTransfer' : 'clipboardData', { value: data }); target.dispatchEvent(event)
+    Object.defineProperty(event, type === 'paste' ? 'clipboardData' : 'dataTransfer', { value: data }); target.dispatchEvent(event)
   })
   await addFiles(notes, new File(['x'], 'too-large.txt', { type: 'text/plain' }))
   expect(uploaded[0]).toBe(notes); expect(composer().textContent).toContain('Single-file limit exceeded.')
@@ -950,7 +1002,17 @@ it('attaches picked, dropped and pasted files and a local reference to the corre
   await click(en.assetAddReference, composer()); expect(node('[role="alert"]', composer()).textContent).toContain('Path is protected.')
   await change(node('input[aria-label="Absolute path on the Host"]', composer()), '/work/data.csv'); await click(en.assetAddReference, composer())
   expect(node('.as-pending-assets', composer()).textContent).toContain(`${path.filename}5 B${en['assetMode.reference']}`)
-  await transfer(composer(), 'drop', { files: [new File(['text'], dropped.filename, { type: 'text/markdown' })] })
+  const timeline = node('.as-timeline', panel), empty = node('.as-empty', timeline), chat = node('.as-chat', panel)
+  const drag = { types: ['Files'], files: [new File(['text'], dropped.filename, { type: 'text/markdown' })], dropEffect: 'none' }
+  await transfer(timeline, 'dragenter', { types: ['text/plain'] }); await transfer(timeline, 'drop', { ...drag, types: ['text/plain'] })
+  expect(chat.querySelector('.as-drop-overlay')).toBeNull(); expect(uploaded).not.toContain(drag.files[0])
+  await transfer(timeline, 'dragenter', drag); await transfer(empty, 'dragenter', drag); await transfer(timeline, 'dragleave', drag)
+  const overlay = node('.as-drop-overlay', chat); expect(overlay.textContent).toBe('Drop files to attach')
+  expect(getComputedStyle(overlay).pointerEvents).toBe('none')
+  await transfer(empty, 'dragleave', drag); expect(chat.querySelector('.as-drop-overlay')).toBeNull()
+  await transfer(chat, 'dragenter', drag); await transfer(timeline, 'dragover', drag); expect(drag.dropEffect).toBe('copy')
+  await transfer(timeline, 'drop', drag); expect(chat.querySelector('.as-drop-overlay')).toBeNull()
+  expect(uploaded.filter(file => file === drag.files[0])).toHaveLength(1)
   await transfer(compose(), 'paste', { items: [{ kind: 'file', type: picture.type, getAsFile: () => picture }], getData: () => '' })
   expect(uploaded.at(-1)).toBe(picture); await click(node(`button[aria-label="Remove ${dropped.filename}"]`, composer()))
   await change(node<HTMLSelectElement>('[aria-label="Project conversation"]'), 'project-a'); expect(composer().querySelector('.as-pending-assets')).toBeNull()
@@ -961,6 +1023,29 @@ it('attaches picked, dropped and pasted files and a local reference to the corre
   expect(composer().querySelector('.as-pending-assets')).toBeNull()
   const card = node(`[data-message-id="sent"] [aria-label="${note.filename}"]`, panel)
   await click(en.assetPreview, card); expect(node('pre', card).textContent).toBe('<b>literal</b>'); expect(card.querySelector('b')).toBeNull()
+})
+
+it('separates file metadata from actions and toggles pinning on available conversation outputs', async () => {
+  let saved = assetFixture(11, 'chart.csv', { originChannel: 'worktree', direction: 'output' })
+  const linked = assetFixture(12, 'linked.txt', { originChannel: 'workspace', storageMode: 'reference', direction: 'output' })
+  const expired = assetFixture(13, 'old.png', { originChannel: 'feishu', state: 'expired', direction: 'output' })
+  const pins: boolean[] = []
+  server(({ op }) => op === 'timeline' ? { items: [message('receipt', 'Done', { role: 'assistant', assets: [saved, linked, expired] })] }
+    : undefined, undefined, (url, init) => {
+    expect(url.pathname).toBe(`${STUDIO_API}/assets/${saved.assetId}/pin`); expect(init.method).toBe('POST')
+    const { pinned } = JSON.parse(String(init.body)); pins.push(pinned); saved = { ...saved, pinned }; return Response.json(saved)
+  })
+  const panel = await render(slots().main, { t: translator(zh) })
+  const card = (asset: StudioAssetSummary) => node(`[role="group"][aria-label="${asset.filename}"]`, panel)
+  for (const [asset, mode, origin] of [[saved, '已存副本', '隔离分支'], [linked, '原路径引用', '工作区'], [expired, '已存副本', '来自飞书']] as const) {
+    const meta = node('.as-asset-meta', card(asset)); expect(meta.textContent).toContain(mode); expect(meta.textContent).toContain(origin)
+    expect(meta.querySelector('.as-pill, button')).toBeNull(); expect(card(asset).textContent).not.toContain('可用')
+  }
+  expect(card(linked).textContent).not.toContain(zh.assetPin); expect(card(expired).textContent).not.toContain(zh.assetPin)
+  expect(card(expired).textContent).toContain('已过期清理'); expect(button('下载', card(saved)).disabled).toBe(false)
+  await click('固定留档', card(saved)); expect(button('已固定', card(saved)).getAttribute('aria-pressed')).toBe('true')
+  await click('已固定', card(saved)); expect(button('固定留档', card(saved)).getAttribute('aria-pressed')).toBe('false')
+  expect(pins).toEqual([true, false])
 })
 
 it('shows task file provenance and availability, fetches authenticated content on demand, releases object URLs and pins the returned asset', async () => {
@@ -989,14 +1074,14 @@ it('shows task file provenance and availability, fetches authenticated content o
   const panel = await render(slots().main); await click(en.tasks, panel); await click(node('.as-task-row', panel))
   const detail = node('.as-task-detail', panel)
   for (const text of [en['assetSection.inputs'], en['assetSection.outputs'], 'Final report', '64 KiB', '/work/report.md', en['assetMode.reference'], en['assetMode.managed'],
-    en['assetState.available'], en['assetOrigin.workspace'], en['assetOrigin.feishu']]) expect(detail.textContent).toContain(text)
+    en['assetOrigin.workspace'], en['assetOrigin.feishu']]) expect(detail.textContent).toContain(text)
   for (const file of unavailable) {
     const card = node(`[aria-label="${file.filename}"]`, detail); expect(card.textContent).toContain(en[`assetState.${file.state}`])
     expect(card.textContent).not.toContain(en.assetPreview); expect(button(en.assetDownload, card).disabled).toBe(true)
   }
   expect(node('[aria-label="unsafe.svg"]', detail).textContent).not.toContain(en.assetPreview)
   expect(reads).toEqual([]); const card = node(`[aria-label="${input.filename}"]`, detail)
-  await click(en.assetPin, card); await click(en.assetUnpin, card); expect(pins).toEqual([true, false])
+  await click(en.assetPin, card); await click(en.assetPinned, card); expect(pins).toEqual([true, false])
   await click(en.assetPreview, card); expect(node<HTMLImageElement>('img', card).src).toBe('blob:test-1')
   await click(en.assetDownload, card); expect(downloaded).toEqual({ url: 'blob:test-2', filename: '图.png' })
   expect(reads).toEqual(Array(2).fill(`${STUDIO_API}/assets/${input.assetId}/content`))
@@ -1057,6 +1142,7 @@ it('edits and validates the storage policy, refreshes live storage counts after 
   }, undefined, (url, init) => {
     requests.push(`${init.method} ${url.pathname}`)
     if (url.pathname.endsWith('/storage')) return Response.json(stats)
+    if (requests.filter(req => req.startsWith('POST')).length === 1) return Response.json({ expiredCount: 0, removedBlobs: 0, freedBytes: 0, stats })
     stats = { ...stats, managedBytes: 2 * 1024**2, managedCount: 3, expiredCount: 1, reclaimableBytes: 0, reclaimableCount: 0 }
     return Response.json({ expiredCount: 1, removedBlobs: 1, freedBytes: 1024**2, stats })
   })
@@ -1068,8 +1154,13 @@ it('edits and validates the storage policy, refreshes live storage counts after 
   for (const [key, n] of [['managedCount', 4], ['referenceCount', 3], ['pinnedCount', 2], ['reclaimableCount', 1]] as const) {
     expect(form.textContent).toContain(`${en[`assetStorage.${key}`]}${n}`)
   }
+  expect(form.textContent).toContain('Unpinned copies (eligible on expiry or quota)1 · 1 MiB')
+  expect(zh['assetStorage.reclaimableCount']).toBe('未固定副本（超配额或过期时可清理）')
+  await click('Clean up by expiry and quota', form); expect(form.textContent).toContain('No copies needed cleanup under the current policy. Freed 0 B.')
+  expect(form.textContent).toContain('3 MiB / 2 GiB')
   await click(en.assetGc, form); expect(form.textContent).toContain('2 MiB / 2 GiB'); expect(form.textContent).toContain(t('assetGcResult', { count: 1, size: '1 MiB' }))
-  expect(requests).toEqual([`GET ${STUDIO_API}/assets/storage`, `POST ${STUDIO_API}/assets/gc`, `GET ${STUDIO_API}/assets/storage`])
+  const sweep = [`POST ${STUDIO_API}/assets/gc`, `GET ${STUDIO_API}/assets/storage`]
+  expect(requests).toEqual([`GET ${STUDIO_API}/assets/storage`, ...sweep, ...sweep])
   for (const [key, min, max, chosen] of [['quotaMb', 1, 1048576, 128], ['maxFileMb', 1, 1024, 15], ['retentionDays', 0, 36500, 0]] as const) {
     const input = field<HTMLInputElement>(en[`assetPolicy.${key}`], form); expect([input.min, input.max]).toEqual([String(min), String(max)])
     await change(input, String(max + 1)); expect(button(en.applyConfig, form).disabled).toBe(true); expect(form.textContent).toContain(en.assetPolicyInvalid)

@@ -44,7 +44,7 @@ interface Lease { message: UserMessage; current(): boolean; turn?: number }
 export class StudioAdvisor {
   readonly #live = new WeakMap<Agent, Lease>()
   constructor(private readonly ctx: Context, private readonly store: ManagedWorkerStore, private readonly cwd: string,
-    private readonly model: () => StudioModel | undefined) {}
+    private readonly model: () => StudioModel | undefined, private readonly timeouts: { idleMs?: number; ceilingMs?: number } = {}) {}
 
   /** 仅准入本次咨询的唯一宿主消息。后续轮次或外部注入的跟进不能借用此角色。 */
   admit(agent: Agent, claimed: readonly UserMessage[], messages: readonly UserMessage[], turn: number): boolean {
@@ -57,8 +57,18 @@ export class StudioAdvisor {
   }
 
   async consult(owner: ConsultationOwner, args: z.infer<typeof advisorArgs>, caller: AbortSignal): Promise<string> {
+    caller.throwIfAborted()
+    const controller = new AbortController(), signal = AbortSignal.any([caller, controller.signal])
+    const expire = () => controller.abort(new DOMException('Advisor consultation timed out.', 'TimeoutError'))
+    const idle = setTimeout(expire, this.timeouts.idleMs ?? 180_000), ceiling = setTimeout(expire, this.timeouts.ceilingMs ?? 30 * 60_000)
+    const interrupted = Promise.withResolvers<never>(), abort = () => interrupted.reject(signal.reason)
+    signal.addEventListener('abort', abort, { once: true })
+    try { return await Promise.race([interrupted.promise, this.consultActive(owner, args, signal, () => { if (!signal.aborted) idle.refresh() })]) }
+    finally { clearTimeout(idle); clearTimeout(ceiling); signal.removeEventListener('abort', abort) }
+  }
+
+  private async consultActive(owner: ConsultationOwner, args: z.infer<typeof advisorArgs>, signal: AbortSignal, activity: () => void): Promise<string> {
     const fields = advisorArgs.parse(args), conversationId = owner.projectId ?? ASSISTANT_CONVERSATION
-    const signal = AbortSignal.any([caller, AbortSignal.timeout(90_000)])
     const check = () => {
       signal.throwIfAborted()
       if (!owner.current()) throw new StudioError('ADVISOR_REQUEST_STALE', 'The consultation owner request is no longer active.')
@@ -77,7 +87,7 @@ export class StudioAdvisor {
     check()
     const files = fields.workspaceFiles?.map(name => advisorExcerpt(root!, name, this.store.protectedRoots))
     const advice = await this.isolatedTurn({ model, projectId: owner.projectId, systemPrompt: prompt,
-      userPrompt: JSON.stringify({ question: fields.question, contextSummary: fields.contextSummary, files }), signal, current: owner.current }, true)
+      userPrompt: JSON.stringify({ question: fields.question, contextSummary: fields.contextSummary, files }), signal, current: owner.current, activity }, true)
     if (!/结论[\s\S]+备选方案[\s\S]+风险点[\s\S]+建议下一步[\s\S]+/u.test(advice.text)) {
       throw new StudioError('ADVISOR_INCOMPLETE', 'The Advisor did not provide the four required advice sections.')
     }
@@ -91,7 +101,7 @@ export class StudioAdvisor {
 
   /** Guard 与 Advisor 共用零工具专家角色的准入、消息核验与销毁协议；每次使用全新会话，不共享任何模型历史。 */
   async isolatedTurn(input: { model: StudioModel; projectId: string | null; systemPrompt: string; userPrompt: string;
-    signal: AbortSignal; current(): boolean }, confirmed = false): Promise<{ id: string; text: string }> {
+    signal: AbortSignal; current(): boolean; activity?(): void }, confirmed = false): Promise<{ id: string; text: string }> {
     const { signal, model } = input
     if (!confirmed) await confirmStudioModel(this.ctx, model, signal)
     const check = () => { signal.throwIfAborted(); if (!input.current()) throw new Error('Stale isolated model invocation.') }
@@ -114,8 +124,12 @@ export class StudioAdvisor {
       const lease: Lease = { message, current: () => !signal.aborted && input.current() && sandbox() }
       const done = Promise.withResolvers<string>()
       let answer = ''
+      // rc.5 的推理和正文增量都在 assistant-stream 上；持久日志的 turn/start 也算活动。其他会话不会替它续期。
+      const unstream = input.activity && this.ctx.on('agent/assistant-stream', event => { if (event.agent === agent) input.activity?.() })
       const remove = this.ctx.on('session/event', (session, e) => {
-        if (session !== agent.session || lease.turn === undefined) return
+        if (session !== agent.session) return
+        input.activity?.()
+        if (lease.turn === undefined) return
         if (e.type === 'assistant/message' && e.data.turn === lease.turn && !e.data.interrupted) {
           answer = e.data.message.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n\n').trim().slice(0, STUDIO_TEXT_LIMIT).toWellFormed()
         } else if (e.type === 'turn/end' && e.data.turn === lease.turn && e.data.reason.kind === 'completed' && answer) done.resolve(answer)
@@ -127,7 +141,7 @@ export class StudioAdvisor {
         check(); agent.followup(message)
         agent.whenIdle().then(() => done.reject(new StudioError('ADVISOR_INCOMPLETE', 'No completed Advisor response was recorded.')), done.reject)
         advice = await done.promise
-      } finally { this.#live.delete(agent); remove(); signal.removeEventListener('abort', abort) }
+      } finally { this.#live.delete(agent); remove(); unstream?.(); signal.removeEventListener('abort', abort) }
     } finally {
       try { if (agent.status === 'running') agent.cancel({ kind: 'hook', reason: 'Advisor consultation ended.' }) }
       finally { await handle.dispose() }

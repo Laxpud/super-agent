@@ -10,7 +10,7 @@ const record = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 
 /** 交付不复制原始工具日志：删除控制序列，隐藏常见凭据，只保留有界文本。 */
-function excerpt(value: string, length: number): string {
+export function evidenceExcerpt(value: string, length: number): string {
   // 先掩蔽凭据再截断，不能因只截到一半而留下 token 前缀。
   const text = value.replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/gu, '[redacted private key]')
     .replace(/\u001b\[[0-?]*[ -/]*[@-~]/gu, '')
@@ -63,7 +63,7 @@ export class WorkerEvidence {
     try {
       const workdir = approved ? verifiedGuardTarget(this.root, String(args.workdir ?? this.root), 'dir', this.protectedRoots) : resolveWorkspaceTarget(this.root, typeof args.workdir === 'string' ? args.workdir : undefined,
         { mode: 'dir', protectedRoots: this.protectedRoots, allowMissingDefaultRoot: true })
-      this.pendingChecks.set(exec, { command: excerpt(args.command, 512), workdir })
+      this.pendingChecks.set(exec, { command: evidenceExcerpt(args.command, 512), workdir })
     } catch { /* 无法确认工作目录时不生成宿主检查证据。 */ }
   }
 
@@ -96,7 +96,7 @@ export class WorkerEvidence {
     const foreground = value?.kind === 'foreground' ? value : undefined
     const actualCwd = this.approved.has(exec) && pending.workdir === foreground?.cwd ? pending.workdir : typeof foreground?.cwd === 'string' ? withinWorkspace(this.root, foreground.cwd, this.protectedRoots) : undefined
     const exitCode = typeof foreground?.exitCode === 'number' && Number.isSafeInteger(foreground.exitCode) ? foreground.exitCode : null
-    const signal = typeof foreground?.signal === 'string' ? excerpt(foreground.signal, 80) : null
+    const signal = typeof foreground?.signal === 'string' ? evidenceExcerpt(foreground.signal, 80) : null
     const timedOut = foreground?.timedOut === true || value?.kind === 'promoted'
       || code === 'TIMEOUT' || code === 'TOOL_TIMEOUT' || (exec.signal.aborted && exec.signal.reason?.name === 'TimeoutError')
     const aborted = foreground?.aborted === true || foreground?.stopped !== undefined || exec.signal.aborted
@@ -109,14 +109,14 @@ export class WorkerEvidence {
     if (this.checks.length >= CHECK_LIMIT) { this.omittedChecks++; return }
     const output = (key: 'stdout' | 'stderr') => {
       const stream = record(foreground?.[key])
-      const text = typeof stream?.text === 'string' ? excerpt(stream.text, 800) : ''
+      const text = typeof stream?.text === 'string' ? evidenceExcerpt(stream.text, 800) : ''
       return text || stream?.truncated === true ? `${key}: ${text}${stream?.truncated === true ? '\n[原生工具已截断输出]' : ''}` : ''
     }
-    const notes = [output('stdout'), output('stderr'), result.isError ? excerpt(result.error.message, 400) : '',
+    const notes = [output('stdout'), output('stderr'), result.isError ? evidenceExcerpt(result.error.message, 400) : '',
       sandboxFailed ? 'Native sandbox denied the command or its runner failed.' : '',
       !result.isError && !actualCwd ? 'No confirmed foreground process result.' : ''].filter(Boolean)
     this.checks.push({ ...pending, workdir: actualCwd ?? pending.workdir, exitCode, signal, timedOut, aborted,
-      status: passed ? 'passed' : 'failed', output: excerpt(notes.join('\n'), 1_200) })
+      status: passed ? 'passed' : 'failed', output: evidenceExcerpt(notes.join('\n'), 1_200) })
   }
 
   /** 停止时把已派发但未回报的检查记为中止，不猜测进程退出状态，也不改写原收集器。 */

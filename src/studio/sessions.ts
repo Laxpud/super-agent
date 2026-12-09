@@ -9,7 +9,7 @@ import { LEADER_PRESET, leaderEpochCurrent } from '../managed-worker/project.ts'
 import type { ProjectChange } from '../managed-worker/project-store.ts'
 import { verifyWorkspaceIdentity, WorkspacePathError, type WorkspaceBinding } from '../managed-worker/workspace.ts'
 import { currentPresetId } from '../infra/preset-names.ts'
-import type { GuardInterceptionSource, ManagedWorkerStore, StudioStopEvidence, StudioTaskInput } from '../managed-worker/store.ts'
+import type { GuardInterceptionSource, ManagedWorkerStore, StudioStopEvidence, StudioTaskInput, TaskConfirmation } from '../managed-worker/store.ts'
 import { studioDeliverySummary, studioTaskText, type StudioProjectRoute } from './domain.ts'
 import { confirmStudioModel, defaultStudioModel } from './models.ts'
 import { StudioError, StudioPendingBroker, type StudioAnswerVia } from './pending.ts'
@@ -17,6 +17,7 @@ import { namesConfirmation, ownerTextKey, type TextRouteControl } from './owner-
 import { ASSISTANT_CONVERSATION, FORWARD_PROJECT, WORKER_DELEGATE, GUARD_PENDING_CHOICES, GUARD_PENDING_PREFIX, STUDIO_TEXT_LIMIT, type StudioActivity, type StudioForwardSummary, type StudioMessage, type StudioProjectCoordinate, type StudioModel, type StudioRecordEvent,
   type StudioSettings, type StudioSource, type StudioTaskSummary } from './protocol.ts'
 import { STUDIO_CONTEXT_PREFIX, STUDIO_OWNER_PREFIX, isStudioOwnerMessage, newStudioSessionId, studioOwnerMessageId } from './source.ts'
+import type { StudioGuardRuntime } from '../managed-worker/guard-runtime.ts'
 import { TASK_WRITE_PENDING_PREFIX } from './store.ts'
 
 const WRITE_CONFIRMATION_TIMEOUT_MS = 120_000
@@ -229,9 +230,9 @@ export class StudioSessions {
     this.foreground--
   }
 
-  /** 先登记任务及写入待办，再释放前台。人类决定只唤醒该任务，不再持有 Assistant 或 Leader 轮次。 */
+  /** 先登记并释放前台；语义审查与人工确认都在任务的后台取消域内，不占用所有者轮次。 */
   scheduleTask(agent: Agent, fields: StudioTaskInput, run: (id: string, signal: AbortSignal) => Promise<void>,
-    snapshotForStop?: (taskId: string) => StudioStopEvidence | undefined, workspace?: WorkspaceBinding) {
+    snapshotForStop?: (taskId: string) => StudioStopEvidence | undefined, workspace?: WorkspaceBinding, semantic?: Pick<StudioGuardRuntime, 'evaluateWriteGrant'>) {
     const turn = this.turns.get(agent.id)
     const source = { sourceMessageId: fields.sourceMessageId, sourceRequestId: fields.requestId, requestText: fields.requestText }
     if (!turn || turn.scheduled || turn.confirmationAsked || !this.matchesOwnerRequest(agent, source)) {
@@ -241,17 +242,19 @@ export class StudioSessions {
     if (waiting && (!workspace || fields.workspacePath !== workspace.root)) throw new StudioError('STUDIO_WORKSPACE_REQUIRED', 'Specify a workspace before requesting write permission.')
     const message = turn.message
     const detail = waiting ? `档位：workspace-write\n规范工作区：${JSON.stringify(fields.workspacePath)}\n仅授权下面这条原始请求，不扩大工具的操作范围。\n\n任务原文：\n${source.requestText}` : ''
-    const task = this.domain.registerTask({ ...fields, sourceSessionId: agent.id }, waiting ? {
+    const card: TaskConfirmation | undefined = waiting ? {
       kind: 'confirmation', conversationId: message.conversationId, messageId: message.id, topicId: message.topicId ?? message.id,
       requester: this.requester(message), title: '允许 Worker 写入此任务的工作区？', detail, options: ['允许本任务写入', 'Not now'],
       mobile: detail.length <= 2_000 ? 'card' : 'unsupported', acceptsText: false, state: 'pending', createdAt: Date.now(),
-    } : undefined, id => this.background.has(id))
+    } : undefined
+    const task = this.domain.registerTask({ ...fields, sourceSessionId: agent.id }, card, id => this.background.has(id), !!semantic && waiting)
     turn.scheduled = true
     if (turn.router) turn.router.taskId = task.taskId
     if (!task.created) return task
     const control = new AbortController()
     const signal = AbortSignal.any([this.stopping, control.signal])
     const decision = waiting ? Promise.withResolvers<boolean>() : undefined
+    const grantVersion = waiting && semantic ? this.domain.task(task.taskId)!.authorizationVersion : undefined
     let timer: ReturnType<typeof setTimeout> | undefined
     const cancelWait = () => decision?.resolve(false)
     if (decision) {
@@ -265,11 +268,22 @@ export class StudioSessions {
     }
     const done = Promise.resolve().then(async () => {
       if (decision) {
+        let deniedByGuard = false
+        if (semantic && grantVersion !== undefined && card) {
+          let verdict: 'approve' | 'escalate' | 'deny' = 'escalate', summary = 'Guard 审查未完成，需由所有者确认。'
+          try {
+            const reviewed = await semantic.evaluateWriteGrant(task.taskId, grantVersion, signal)
+            if (reviewed.current()) { verdict = reviewed.decision; summary = reviewed.summary }
+          } catch { /* 审查或审计失败不能得到写权限，保留同一任务的原确认流程。 */ }
+          if (signal.aborted || !this.domain.settleWriteGrant(task.taskId, grantVersion, verdict, summary, card)) return
+          if (verdict === 'approve') decision.resolve(true)
+          if (verdict === 'deny') { deniedByGuard = true; decision.resolve(false) }
+          this.wake()
+        }
         const yes = await decision.promise
         if (timer) clearTimeout(timer)
-        signal.removeEventListener('abort', cancelWait)
-        if (!yes || signal.aborted) return
-        if (!workspace || !verifyWorkspaceIdentity(workspace.root, workspace)) {
+        if (signal.aborted || !yes && !deniedByGuard) return
+        if (yes && (!workspace || !verifyWorkspaceIdentity(workspace.root, workspace))) {
           const state = this.domain.task(task.taskId)
           if (state?.status === 'queued') this.domain.markTaskBlocked(task.taskId, state.authorizationVersion,
             'The approved workspace changed before execution; bind it again and send a new request.')
@@ -281,20 +295,21 @@ export class StudioSessions {
       })))) return
       const ready = this.domain.task(task.taskId)
       if (!ready) return
-      const outputTaskId = ready.status === 'delivered' ? ready.taskId : undefined
+      const guardReceipt = ready.guardAudits?.some(a => a.decision === 'approve' || a.decision === 'deny')
+      const outputTaskId = ready.status === 'delivered' || guardReceipt ? ready.taskId : undefined
       // 每次交付只链接一条可回传的消息：Assistant 的结果、直接项目的宿主收据，或转发入口的最终通知。
       const directOutput = ready.projectId ? undefined : outputTaskId
       const artifacts = this.domain.studioArtifacts(ready.projectId ?? ASSISTANT_CONVERSATION, fields.sourceMessageId)
       if (ready.status === 'delivered' && artifacts.length) {
         for (const [i, artifact] of artifacts.entries()) this.store.addReply(message.id, artifact.text, artifact.source, [artifact], false,
           i === 0 ? directOutput : undefined)
-      } else if (ready.status !== 'waiting_approval') {
+      } else if (ready.status !== 'waiting_approval' || guardReceipt && directOutput) {
         this.store.addReply(message.id, ready.resultSummary || ready.blockedReason ? studioTaskText(ready) : `任务 ${task.taskId}：${ready.status}。`,
           undefined, undefined, false, directOutput)
       }
       const evidence = ready.checkResult
       if (this.store.forwardByProjectMessage(message.id)) this.notifyForwardTask(task.taskId, ready.status === 'waiting_approval')
-      else if (ready.projectId && ((outputTaskId && (ready.outputs?.length || ready.guardAudits?.some(a => a.decision === 'approve'))) || ready.blockedReason || (evidence && typeof evidence === 'object' && (evidence.changedFiles.length || evidence.checks.length)))) {
+      else if (ready.projectId && ((outputTaskId && (ready.outputs?.length || guardReceipt)) || ready.blockedReason || (evidence && typeof evidence === 'object' && (evidence.changedFiles.length || evidence.checks.length)))) {
         const summary = ready.blockedReason ? `${ready.blockedReason.obstacle} ${ready.blockedReason.resumeConditions}`
           : evidence && typeof evidence === 'object' ? studioDeliverySummary(ready, evidence) : `文件产物 ${ready.outputs?.length ?? 0} 项。`
         this.store.addReply(message.id, `项目任务 ${task.taskId}：${ready.status}\n\n${summary}`, undefined, undefined, true, outputTaskId)
@@ -309,10 +324,14 @@ export class StudioSessions {
         this.store.addReply(message.id, `任务 ${task.taskId} 的结果未能确认。请查询原任务，不要重复派发。`)
         this.wake()
       } catch { /* 保留原账本，不自动重复执行。 */ }
-    }).finally(() => this.background.delete(task.taskId))
+    }).finally(() => {
+      if (timer) clearTimeout(timer)
+      signal.removeEventListener('abort', cancelWait)
+      this.background.delete(task.taskId)
+    })
     this.background.set(task.taskId, { control, done, origin: { conversationId: message.conversationId, messageId: message.id,
       topicId: message.topicId ?? message.id }, ...(decision && { answerWrite: decision.resolve }), ...(snapshotForStop && { snapshotForStop }) })
-    if (waiting) this.notifyForwardTask(task.taskId, true)
+    if (waiting && !semantic) this.notifyForwardTask(task.taskId, true)
     else this.store.addReply(message.id, `已登记任务 ${task.taskId}。处理结果会回到原对话。`)
     this.wake()
     if (turn.router) { this.releaseForeground(turn.router); this.pumpRouter() }
