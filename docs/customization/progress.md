@@ -1,5 +1,20 @@
 # 定制进展与下一步
 
+## 2026-12-09 · 隔离克隆副本 profile 真实模型端到端实测与二轮运行时加固记录
+
+从 `~/.dsh/profiles/super-agent` 完整克隆独立测试副本 profile 完成全量非飞书链路真实模型端到端实测，并针对实测暴露的边界问题完成二轮运行时加固与全量回归（未提交 `git commit`，测后已清理全部临时目录与进程，真实 `super-agent` 状态 JSON 与配置哈希逐字节未变）：
+
+- **由隔离副本实测暴露并修复的运行时问题：**
+  - 修复 [assistant.ts](../../src/managed-worker/assistant.ts) 中 `prompts.worker` 在开启语义 Guard 时仍残留「Never request wider sandbox permissions」的提示词矛盾，并明确告知 Worker 其自身已是执行者、单条字面命令优先；同时在 `prompts.assistant` / `prompts.leader` 中明确写任务派工应传入 `permission: 'workspace-write'`。
+  - 隔离 `git worktree` 启动时在 [assistant.ts](../../src/managed-worker/assistant.ts) 与 [store.ts](../../src/managed-worker/store.ts) 的 `workerRequest` 注入宿主核验的 `effectiveWorkspacePath` / `branchName` / `logicalWorkspacePath` 上下文；[worker-guard.ts](../../src/managed-worker/worker-guard.ts) 将同档位 worktree 内常规 `write` / `edit` 归入第 1 层直通，并支持工作区内字面只读 `realpath` / `stat` / `cat`；[semantic-guard.ts](../../src/managed-worker/semantic-guard.ts) 补齐 worktree 逻辑路径语义（`isIsolatedWorktree` / `logicalWorkspacePath`）与 `authorizedByQuote` 空白归一化（仍对伪造引文 fail-closed）。
+  - [workspace-concurrency.ts](../../src/managed-worker/workspace-concurrency.ts) 与 [workspace-dispatch.ts](../../src/managed-worker/workspace-dispatch.ts) 对存在暂存/未暂存/未跟踪改动的脏 Git 主工作区即使单任务也自动走 `git worktree` 隔离，避免静默覆盖用户未提交改动；[guard-runtime.ts](../../src/managed-worker/guard-runtime.ts) 与 [store.ts](../../src/managed-worker/store.ts) 修复并发无关用户消息误使在途 Guard 写授权裁决失效的竞态（`evidenceKey` 剔除普通 `ownerSupplements`，而显式取消、撤权、收紧只读与偏好变更仍进入 `ownerRevocations` 立即失效）。
+- **离线全量校验：**`./node_modules/.bin/tsc --noEmit` 零错误；`./node_modules/.bin/vitest run` **86/86 个测试文件、1,767/1,767 项测试**全部通过（含扩展后的 [studio-v2-polish.spec.ts](../../tests/studio-v2-polish.spec.ts) 以及 [docs.spec.ts](../../tests/docs.spec.ts)、[class-docs.spec.ts](../../tests/class-docs.spec.ts)）；`tsdown` 3 组目标构建成功；隔离 DSH `0.2.2-rc.5` smoke（[studio-runtime.smoke.mjs](../../tests/fixtures/studio-runtime.smoke.mjs)）**20/20 项通过**。
+- **隔离克隆 `super-agent` 副本 profile 真实模型端到端实测：**使用真实 `antigravity / gemini-4-neon`、`openai-codex / gpt-6.2-sol (xhigh)`、`openai-codex / gpt-6.2-astra (xhigh & max)`、`deepseek-account / deepseek-flash (low)`（关闭飞书通道并移除 `selfUpdate` 重载配置）：
+  - **1a/1b 路由、2 Advisor、3 Web 材料/产物与 GC：**1a/1b 路由（含仅写文件路径的 `namesWorkspace()` → `Astra-xhigh` / `Sol-xhigh`）、2 真实 `gpt-6.2-astra (max)` 调用 `studio_consult_advisor` 4 段结构化落库、3 Web 上传/引用/受保护库 403/预览 `nosniff`/Pin/GC 与 `reference` / `managed` 双模式产物登记均实测通过。
+  - **4a/4c/4d 语义 Guard 与硬红线：**4a 语义 Guard 免预确认自动放行写与 `realpath` + `rm`；4c 第 3 层硬红线 `audit_source: 'hard-redline'` 投影；4d 管道 `bash` 转人工确认卡（含具体命令与 `guardSummary`）均实测通过。
+  - **4b 工作区外只读真实模型观察：**两轮实测 Guard 均正确自动放行且 DSH 原生 `read`（`seq 19`）准确返回文件正文，但 `gpt-6.2-sol` 偶发在汇总回复中漏报或误称该文本为用户粘贴（属模型侧对单行中文外部读取结果的偶发表述偏差，非宿主权限/传输故障）。
+  - **5a/5b/5c 并发隔离与合并：**5a `keep-branch` 隔离分支与清理后产物/补丁 CAS 存活；5b 脏 Git 主工作区自动隔离合并 `a.txt` + `shared.txt` `dirty_overlap` 双按钮冲突卡与「丢弃任务分支」（保留 `.patch` 且 `user-local-edit` 完好）；5c 非 Git 并发 3–4 ms 连发 FIFO 排队与双文件落盘均实测通过。
+
 ## 2026-12-09 · V2 现场核验 12 项缺陷与体验集中修复记录
 
 针对 V2 现场核验发现的 12 项问题，完成运行时守卫、Web 交互与飞书 Card 2.0 的集中修复与双端回归（未提交 `git commit`，未触碰真实 `super-agent` profile）：
