@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { act, type ComponentType } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import type {} from 'vitest/jsdom'
 import { DRAFT_DELEGATE, DRAFT_READ, STUDIO_API, STUDIO_EVENTS, STUDIO_HEADER, WORKER_DELEGATE, WORKER_READ, type StudioMessage, type StudioOp, type StudioPending, type StudioSessionRecord,
   type StudioState } from '../src/studio/protocol.ts'
 import { STUDIO_TASK_STATUSES, type StudioAssetSummary, type StudioAssetStorageStats, type StudioGuardAuditSummary, type StudioPreference, type StudioProjectArchive, type StudioProjectSummary, type StudioTaskSummary } from '../src/studio/protocol.ts'
@@ -48,12 +49,14 @@ async function render({ Component }: Entry, props: Record<string, unknown> = {})
   await act(async () => { root.render(<Component t={t} {...props} />) })
   return host
 }
+// 显式使用 jsdom 的浏览器存储，避免 Vitest 保留 Node 26 未配置存储文件时的空 localStorage。
+beforeEach(() => { vi.stubGlobal('localStorage', jsdom.window.localStorage) })
 afterEach(() => {
   act(() => { for (const { root, host } of roots.splice(0)) { root.unmount(); host.remove() } })
-  vi.unstubAllGlobals()
   vi.restoreAllMocks()
   vi.useRealTimers()
   window.localStorage.removeItem('agent-studio.send-key-mode')
+  vi.unstubAllGlobals()
 })
 
 function node<E extends HTMLElement>(selector: string, root: ParentNode = document): E {

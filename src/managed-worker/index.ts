@@ -6,7 +6,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { isLoopbackHost } from '@deepseek-ai/dsh-host-webserver'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import type { ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
+import type { ToolExecution } from '@deepseek-ai/dsh-tools'
 import s from '@deepseek-ai/schemastery'
 import { currentPresetId } from '../infra/preset-names.ts'
 import { resolveLoadedBuildInfo } from '../studio/build-info.ts'
@@ -40,7 +40,8 @@ import { classifySemanticCall, type GuardClassification, type WorkerGuardDenial,
 import { verifyWorkspaceIdentity } from './workspace.ts'
 
 export const name = 'agent-studio-managed-worker'
-export const inject = ['agents', 'agentPresets', 'commands', 'connection', 'permissionPresets', 'sandboxPolicy', 'sessionPersistence', 'systemPrompt', 'tools', 'webServer', 'llm']
+// 等待 DSH 基础凭据服务读完初始记录再挂载。否则冷启动时只读一次的飞书绑定会把尚未就绪误判为凭据缺失。
+export const inject = ['agents', 'agentPresets', 'commands', 'connection', 'credentials', 'deviceHub', 'permissionPresets', 'sandboxPolicy', 'sessionPersistence', 'systemPrompt', 'tools', 'webServer', 'llm']
 
 export interface StudioHostConfig {
   assetPolicy?: StudioAssetPolicy
@@ -143,7 +144,7 @@ const workerGuardResult = (refusal: { code: string; reason: string }) => ({ reas
 /** 仅适配仓库较旧声明缺少的运行时入口；使用前统一校验，绝不把未接入的身份服务当成降级路径。 */
 type ManagedHost = Context & {
   agentPresets: { mount(ctx: Context, preset: string): Promise<unknown>; presetForSession(session: Agent['session']): string | null }
-  connection: Parameters<typeof registerStudioHttp>[1] & { allowsRemoteAuthorities: boolean }
+  connection: { allowsRemoteAuthorities: boolean; browserPeer: { principal: { kind: string } } }
   commands: { register(command: { name: string; description: string; input: { hint: string }; recordInput: boolean;
     handler(input: CommandInput): CommandResult | Promise<CommandResult> }): () => void }
   sandboxPolicy: { resolve(request: { session: Agent['session'] }): WorkerSandboxPolicy }
@@ -162,7 +163,7 @@ function localOwnerHost(ctx: Context): ManagedHost {
     ['agentPresets.presetForSession', host.agentPresets?.presetForSession], ['agents.create', host.agents?.create],
     ['agents.resume', host.agents?.resume], ['agents.list', host.agents?.list], ['agents.withoutInitiator', host.agents?.withoutInitiator],
     ['tools.guard', host.tools?.guard], ['webServer.getOrigin', host.webServer?.getOrigin], ['webServer.register', host.webServer?.register],
-    ['connection.admit', host.connection?.admit], ['sandboxPolicy.resolve', host.sandboxPolicy?.resolve],
+    ['deviceHub.lookup', host.deviceHub?.lookup], ['sandboxPolicy.resolve', host.sandboxPolicy?.resolve],
     ['sessionPersistence.flush', host.sessionPersistence?.flush], ['sessionPersistence.open', host.sessionPersistence?.open],
     ['permissionPresets.resolve', host.permissionPresets?.resolve], ['llm.resolveModelInfo', host.llm?.resolveModelInfo],
     ['llm.listProviders', host.llm?.listProviders], ['llm.listModels', host.llm?.listModels],
@@ -274,7 +275,7 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
     const sandbox = assistant.workerSandbox(agent)
     if (role !== 'worker') return sandbox?.mode === 'read-only'
     const authority = assistant.workerAuthority(agent)
-    return !!authority && workerSandboxMatches(sandbox, authority) && sessionDirectoryMatches(agent, authority.workspacePath)
+    return !!authority && workerSandboxMatches(sandbox, authority, authority.protectedRoots) && sessionDirectoryMatches(agent, authority.workspacePath)
       && (authority.workspacePath === null || verifyWorkspaceIdentity(authority.workspacePath, authority.workspaceIdentity))
   }
 
@@ -346,7 +347,7 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
       return () => { applyingSettings = false; directorySwitch = undefined }
     },
   })
-  ctx.effect(() => registerStudioHttp(ctx, ctx.connection, channelReady, { ...service.operations, ...configuration.operations }, {
+  ctx.effect(() => registerStudioHttp(ctx, channelReady, { ...service.operations, ...configuration.operations }, {
     assets: store.assets, health: () => service.health(), subscribe: service.subscribe, stopping: stopping.signal,
     beginWrite() {
       if (writesPaused()) throw new StudioError('STUDIO_DRAINING', 'Studio is not accepting writes during managed reload.', 503)
@@ -369,7 +370,7 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
     const authority = role === 'worker' ? assistant.workerAuthority(agent) : undefined
     const allow = authority ? workerToolAllowlist(authority.workspacePath, authority.permission,
       { active: !authority.signal.aborted && store.executionCurrent(authority.execution), allowedReadPaths: authority.allowedReadPaths }, !!assistant.semantic) : []
-    // rc.5 限制的是继承工具，原生 API 会拒绝传入 Agent 自己注册的工具名。
+    // tools.restrict 限制的是继承工具，原生 API 会拒绝传入 Agent 自己注册的工具名。
     const inherited = allow.filter(name => name !== STUDIO_LIST_DIRECTORY && name !== REGISTER_ARTIFACT && name !== GUARD_REVIEW && (name !== 'bash' || process.platform !== 'win32'))
     const dispose: Array<() => void> = [agent.ctx.tools.restrict({ allow: inherited })]
     try {
@@ -435,11 +436,8 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
     return decision
   }
 
-  // rc.5 支持结构化拒绝；仓库保留上游 Ticket 的旧版依赖声明，只在此适配 Studio 入口。
-  const guards = ctx.tools as unknown as { guard(fn: (exec: Readonly<ToolExecution>) => string
-    | { reason: string; info: { name: string; code: string } } | undefined): () => void }
   // Studio 工具只存在于确切角色。普通 Ticket Agent 的工具不受 Studio 策略影响。
-  ctx.effect(() => guards.guard(exec => {
+  ctx.effect(() => ctx.tools.guard(exec => {
     const { agent } = exec
     if (!agent) return studioTools.has(exec.name) ? denied : undefined
     if (revokedExecutions.has(agent)) return workerGuardResult(revokedWorker)
@@ -459,12 +457,7 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
       return denied
     } catch { return 'Studio tool denied: could not verify role or authorization' }
   }))
-  // 只在 Studio 适配 rc.5 的原生派发和结果事件；上游 Ticket 的依赖声明不随此功能改变。
-  const toolEvents = ctx as unknown as {
-    on(event: 'tools/execute', listener: (exec: ToolExecution, next: () => Promise<ToolExecutionResult>) => Promise<ToolExecutionResult>): () => void
-    on(event: 'tools/result', listener: (exec: Readonly<ToolExecution>, result: Readonly<ToolExecutionResult>) => undefined): () => void
-  }
-  toolEvents.on('tools/execute', async (exec, next) => {
+  ctx.on('tools/execute', async (exec, next) => {
     const { agent } = exec
     if (agent && store.studioSession(agent.id)?.role === 'advisor') throw new StudioError('STUDIO_ADVISOR_READONLY', 'Advisor cannot execute tools.')
     if (exec.name === FORWARD_PROJECT && (!agent || exec.parent !== undefined || !ready(agent, 'assistant') || !sessions.canAsk(agent)
@@ -481,7 +474,7 @@ export async function apply(context: Context, config: StudioHostConfig): Promise
     }
     return next()
   })
-  toolEvents.on('tools/result', (exec, result) => { if (available) assistant.observeToolResult(exec, result); return undefined })
+  ctx.on('tools/result', (exec, result) => { if (available) assistant.observeToolResult(exec, result); return undefined })
   ctx.on('agent/created', ({ agent }) => { if (available && !applyingSettings) configure(agent); return undefined })
   ctx.on('agent/disposed', ({ agent }) => { store.auditStore.tickets.revokeAgent(agent.id); sessions.disposed(agent); scopes.get(agent)?.dispose(); scopes.delete(agent) })
   ctx.on('agent-preset/selected', (id, selected) => {

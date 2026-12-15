@@ -1,6 +1,7 @@
 /** Authenticated, owner-only JSON and live event endpoints for the Studio Client. It never accepts Feishu callbacks over HTTP. */
 import type { Context } from '@deepseek-ai/cordis'
-import type {} from '@deepseek-ai/dsh-host-webserver'
+import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
+import type {} from '@deepseek-ai/dsh-device-hub'
 import { closeSync, createReadStream } from 'node:fs'
 import { pipeline } from 'node:stream/promises'
 import { studioAssetSummary, type StudioAssetManager } from './assets.ts'
@@ -69,12 +70,6 @@ const schemas = {
 } satisfies { [K in StudioOp]: z.ZodType<StudioInput<K>> }
 const envelope = z.strictObject({ op: z.string(), input: z.unknown() })
 export type StudioHttpOperations = { [K in StudioOp]: (input: StudioInput<K>, signal: AbortSignal) => StudioResult<K> | Promise<StudioResult<K>> }
-
-/** Admissions are checked against DSH's signed cookie/Peer, not a header pretending to be a principal. */
-interface BrowserConnection {
-  readonly browserPeer: { id: string; principal: { kind: string } }
-  admit(request: IncomingMessage): { peer: { id: string; principal: { kind: string } } } | { rejection: 401 | 403 }
-}
 
 async function bytes(request: IncomingMessage, max: number, upload = false): Promise<Buffer> {
   const tooLarge = () => upload ? new StudioError('STUDIO_ASSET_TOO_LARGE', 'Asset exceeds the configured single-file size limit.', 413)
@@ -161,15 +156,15 @@ interface StudioHttpRuntime {
   beginWrite(): () => void
 }
 
-export function registerStudioHttp(ctx: Context, connection: BrowserConnection, ready: () => boolean, operations: StudioHttpOperations,
+export function registerStudioHttp(ctx: Context, ready: () => boolean, operations: StudioHttpOperations,
   runtime?: StudioHttpRuntime): () => void {
-  if (typeof connection.admit !== 'function') throw new Error('Agent Studio needs a DSH Web host with browser authentication')
-  const admit = (request: IncomingMessage, response: ServerResponse): boolean => {
-    const admission = connection.admit(request)
-    if ('rejection' in admission) { send(response, admission.rejection, { error: 'Sign in to the local DSH Web host.' }); return false }
+  // WebServer 已验证凭据。每个浏览器登录有自己的 Peer；/connect 的 API Peer 虽也是 owner，却没有浏览器设备绑定。
+  type RequestPeer = Parameters<WebRoute['handler']>[2]
+  const admit = (request: IncomingMessage, response: ServerResponse, peer: RequestPeer): peer is NonNullable<RequestPeer> => {
+    if (!peer || peer.signal.aborted) { send(response, 401, { error: 'Sign in to the local DSH Web host.' }); return false }
     const origin = request.headers.origin
     const expected = `${request.socket && 'encrypted' in request.socket && request.socket.encrypted ? 'https' : 'http'}://${request.headers.host}`
-    if (admission.peer.principal.kind !== 'owner' || admission.peer.id !== connection.browserPeer.id || request.headers[STUDIO_HEADER] !== '1'
+    if (peer.principal.kind !== 'owner' || !ctx.deviceHub.lookup(peer) || request.headers[STUDIO_HEADER] !== '1'
       || request.headers['sec-fetch-site'] === 'cross-site' || (origin !== undefined && origin !== expected)) {
       send(response, 403, { error: 'A same-origin Studio browser request is required.' }); return false
     }
@@ -187,16 +182,18 @@ export function registerStudioHttp(ctx: Context, connection: BrowserConnection, 
   const unsubscribe = runtime?.subscribe?.(event => broadcast(`data: ${JSON.stringify(event)}\n\n`))
   const heartbeat = runtime?.subscribe && setInterval(() => broadcast(': keepalive\n\n'), 15_000)
   heartbeat?.unref()
-  const unregister = ctx.webServer.register({ path: '/agent-studio', kind: 'prefix', async handler(request, response) {
+  const unregister = ctx.webServer.register({ path: '/agent-studio', kind: 'prefix', auth: 'required', async handler(request, response, peer) {
     const path = (request.url ?? STUDIO_API).split('?', 1)[0]
     const asset = assetRoute.exec(path ?? '')
     if (!asset && path !== STUDIO_API && path !== STUDIO_HEALTH && path !== STUDIO_EVENTS) { send(response, 404, { error: 'Studio endpoint not found.' }); return }
-    if (!admit(request, response)) return
+    if (!admit(request, response, peer)) return
     if (path === STUDIO_EVENTS) {
       if (request.method !== 'GET') { send(response, 405, { error: 'Expected GET.' }, 'GET'); return }
       if (!ready() || !unsubscribe || runtime?.stopping?.aborted || clients.size >= 32) { send(response, 503, { error: 'Studio event stream unavailable.' }); return }
       clients.add(response)
-      response.once('close', () => clients.delete(response))
+      const revoke = () => response.destroy()
+      peer.signal.addEventListener('abort', revoke, { once: true })
+      response.once('close', () => { clients.delete(response); peer.signal.removeEventListener('abort', revoke) })
       response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
       response.write(': connected\n\n')
       return
@@ -211,6 +208,8 @@ export function registerStudioHttp(ctx: Context, connection: BrowserConnection, 
     if (!ready()) { send(response, 503, { error: 'Agent Studio is not available.' }); return }
     const abort = new AbortController()
     const closed = () => abort.abort()
+    const revoke = () => { abort.abort(); response.destroy() }
+    peer.signal.addEventListener('abort', revoke, { once: true })
     response.on('close', closed)
     try {
       if (asset) {
@@ -244,7 +243,7 @@ export function registerStudioHttp(ctx: Context, connection: BrowserConnection, 
         ctx.logger.warn('Agent Studio could not finish an API operation')
         send(response, 500, { error: 'The Studio operation could not be confirmed.', code: 'OPERATION_UNCONFIRMED' })
       }
-    } finally { response.off('close', closed) }
+    } finally { response.off('close', closed); peer.signal.removeEventListener('abort', revoke) }
   } })
   return () => { clearInterval(heartbeat); unsubscribe?.(); runtime?.stopping?.removeEventListener('abort', close); close(); unregister() }
 }

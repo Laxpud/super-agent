@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Readable } from 'node:stream'
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { ToolCallId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
@@ -86,7 +86,7 @@ describe('Studio owner request provenance', () => {
       const agent = host(events), other = host([]), exec = { agent, name: WORKER_DELEGATE, signal: new AbortController().signal, callId: ToolCallId('current') }
       expect(ownerRequest(agent, { ...exec, name: 'other' }, WORKER_DELEGATE, sessions)).toBeUndefined()
       expect(ownerRequest(agent, { ...exec, agent: other }, WORKER_DELEGATE, sessions)).toBeUndefined()
-      expect(ownerRequest(agent, { ...exec, parent: Symbol() as ToolExecution['token'] }, WORKER_DELEGATE, sessions)).toBeUndefined()
+      expect(ownerRequest(agent, { ...exec, parent: { token: Symbol() as ToolExecution['token'], host: undefined } }, WORKER_DELEGATE, sessions)).toBeUndefined()
       expect(() => ownerRequest(agent, { ...exec, signal: AbortSignal.abort() }, WORKER_DELEGATE, sessions)).toThrow(/abort/i)
       const foreignInitiator = { ...agent, ctx: { agents: { currentInitiator: () => other } } } as unknown as Agent
       expect(invoke(foreignInitiator, 'current')).toBeUndefined()
@@ -133,7 +133,7 @@ function configurationFixture(initial: Record<string, unknown>) {
   })
   const llm = modelCatalog()
   const host = { get: (name: string) => name === 'configEditor' ? { entries: () => [entry], edit } : undefined,
-    root: {}, fiber: { entry }, llm } as unknown as Context
+    [Context.root]: {}, fiber: { entry }, llm } as unknown as Context
   const initialConfig = Config(initial)
   const resume = vi.fn(), quiesce = vi.fn(() => resume)
   const runtime = { credentials: new StudioCredentials(host), credential: { state: 'none' as const },
@@ -230,10 +230,10 @@ it.each(['', ' \t\n'])('boots with legacy blank studioCwd %j but still rejects i
   })
   const browserPeer = { principal: { kind: 'owner' } }
   const register = vi.fn(disposer)
-  const host = { root: {}, fiber: {}, get: noop, on: disposer,
+  const host = { [Context.root]: {}, fiber: {}, get: noop, on: disposer,
     agents: { create: vi.fn(), resume: vi.fn(), withoutInitiator: vi.fn(), list: () => [] },
     agentPresets: { mount: vi.fn(), presetForSession: vi.fn() },
-    connection: { allowsRemoteAuthorities: false, browserPeer, admit: () => ({ peer: browserPeer }) },
+    connection: { allowsRemoteAuthorities: false, browserPeer }, deviceHub: { lookup: () => ({}) },
     commands: { register: disposer }, tools: { guard: disposer }, sandboxPolicy: { resolve: () => ({ mode: 'read-only' }) },
     permissionPresets: { resolve: () => ({ sandbox: 'read-only' }), current: () => 'read-only', set: vi.fn() },
     sessionPersistence: { flush: vi.fn(), open: vi.fn() }, llm: modelCatalog(),
@@ -389,17 +389,17 @@ it('keeps an unbound Worker read-only and denies local tools even with a workspa
   })
   const llm = modelCatalog()
   const registered = new Map<string, Agent>()
-  const browserPeer = { id: 'local-owner', principal: { kind: 'owner' } }
+  const browserPeer = { id: 'local-owner', signal: new AbortController().signal, principal: { kind: 'owner' } }
   type Verdict = string | { reason: string; info?: { name?: string; code: string } } | void
   const reachedWorker = Promise.withResolvers<{ agent: Agent; verdicts: Verdict[]; recorded: object | undefined }>()
   let configure: (event: { agent: Agent }) => void
   let guard: (exec: Readonly<ToolExecution>) => Verdict
   const modes = new WeakMap<object, string>()
-  let handler: (req: IncomingMessage, res: ServerResponse) => Promise<void>
+  let handler: (req: IncomingMessage, res: ServerResponse, peer: typeof browserPeer) => Promise<void>
   const tools = ['write', 'edit', 'bash', 'pwsh', 'subagent', WORKER_DELEGATE]
 
   // 只模拟 DSH 提供的原生会话、模型和 Web 接线；实际 Host 注册守卫，实际 Studio 服务登记并启动 Worker。
-  const host = { root: {}, fiber: {}, get: (name: string) => name === 'agentDefaultModel' ? { currentSelection: () => model } : undefined,
+  const host = { [Context.root]: {}, fiber: {}, get: (name: string) => name === 'agentDefaultModel' ? { currentSelection: () => model } : undefined,
     agents: { get: (id: string) => registered.get(id), list: () => [...registered.values()], resume: vi.fn(),
       withoutInitiator: (fn: () => unknown) => fn(), async create(options: { sessionId: string; meta: { agentPreset: string } }) {
         const { sessionId: id, meta: { agentPreset: preset } } = options
@@ -435,7 +435,7 @@ it('keeps an unbound Worker read-only and denies local tools even with a workspa
         return { agent, dispose: async () => {} }
       },
     }, agentPresets: { presetForSession: (session: { preset: string }) => session.preset, mount: async () => {} },
-    connection: { allowsRemoteAuthorities: false, browserPeer, admit: () => ({ peer: browserPeer }) },
+    connection: { allowsRemoteAuthorities: false, browserPeer }, deviceHub: { lookup: () => ({}) },
     tools: { guard: (fn: typeof guard) => { guard = fn; return noop } },
     commands: { register: disposer }, sandboxPolicy: { resolve: ({ session }: { session: object }) => ({ mode: modes.get(session) ?? 'read-only' }) },
     permissionPresets: { resolve: () => ({ sandbox: 'read-only' }), set: vi.fn((session: object, mode: string) => modes.set(session, mode)) },
@@ -449,7 +449,7 @@ it('keeps an unbound Worker read-only and denies local tools even with a workspa
     conversationId: ASSISTANT_CONVERSATION, requestId: 'guard-probe', text: 'Summarize this one-line input.',
   } })]), { method: 'POST', headers: { [STUDIO_HEADER]: '1' } })
   const response = Object.assign(new EventEmitter(), { writeHead: vi.fn(), end: vi.fn() })
-  await handler!(request as unknown as IncomingMessage, response as unknown as ServerResponse)
+  await handler!(request as unknown as IncomingMessage, response as unknown as ServerResponse, browserPeer)
   expect(response.writeHead).toHaveBeenCalledWith(200, expect.any(Object))
   const { agent, recorded, verdicts } = await reachedWorker.promise
   expect(recorded).toEqual({ permission: 'read-only', status: 'running', session_id: agent.id })

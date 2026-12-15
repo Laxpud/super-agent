@@ -1,4 +1,4 @@
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import { expect, it, vi } from 'vitest'
 import { StudioConfigurationControl, studioConfiguration } from '../src/studio/configuration.ts'
 import { StudioFeishuSetup } from '../src/studio/feishu-setup.ts'
@@ -16,7 +16,7 @@ function fixture(initial: HostConfig = host) {
   const edit = vi.fn(async (target: typeof entry, change: (raw: HostConfig) => HostConfig) => { target.options.config = change(target.options.config) })
   const llm = { listProviders: () => [{ id: 'fixture' }], listModels: vi.fn(async () => [{ id: 'reviewer' }]),
     resolveModelInfo: vi.fn(async () => ({ provider: 'fixture', id: 'reviewer', reasoning: { efforts: [{ id: 'low' }] } })) }
-  const ctx = { root: {}, fiber: { entry }, get: (name: string) => name === 'configEditor' ? { entries: () => [entry], edit } : undefined, llm } as unknown as Context
+  const ctx = { [Context.root]: {}, fiber: { entry }, get: (name: string) => name === 'configEditor' ? { entries: () => [entry], edit } : undefined, llm } as unknown as Context
   const mount = () => new StudioConfigurationControl(ctx, entry.options.config, { credentials: new StudioCredentials(ctx), credential: { state: 'none' },
     setup: new StudioFeishuSetup(), feishuState: () => 'disabled', quiesce: () => () => {} }).operations
   const read = () => mount().configuration({}, signal)

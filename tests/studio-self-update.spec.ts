@@ -5,12 +5,13 @@ import { EventEmitter } from 'node:events'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:http'
+import { createServer, type RequestListener } from 'node:http'
 import { createConnection, createServer as createSocketServer } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
+import { Rolldown } from 'tsdown'
 import { afterEach, expect, it, vi } from 'vitest'
 import { StudioAssistant } from '../src/managed-worker/assistant.ts'
 import { WorkerModelPolicy } from '../src/managed-worker/text-worker-model-policy.ts'
@@ -486,12 +487,16 @@ it('refuses a WAL-busy seal, then writes a clean fence to the main database afte
 })
 
 it('serves authenticated, minimal read-only health and rejects arbitrary request paths over real HTTP', async () => {
-  const f = fixture(), beginWrite = vi.fn(() => noop), peer = { id: 'browser', principal: { kind: 'owner' } }
+  const f = fixture(), beginWrite = vi.fn(() => noop), peer = { id: 'browser', signal: new AbortController().signal, principal: { kind: 'owner' } }
   f.domain.studio.addUser({ requestId: 'hello', conversationId: 'assistant', text: 'private chat', channel: 'gui' })
   const http = createServer()
   cleanups.push(() => { http.closeAllConnections(); http.close() })
-  const ctx = { ...f.ctx, webServer: { register({ handler }: { handler: Parameters<typeof http.on>[1] }) { http.on('request', handler); return noop } } }
-  registerStudioHttp(ctx as unknown as Context, { browserPeer: peer, admit: req => req.headers.cookie === 'auth=test' ? { peer } : { rejection: 401 } },
+  const ctx = { ...f.ctx, deviceHub: { lookup: (candidate: typeof peer) => candidate.id === peer.id ? {} : undefined }, webServer: {
+    register({ handler }: { handler: (...args: [...Parameters<RequestListener>, (typeof peer)?]) => void }) {
+      http.on('request', (req, res) => handler(req, res, req.headers.cookie === 'auth=test' ? peer : undefined)); return noop
+    },
+  } }
+  registerStudioHttp(ctx as unknown as Context,
     () => true, f.service.operations as StudioHttpOperations, { health: () => f.service.health(), beginWrite })
   await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve))
   const address = http.address()
@@ -519,12 +524,16 @@ it('serves authenticated, minimal read-only health and rejects arbitrary request
 })
 
 it('authenticates bounded live streams, releases disconnected clients and closes all streams on shutdown', async () => {
-  const f = fixture(), peer = { id: 'browser', principal: { kind: 'owner' } }, stopping = new AbortController()
+  const f = fixture(), peer = { id: 'browser', signal: new AbortController().signal, principal: { kind: 'owner' } }, stopping = new AbortController()
   const http = createServer()
   cleanups.push(() => { http.closeAllConnections(); http.close() })
-  const ctx = { ...f.ctx, webServer: { register({ handler }: { handler: Parameters<typeof http.on>[1] }) { http.on('request', handler); return noop } } }
-  cleanups.push(registerStudioHttp(ctx as unknown as Context, { browserPeer: peer, admit: req => ({ peer:
-    req.headers.cookie === 'guest' ? { ...peer, principal: { kind: 'guest' } } : req.headers.cookie === 'other' ? { ...peer, id: 'other' } : peer }) },
+  const ctx = { ...f.ctx, deviceHub: { lookup: (candidate: typeof peer) => candidate.id === peer.id ? {} : undefined }, webServer: {
+    register({ handler }: { handler: (...args: [...Parameters<RequestListener>, (typeof peer)?]) => void }) {
+      http.on('request', (req, res) => handler(req, res,
+        req.headers.cookie === 'guest' ? { ...peer, principal: { kind: 'guest' } } : req.headers.cookie === 'other' ? { ...peer, id: 'other' } : peer)); return noop
+    },
+  } }
+  cleanups.push(registerStudioHttp(ctx as unknown as Context,
     () => true, f.service.operations as StudioHttpOperations, { beginWrite: () => noop, health: () => f.service.health(), subscribe: f.service.subscribe, stopping: stopping.signal }))
   await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve))
   const address = http.address()
@@ -706,9 +715,13 @@ it('serves an allowlisted logRef and structured failureCode over HTTP even for a
   atomicJson(dir, 'state.json', { ...record, phase: 'failed_drain', failedPhase: 'stopping', failureCode: 'STOP_TIMEOUT' })
   const http = createServer()
   cleanups.push(() => { http.closeAllConnections(); http.close() })
-  const ctx = { ...f.ctx, webServer: { register({ handler }: { handler: Parameters<typeof http.on>[1] }) { http.on('request', handler); return noop } } }
-  const peer = { id: 'browser', principal: { kind: 'owner' } }
-  registerStudioHttp(ctx as unknown as Context, { browserPeer: peer, admit: () => ({ peer }) }, () => true, f.service.operations as StudioHttpOperations)
+  const ctx = { ...f.ctx, deviceHub: { lookup: (candidate: typeof peer) => candidate.id === peer.id ? {} : undefined }, webServer: {
+    register({ handler }: { handler: (...args: [...Parameters<RequestListener>, (typeof peer)?]) => void }) {
+      http.on('request', (req, res) => handler(req, res, peer)); return noop
+    },
+  } }
+  const peer = { id: 'browser', signal: new AbortController().signal, principal: { kind: 'owner' } }
+  registerStudioHttp(ctx as unknown as Context, () => true, f.service.operations as StudioHttpOperations)
   await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve))
   const address = http.address()
   if (!address || typeof address === 'string') throw new Error('Missing isolated listener')
@@ -757,9 +770,9 @@ it.skipIf(process.platform !== 'linux').each(['succeeded', 'rolled_back', 'recov
     const snapshot = join(dir, 'baseline'), backup = join(snapshot, `${STUDIO_DB}.bak`)
     copyRelease(f.packageRoot, snapshot, 'baseline', f.input.expectedCurrentFingerprint)
     f.domain.studio.activateFeishu('retained-binding', 123456)
-    const history = join(f.root, 'launches'), oldExit = join(f.root, 'old-exit'), script = join(f.root, 'process.mjs')
+    const history = join(f.root, 'launches'), oldExit = join(f.root, 'old-exit'), entry = join(f.root, 'fixture.mjs'), script = join(f.root, 'process.mjs')
     // fixture 仅替换 DSH 启动；真实子进程调用宿主锁、SQLite 和 Unix 健康服务。
-    writeFileSync(script, `import { appendFileSync, existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+    writeFileSync(entry, `import { appendFileSync, existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { openStudioHealthSocket } from ${JSON.stringify(new URL('../src/studio/health.ts', import.meta.url).href)}
 import { lockStudioHostDirectory } from ${JSON.stringify(new URL('../src/managed-worker/state-lock.ts', import.meta.url).href)}
@@ -793,7 +806,11 @@ if (mode === 'old') {
 }
 setInterval(() => {}, 1000)
 `)
-    const old = spawn(process.execPath, ['--experimental-transform-types', script, 'old', current, candidate, f.stateDir, history, oldExit],
+    // 先把夹具及其 TypeScript 依赖打包为 ESM，两个子进程都不需要 Node 26 已移除的类型转换参数。
+    // npm 包仍从安装位置加载，保证其相对于 import.meta.url 的资源查找不变。
+    await Rolldown.build({ input: entry, platform: 'node', external: [/^@deepseek-ai\//u, 'proper-lockfile', 'zod'],
+      output: { file: script, format: 'esm', paths: id => import.meta.resolve(id) } })
+    const old = spawn(process.execPath, [script, 'old', current, candidate, f.stateDir, history, oldExit],
       { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] })
     const oldPid = old.pid!
     const oldToken = started(oldPid)!
@@ -813,7 +830,7 @@ setInterval(() => {}, 1000)
       baselineBuildId: 'baseline', baselineFingerprint: f.input.expectedCurrentFingerprint, createdAt: Date.now(), updatedAt: Date.now(), logRef: 'controller.log' }
     const plan: StudioControllerPlan = { stateDir: f.stateDir, installRoot: f.installRoot, current: f.packageRoot, origin: loopback,
       old: { pid: oldPid, started: oldToken }, runId: f.domain.runId, healthTimeoutMs: 1_400, record, command: { executable: process.execPath,
-        args: ['--experimental-transform-types', script, 'new', current, candidate, f.stateDir, history, oldExit, scenario, candidateFingerprint,
+        args: [script, 'new', current, candidate, f.stateDir, history, oldExit, scenario, candidateFingerprint,
           record.baselineFingerprint, loopback] } }
     f.domain.enableSelfUpdateLedger().start(record, updateId, updateId)
     const planFile = join(dir, 'controller.json')

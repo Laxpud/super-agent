@@ -35,13 +35,16 @@ function fixture() {
 }
 
 async function http() {
-  const f = fixture(), server = createServer(), peer = { id: 'browser', principal: { kind: 'owner' } }, stop = new AbortController()
-  const ctx = { on: () => () => {}, logger: { warn: vi.fn() }, webServer: {
-    register: ({ handler }: { handler: RequestListener }) => { server.on('request', handler); return () => server.off('request', handler) },
+  const f = fixture(), server = createServer(), peer = { id: 'browser', signal: new AbortController().signal, principal: { kind: 'owner' } }, stop = new AbortController()
+  const ctx = { on: () => () => {}, logger: { warn: vi.fn() }, deviceHub: { lookup: () => ({}) }, webServer: {
+    register: ({ handler }: { handler: (...args: [...Parameters<RequestListener>, (typeof peer)?]) => void }) => {
+      const serve: RequestListener = (req, res) => handler(req, res, req.headers.cookie === 'test=owner' ? peer : undefined)
+      server.on('request', serve); return () => server.off('request', serve)
+    },
   } } as unknown as Context
   const service = new StudioService(ctx, f.store, f.work, { assistant: null, leader: null }, () => false, stop.signal, () => 'disabled', () => {})
   vi.spyOn(service.sessions, 'enqueue').mockImplementation(() => {})
-  const close = registerStudioHttp(ctx, { browserPeer: peer, admit: req => req.headers.cookie === 'test=owner' ? { peer } : { rejection: 401 } },
+  const close = registerStudioHttp(ctx,
     () => true, service.operations as StudioHttpOperations, { assets: f.store.assets, beginWrite: () => () => {}, health: () => service.health() })
   await new Promise<void>((done, reject) => server.once('error', reject).listen(0, '127.0.0.1', done))
   const address = server.address(); if (!address || typeof address === 'string') throw new Error('No loopback port')

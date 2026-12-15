@@ -1,6 +1,6 @@
 /** Keep Studio's write-only Feishu secret in the DSH credential seam, not in settings, SQLite or Session input. */
 import { createHash } from 'node:crypto'
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import { StudioError } from './pending.ts'
 import { sameBinding, type CredentialState, type FeishuBinding } from './settings-protocol.ts'
 
@@ -22,8 +22,8 @@ const currentReload = new WeakMap<object, { binding: FeishuBinding; secret: stri
 /** The launch-only legacy credential can survive this one deliberate remount without being persisted. */
 export function reuseLaunchCredential(ctx: Context, binding: FeishuBinding, secret: string): () => void {
   const entry = { binding, secret }
-  currentReload.set(ctx.root, entry)
-  return () => { if (currentReload.get(ctx.root) === entry) currentReload.delete(ctx.root) }
+  currentReload.set(ctx[Context.root], entry)
+  return () => { if (currentReload.get(ctx[Context.root]) === entry) currentReload.delete(ctx[Context.root]) }
 }
 
 function takeLaunchCredential(): string | undefined {
@@ -64,7 +64,7 @@ export class StudioCredentials {
         return stored?.kind === 'api-key' && stored.key ? { state: 'stored', secret: stored.key } : { state: 'missing' }
       } catch { return { state: 'missing' } }
     }
-    const reload = currentReload.get(this.ctx.root)
+    const reload = currentReload.get(this.ctx[Context.root])
     const secret = startup ?? (sameBinding(binding, reload?.binding) ? reload?.secret : undefined)
     return secret ? { state: 'startup', secret } : { state: 'missing' }
   }

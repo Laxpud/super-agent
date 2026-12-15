@@ -1,4 +1,4 @@
-// 使用当前安装的 rc.5 验证 Studio 的真实 Web 授权、Session 生命周期和合成模型流程。
+// 使用当前安装的 0.3.0-rc.2 验证 Studio 的真实 Web 授权、Session 生命周期和合成模型流程。
 // 启动单独的进程：env -i PATH=/usr/bin:/bin HOME="$HOME" DSH_INSTALL_DIR="$DSH_INSTALL_DIR" "$DSH_NODE_EXECUTABLE" tests/fixtures/studio-runtime.smoke.mjs
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
@@ -12,7 +12,7 @@ const stageC = process.argv.includes('--stage-c-only')
 const install = process.env.DSH_INSTALL_DIR
 assert.ok(install && isAbsolute(install), 'Set DSH_INSTALL_DIR to the installed CLI package directory.')
 const anchored = createRequire(join(install, 'package.json'))
-assert.equal(anchored(join(install, 'package.json')).version, '0.2.2-rc.5')
+assert.equal(anchored(join(install, 'package.json')).version, '0.3.0-rc.2')
 const src = fileURLToPath(new URL('../../', import.meta.url))
 const tempParent = realpathSync('/tmp')
 const prefix = join(tempParent, 'studio-runtime-')
@@ -79,6 +79,7 @@ async function post(op, input, { auth = cookie, marker = true, from = origin, ex
     body: JSON.stringify({ op, input }), signal: AbortSignal.timeout(5_000),
   }), expected, `Studio ${op} HTTP status`)
   assert.equal(response.headers.get('cache-control'), 'no-store')
+  if (expected === 401 || expected === 403) return response.text()
   return response.json()
 }
 
@@ -145,7 +146,7 @@ async function smoke() {
   assert.equal(new URL(origin).hostname, '127.0.0.1')
   assert.notEqual(new URL(origin).port, '3082', 'The fixture must not use the active GUI port')
   assert.deepEqual(ctx.llm.listProviders(), [], 'No real provider may be mounted')
-  process.stdout.write('OK isolated installed rc.5 Host and empty provider registry\n')
+  process.stdout.write('OK isolated installed 0.3.0-rc.2 Host and empty provider registry\n')
 
   // 返回固定的普通对话回复，或只对本轮明确的合成原话发出一次提案工具调用。
   const proposed = new Set()
@@ -245,7 +246,7 @@ async function smoke() {
           assert.ok(tools.includes('studio_delegate_task'))
           block = { type: 'tool-call', id: 'offline-delegate-call', name: 'studio_delegate_task', arguments: '{}' }
         } else {
-          // rc.5 可由宿主附加时间上下文，与原生运行时快照一样不属于 Worker 收到的业务请求。
+          // 0.3.0-rc.2 可由宿主附加时间上下文，与原生运行时快照一样不属于 Worker 收到的业务请求。
           const inputs = options.messages.filter(message => message.role === 'user' && message.source?.kind !== 'time-context'
             && !(message.source?.kind === 'runtime-context' && message.source.form === 'snapshot'))
           assert.deepEqual(inputs.map(message => [message.source?.kind, contentText(message)]), [['agent-studio', [taskRequest]]],
@@ -278,14 +279,17 @@ async function smoke() {
   // 只在内存使用本轮 listener 的启动认证；不输出 token、cookie、响应头或别的 Host URL。
   await checkStatus(await fetch(`${origin}/`, { signal: AbortSignal.timeout(5_000) }), 401, 'Unauthenticated index')
   await post('state', {}, { expected: 401 })
-  cookie = selectCookie(await checkStatus(await fetch(ctx.connection.authenticatedUrl(`${origin}/`),
+  const entries = []
+  ctx.emit(ctx.webServer, 'webserver/entry-url', `${origin}/`, entries)
+  const login = entries.find(entry => entry.label === 'dsh web').url
+  cookie = selectCookie(await checkStatus(await fetch(login,
     { redirect: 'manual', signal: AbortSignal.timeout(5_000) }), 303, 'Native owner login'))
   await post('state', {}, { marker: false, expected: 403 })
   await post('state', {}, { from: 'http://other.invalid', expected: 403 })
   const signedAt = cookie.indexOf('=') + 1
   const tampered = cookie.slice(0, signedAt) + (cookie[signedAt] === 'A' ? 'B' : 'A') + cookie.slice(signedAt + 1)
   await post('state', {}, { auth: tampered, expected: 401 })
-  const authUrl = new URL(ctx.connection.authenticatedUrl(`${origin}/`))
+  const authUrl = new URL(login)
   authUrl.pathname = '/connect'
   const apiCookie = selectCookie(await checkStatus(await fetch(authUrl, { redirect: 'manual', signal: AbortSignal.timeout(5_000) }), 302,
     'Native API operator login'))
@@ -500,7 +504,7 @@ async function smoke() {
   assert.ok(history.events.some(event => event.kind === 'tool/result' && event.text.includes(taskResult)), 'The read tool returns the exact saved result')
   process.stdout.write('OK unified task registration, delivery, read-only Worker provenance, result lookup and no replay\n')
 
-  // 记录 rc.5 原生派发及结构化结果；被拦截的模型调用和随后直接发往旧 Worker 的调用均不得进入工具本体。
+  // 记录 0.3.0-rc.2 原生派发及结构化结果；被拦截的模型调用和随后直接发往旧 Worker 的调用均不得进入工具本体。
   const dispatched = new Set()
   const staleCalls = new Map()
   let stoppingCheckStarted = false

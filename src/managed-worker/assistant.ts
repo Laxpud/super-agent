@@ -427,7 +427,7 @@ Even on ACP routes with local tools, change Studio source through the explicit p
     this.#baselineWrites.set(exec, path)
   }
 
-  /** rc.5 可能先准备同批调用再执行。撤权后，同批先前获准的调用也不能再进入工具本体。 */
+  /** DSH 可能先准备同批调用再执行。撤权后，同批先前获准的调用也不能再进入工具本体。 */
   observeDispatch(exec: Readonly<ToolExecution>, approved?: SemanticProposal): void {
     const agent = exec.agent
     const authority = agent && this.#workers.get(agent)?.authority
@@ -469,11 +469,11 @@ Even on ACP routes with local tools, change Studio source through the explicit p
     catch { return undefined }
   }
 
-  /** rc.5 的审批服务把初始化策略保存在 Session 日志；初始化不注入下一步用户消息。 */
+  /** DSH 的审批服务把初始化策略保存在 Session 日志；初始化不注入下一步用户消息。 */
   private bindWorkerPolicy(agent: Agent, permission: StudioWorkerPermission): void {
     const host = this.ctx as Context & WorkerHostPolicy
     host.permissionPresets?.set?.(agent.session, permission)
-    // setApprovalPolicy 是 rc.5 模块导出而非 Cordis 服务方法；等价的日志事件不会从 Context 误读未注入字段。
+    // setApprovalPolicy 是模块导出而非 Cordis 服务方法；等价的日志事件不会从 Context 误读未注入字段。
     if ((host.get as ((name: string) => unknown) | undefined)?.call(host, 'approval')) {
       const session = agent.session as unknown as { append(type: 'approval/policy', data: { policy: 'never' | 'ask'; source: 'delegation' }): unknown }
       session.append('approval/policy', { policy: this.semantic && this.workerAuthority(agent)?.workspacePath ? 'ask' : 'never', source: 'delegation' })
@@ -518,7 +518,7 @@ Even on ACP routes with local tools, change Studio source through the explicit p
       this.#authorities.set(id, authority)
       handle = await createStudioSession(this.ctx, id, WORKER_PRESET, { cwd: workspace?.root ?? this.cwd, model }, signal)
       this.bindWorkerPolicy(handle.agent, task.permission)
-      if (!workerSandboxMatches(this.workerSandbox(handle.agent), authority)) {
+      if (!workerSandboxMatches(this.workerSandbox(handle.agent), authority, roots)) {
         throw new StudioError('STUDIO_SANDBOX_MISMATCH', 'The native Worker sandbox does not match the task permission or its bound workspace.')
       }
       if (workspace && !verifyWorkspaceIdentity(workspace.root, workspace)) {

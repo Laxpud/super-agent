@@ -182,17 +182,17 @@ describe('on-demand expert boundary', () => {
     expect(entry.advisorSessionId).not.toBe(owner.sessionId); expect(f.db.studioSession(entry.advisorSessionId)?.role).toBe('advisor')
     expect(await service.operations.task({ taskId }, signal)).toMatchObject({ consultations: records })
     expect(await service.operations.consultations({ conversationId: 'other', taskId }, signal)).toEqual({ items: [] })
-    type Handler = (req: IncomingMessage, res: ServerResponse) => Promise<void>
+    type Handler = (req: IncomingMessage, res: ServerResponse, admitted: typeof peer) => Promise<void>
     let handler!: Handler
-    const host = { webServer: { register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
-    const peer = { id: 'browser', principal: { kind: 'owner' } }
-    const unregister = registerStudioHttp(host as unknown as Context, { browserPeer: peer, admit: () => ({ peer }) }, () => true,
+    const host = { deviceHub: { lookup: () => ({}) }, webServer: { register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
+    const peer = { id: 'browser', signal: new AbortController().signal, principal: { kind: 'owner' } }
+    const unregister = registerStudioHttp(host as unknown as Context, () => true,
       service.operations as StudioHttpOperations)
     try {
       const post = async (input: object, marker: string) => {
         const req = Object.assign(Readable.from([JSON.stringify({ op: 'consultations', input })]), { method: 'POST', headers: { [STUDIO_HEADER]: marker } })
         const res = Object.assign(new EventEmitter(), { writeHead: vi.fn(), end: vi.fn() })
-        await handler(req as unknown as IncomingMessage, res as unknown as ServerResponse)
+        await handler(req as unknown as IncomingMessage, res as unknown as ServerResponse, peer)
         return { status: res.writeHead.mock.calls[0]![0], body: JSON.parse(res.end.mock.calls[0]![0]) as unknown }
       }
       expect(await post({ conversationId: room, taskId }, '1')).toEqual({ status: 200, body: records })

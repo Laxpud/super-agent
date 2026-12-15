@@ -22,8 +22,8 @@ export function FeishuSettings({ snapshot, value, change, verify, transient, rel
   const [working, setWorking] = useState(false)
   const [failure, setFailure] = useState<unknown>()
   const [copied, setCopied] = useState(false)
-  const idRef = useRef<string>()
-  const startRequest = useRef<AbortController>()
+  const idRef = useRef<string | undefined>(undefined)
+  const startRequest = useRef<AbortController | undefined>(undefined)
   const binding = feishuBinding(value)
   const active = feishuBinding(snapshot.config.feishu)
   const hasSecret = (snapshot.feishu.credential === 'stored' || snapshot.feishu.credential === 'startup') && active?.appId === binding?.appId

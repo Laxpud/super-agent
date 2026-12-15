@@ -60,11 +60,17 @@ function isAssignedInput(path: string, paths: readonly string[] | undefined, pro
   return resolveWorkspaceTarget(dirname(path), path, { mode: 'read', protectedRoots }) === path
 }
 
-/** 使用 DSH 实际解析的策略而非预设标签；拒绝工作区之外的显式附加写入授权。 */
-export function workerSandboxMatches(policy: WorkerSandboxPolicy | undefined, execution: Pick<WorkerGuardExecution, 'permission' | 'workspacePath'>): boolean {
-  return (policy?.mode === 'read-only' || policy?.mode === 'workspace-write') && policy.mode === execution.permission
-    && (execution.workspacePath === null || policy.workspaceRoot === undefined || policy.workspaceRoot === execution.workspacePath)
-    && (policy.mode !== 'workspace-write' || !policy.additionalWritableRoots?.length)
+/** DSH 的 worktree 插件会为关联检出附加共享 Git 目录。只认可宿主租约记录且双向指针仍匹配的唯一目录。 */
+export function workerSandboxMatches(policy: WorkerSandboxPolicy | undefined, execution: Pick<WorkerGuardExecution, 'permission' | 'workspacePath'>,
+  protectedRoots: readonly string[]): boolean {
+  const root = execution.workspacePath
+  if (!policy || (policy.mode !== 'read-only' && policy.mode !== 'workspace-write') || policy.mode !== execution.permission) return false
+  if (root !== null && policy.workspaceRoot !== undefined && policy.workspaceRoot !== root) return false
+  const extra = policy.additionalWritableRoots
+  if (!extra?.length) return true
+  const scope = worktreeScope(protectedRoots)
+  return !!scope && policy.mode === 'workspace-write' && root === scope.effectiveWorkspacePath && policy.workspaceRoot === root
+    && extra.length === 1 && extra[0] === scope.commonGitDir && workspaceGitConfigSafe(root, join(scope.worktreePath, '.git'), protectedRoots)
 }
 
 const deny = (code: WorkerGuardDenyCode, detail: string, needsOwnerDecision = false): WorkerGuardDenial =>
@@ -97,7 +103,7 @@ export function evaluateWorkerToolCall(input: WorkerGuardInput): WorkerGuardDeni
     return deny('STUDIO_READ_ONLY_VIOLATION', 'The task is authorized for read-only work.', true)
   }
   if (!workerToolAllowlist(root, permission, execution).includes(name)) return deny('STUDIO_TOOL_FORBIDDEN', 'The tool is not on the Worker allowlist.')
-  if (!workerSandboxMatches(input.sandbox, execution) || input.sessionDirectoryMatches === false) {
+  if (!workerSandboxMatches(input.sandbox, execution, protectedRoots) || input.sessionDirectoryMatches === false) {
     return deny('STUDIO_SANDBOX_MISMATCH', 'The native sandbox or Session working directory does not match the task authority.')
   }
   if (!isRecord(args)) return invalid('Expected an object of named tool arguments.')
@@ -177,7 +183,7 @@ export function classifySemanticCall(input: WorkerGuardInput): GuardClassificati
   if (!ex?.active || ex.signal.aborted || input.signal?.aborted) return hard('STUDIO_EXECUTION_INACTIVE', 'The bound execution is inactive.')
   const root = ex.workspacePath
   if (!root || input.parent !== undefined || !workerToolAllowlist(root, ex.permission, ex, true).includes(name)) return hard('STUDIO_TOOL_FORBIDDEN', 'Not a supported bound Worker tool.')
-  if (!workerSandboxMatches(input.sandbox, ex) || input.sandbox?.additionalWritableRoots?.length || input.sessionDirectoryMatches === false
+  if (!workerSandboxMatches(input.sandbox, ex, protectedRoots) || input.sessionDirectoryMatches === false
     || !verifyWorkspaceIdentity(root, ex.workspaceIdentity)) return hard('STUDIO_SANDBOX_MISMATCH', 'The standing sandbox or workspace identity changed.')
   if (!isRecord(args)) return bad('Expected named arguments.')
   if (name === GUARD_REVIEW) {
@@ -200,6 +206,8 @@ export function classifySemanticCall(input: WorkerGuardInput): GuardClassificati
   if (name === 'bash' && args.run_in_background) return hard('STUDIO_TOOL_FORBIDDEN', 'Background shell jobs cannot be authorized.')
   // 只用现行规则核验常规载荷。这里的分类副本不送执行器；实际策略仍是前面核实的只读/工作区可写策略。
   const base = evaluateWorkerToolCall({ ...input, arguments: plain, execution: { ...ex, permission: 'workspace-write' }, sandbox: { ...input.sandbox, mode: 'workspace-write' } })
+  // 共享 Git 目录仅供受限 Git 命令访问；不能靠二次审批放行原白名单外的脚本。
+  if (base && name === 'bash' && input.sandbox?.additionalWritableRoots?.length) return { kind: 'deny', refusal: base }
   if (base && !['STUDIO_OUTSIDE_WORKSPACE', 'STUDIO_HIGH_IMPACT_FORBIDDEN'].includes(base.code)) return { kind: 'deny', refusal: { ...base, needsOwnerDecision: false } }
   if (name === 'read' || name === 'read_image') {
     try { if (nonblank(args.file_path) && isAssignedInput(args.file_path, ex.allowedReadPaths, protectedRoots)) return { kind: 'allow' } }
@@ -220,7 +228,7 @@ export function classifySemanticCall(input: WorkerGuardInput): GuardClassificati
       targets = [cwd]
       if (base || mode || ex.permission === 'read-only') {
         if (!boundedRead) assertWorkspaceTraversal(cwd, protectedRoots)
-        // 无单次只读掩码的 rc.5 不能隔离任意脚本对凭据的读取。只把可界定的字面 shell 效果交给模型；不透明代码留给人工。
+        // 无单次只读掩码的宿主不能隔离任意脚本对凭据的读取。只把可界定的字面 shell 效果交给模型；不透明代码留给人工。
         shellReadOnly = !base && !!argv && (fileRead || ['pwd','ls','wc'].includes(argv[0]!))
         const literalPython = /^python3?\s+-c\s+(?:"print\((?:[\d .+*\/-]+|'[\w .-]*')\)"|'print\((?:[\d .+*\/-]+|"[\w .-]*")\)')$/u.test(cmd)
         if (argv && highImpactFileCommands.has(argv[0]!)) {

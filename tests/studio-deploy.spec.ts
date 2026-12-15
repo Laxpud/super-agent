@@ -52,13 +52,8 @@ function gitFixture(repo: string) {
 }
 
 async function yamlCodec() {
-  const here = createRequire(import.meta.url)
-  const include = createRequire(here.resolve('@deepseek-ai/cordis/package.json')).resolve('@deepseek-ai/cordis-plugin-include')
-  const { entryListSchema: schema, applyEntryPatches } = await import(include) as {
-    entryListSchema: unknown; applyEntryPatches(rows: unknown[], patches: unknown, warn: (warning: unknown) => void): unknown[]
-  }
-  const yaml = createRequire(include)('js-yaml') as { load(text: string, options: { schema: unknown }): Record<string, unknown>[] }
-  const parse = (text: string) => yaml.load(text, { schema })
+  const { parseEntryYaml, applyEntryPatches } = await import('@deepseek-ai/cordis-plugin-include')
+  const parse = (text: string) => parseEntryYaml(text) as Record<string, unknown>[]
   return { parse, applyEntryPatches }
 }
 
@@ -87,9 +82,9 @@ function fixture() {
   const shortSha = gitFixture(repo)
   const dshInstall = privateDir(join(dir, 'node_modules', '@deepseek-ai', 'dsh'))
   const script = join(privateDir(join(dshInstall, 'lib')), 'bin.js')
-  privateFile(join(dshInstall, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.2-rc.5', type: 'module', bin: { dsh: 'lib/bin.js' } }))
+  privateFile(join(dshInstall, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.0-rc.2', type: 'module', bin: { dsh: 'lib/bin.js' } }))
   privateFile(script, '#!/usr/bin/env node\n'); chmodSync(script, 0o700)
-  for (const name of ['dsh-host-webserver', 'dsh-llm', 'dsh-session', 'schemastery']) {
+  for (const name of ['cordis', 'dsh-host-webserver', 'dsh-llm', 'dsh-session', 'schemastery']) {
     const peer = privateDir(join(dshInstall, 'node_modules', '@deepseek-ai', name))
     privateFile(join(peer, 'package.json'), JSON.stringify({ name: `@deepseek-ai/${name}`, type: 'module', main: './index.js' }))
     privateFile(join(peer, 'index.js'), 'export {}\n')
@@ -136,7 +131,7 @@ it('plans a no-write bootstrap and rejects unsupported options or overlapping co
   const result = await bootstrapStudio({ ...f.options, dryRun: true }, { build: f.build })
   expect(result).toMatchObject({ dryRun: true, stateDir: f.stateDir, existingHost: false, npmBundleDetected: true, npmBundleRemovalPlanned: true,
     selfUpdate: { installRoot: f.installRoot, healthTimeoutMs: 30_000,
-      reload: { nodeVersion: process.version, dshVersion: '0.2.2-rc.5', profile: f.profile, port: 32017, host: '127.0.0.1', configured: true } } })
+      reload: { nodeVersion: process.version, dshVersion: '0.3.0-rc.2', profile: f.profile, port: 32017, host: '127.0.0.1', configured: true } } })
   expect(JSON.stringify(result)).not.toMatch(/secret-that|reloadCommand|node_modules/u)
   expect(readFileSync(f.packagePath, 'utf8')).toBe(f.packageText)
   expect(readFileSync(f.patchPath, 'utf8')).toBe(f.patchText)
@@ -159,7 +154,7 @@ it('plans a no-write bootstrap and rejects unsupported options or overlapping co
   const arbitrary = join(f.dir, 'arbitrary-entry.js')
   privateFile(arbitrary, '#!/usr/bin/env node\n'); chmodSync(arbitrary, 0o700)
   await expect(bootstrapStudio({ ...f.options, dshBin: arbitrary, dryRun: true })).rejects.toThrow(/@deepseek-ai\/dsh package whose bin/u)
-  await expect(bootstrapStudio({ ...f.options, nodeBin: '/usr/bin/true', dryRun: true })).rejects.toThrow(/Node.js 22 or newer/u)
+  await expect(bootstrapStudio({ ...f.options, nodeBin: '/usr/bin/true', dryRun: true })).rejects.toThrow(/Node.js \^24\.22\.3/u)
   const missingPeer = join(f.dshInstall, 'node_modules', '@deepseek-ai', 'dsh-session', 'index.js')
   rmSync(missingPeer)
   await expect(bootstrapStudio({ ...f.options, dryRun: true })).rejects.toThrow(/runtime peer: @deepseek-ai\/dsh-session/u)
@@ -313,7 +308,7 @@ it('refuses bundle, home-patch, Web origin and live HMR conflicts before applyin
 it('packages every release asset with normalized modes and four Cordis Include rows without warnings', async () => {
   const f = fixture(), outDir = join(f.dir, 'out')
   vi.stubEnv('DSH_HOME', f.dshHome)
-  const opt = { repo: f.repo, dshVersion: '0.2.2-rc.5', stateDir: f.stateDir, skipBuild: true }
+  const opt = { repo: f.repo, dshVersion: '0.3.0-rc.2', stateDir: f.stateDir, skipBuild: true }
   for (const path of [f.dir, join(f.profileDir, 'out')]) await expect(packStudio({ ...opt, outDir: path })).rejects.toThrow(/overlap DSH home/u)
   const result = await packStudio({ ...opt, outDir }, { build: f.build })
   expect(f.build).not.toHaveBeenCalled()
@@ -328,13 +323,13 @@ it('packages every release asset with normalized modes and four Cordis Include r
   }
   walk(pkg)
   expect(verifyRelease(pkg, result.buildId)).toBe(result.artifactFingerprint)
-  expect(json(join(pkg, 'package.json'))).toMatchObject({ engines: { dsh: '0.2.2-rc.5' }, peerDependencies: { '@deepseek-ai/dsh-llm': '0.2.2-rc.5' } })
+  expect(json(join(pkg, 'package.json'))).toMatchObject({ engines: { dsh: '0.3.0-rc.2' }, peerDependencies: { '@deepseek-ai/dsh-llm': '0.3.0-rc.2' } })
   const { parse, applyEntryPatches } = await yamlCodec(), warning = vi.fn()
-  const rows = applyEntryPatches([], parse(readFileSync(join(pkg, 'cordis.patch.yml'), 'utf8')), warning)
-  expect(rows.map(row => (row as Record<string, unknown>).id)).toEqual(studioIds)
+  const { data: rows } = applyEntryPatches([], parse(readFileSync(join(pkg, 'cordis.patch.yml'), 'utf8')), warning)
+  expect(rows.map(row => row.id)).toEqual(studioIds)
   expect(warning).not.toHaveBeenCalled()
   expect(rows[0]).toMatchObject({ name: './studio-web/index.js', config: { stateDir: f.stateDir } })
-  expect(rows.every(row => !(row as Record<string, unknown>).disabled)).toBe(true)
+  expect(rows.every(row => !row.disabled)).toBe(true)
 })
 
 it('projects only public status fields from a live private health socket and the latest update record', async () => {

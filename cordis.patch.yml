@@ -23,8 +23,8 @@
         description: Runs local workspace reads, writes and controlled checks as authorized by the Studio Host, independently of GitHub Ticket presets.
         order: 92
         plugins:
-          - id: tool-executor-native
-            name: '@deepseek-ai/dsh-tool-executor-native'
+          - id: tool-registry-native
+            name: '@deepseek-ai/dsh-tool-registry-native'
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
           - id: shell
@@ -90,8 +90,8 @@
         description: Answers owner questions, proposes projects, and delegates background tasks through the Studio host.
         order: 93
         plugins:
-          - id: tool-executor-native
-            name: '@deepseek-ai/dsh-tool-executor-native'
+          - id: tool-registry-native
+            name: '@deepseek-ai/dsh-tool-registry-native'
     # The Studio Leader may change the backlog and dispatch work only while it manages the project.
     - id: agent-studio-leader-preset
       name: '@deepseek-ai/dsh-agent-preset'
@@ -102,8 +102,8 @@
         description: Organizes work for one Studio project, delegates controlled tasks, and retrieves results while assigned as its current Leader.
         order: 94
         plugins:
-          - id: tool-executor-native
-            name: '@deepseek-ai/dsh-tool-executor-native'
+          - id: tool-registry-native
+            name: '@deepseek-ai/dsh-tool-registry-native'
     # The agent preset of every Executor Session (WORKER_PRESET in src/app/sessions.ts); the main Session has its own, below.
     # It is DSH's `standard` preset with only what a worker needs, and a shell whose foreground command moves to a background job
     # after 5 seconds, so a long command does not hold back a person's message, which the Session takes at its next step. Left

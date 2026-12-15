@@ -1,7 +1,7 @@
 /** Owner-only Studio settings: validate business rules before letting DSH reconcile its own profile row. */
 import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import type { StudioHostConfig } from '../managed-worker/index.ts'
 import { WorkerModelPolicy } from '../managed-worker/text-worker-model-policy.ts'
 import { validateFeishuInbox } from './feishu-binding.ts'
@@ -157,7 +157,7 @@ export class StudioConfigurationControl {
       signal.throwIfAborted()
       if (input.action !== 'start') return this.runtime.setup.status(input.id, input.action === 'cancel')
       this.#assertEditable(input.revision)
-      if (edits.has(this.ctx.root)) throw error('STUDIO_CONFIG_BUSY', 'Studio is applying another settings change.')
+      if (edits.has(this.ctx[Context.root])) throw error('STUDIO_CONFIG_BUSY', 'Studio is applying another settings change.')
       const binding = feishuBinding(this.#base.feishu)
       const sameApp = binding?.appId === input.appId
       const existing = sameApp ? this.runtime.credential.secret : undefined
@@ -170,7 +170,7 @@ export class StudioConfigurationControl {
 
   async #save(input: ConfigurationChange, signal: AbortSignal) {
     this.#assertEditable(input.revision)
-    const root = this.ctx.root
+    const root = this.ctx[Context.root]
     if (edits.has(root)) throw error('STUDIO_CONFIG_BUSY', 'Studio is applying another settings change.')
     edits.add(root)
     let nextCredential = this.initial.studioFeishuCredentialId ?? ''

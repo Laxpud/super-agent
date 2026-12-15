@@ -2,13 +2,13 @@ import { parseArgs } from 'node:util'
 import { bootstrapStudio, packStudio, rollbackStudio, statusStudio, type StudioDeployDependencies } from './deploy.ts'
 
 const usage = {
-  bootstrap: 'bootstrap --profile <name> --install-root <absDir> [--port <port>] [--dsh-home <absDir>] [--state-dir <absDir>] [--repo <absDir>] [--dsh-bin <absPath>] [--node-bin <absPath>] [--remove-bundle] [--allow-live-patch] [--skip-check] [--dry-run]',
+  bootstrap: 'bootstrap --profile <name> --install-root <absDir> [--port <port>] [--dsh-home <absDir>] [--state-dir <absDir>] [--repo <absDir>] [--dsh-bin <absPath>] [--node-bin <absPath>] [--remove-bundle] [--allow-live-patch [--remount-host]] [--skip-check] [--dry-run]',
   pack: 'pack [--repo <absDir>] [--out-dir <absDir>] [--dsh-version <ver>] [--state-dir <absDir>] [--skip-build]',
   status: 'status --profile <name> [--dsh-home <absDir>] [--json]',
   rollback: 'rollback --profile <name> (--release <releaseId> | --update <updateId> | --to <releaseId|updateId>) [--dsh-home <absDir>] [--restore-db] [--yes]',
 }
 const descriptions = {
-  bootstrap: 'Back up a profile and configure it to load a managed Studio release.',
+  bootstrap: 'Back up a profile and configure it to load a managed Studio release. With --allow-live-patch, --remount-host briefly disables an idle Studio Host when changing install roots. Do not start tasks during the switch.',
   pack: 'Create a Studio-only local bundle tarball.',
   status: 'Read the installed release, the live health socket and the latest update.',
   rollback: 'Preview a verified rollback. Use --yes to switch current; --restore-db requires a stopped Host.',
@@ -23,7 +23,7 @@ const helpFlag = { ...boolean, short: 'h' } as const
 const profileFlags = { profile: string, 'dsh-home': string }
 const definitions = {
   bootstrap: { ...profileFlags, 'install-root': string, port: string, 'state-dir': string, repo: string, 'dsh-bin': string,
-    'node-bin': string, 'skip-check': boolean, 'dry-run': boolean, 'remove-bundle': boolean, 'allow-live-patch': boolean, help: helpFlag },
+    'node-bin': string, 'skip-check': boolean, 'dry-run': boolean, 'remove-bundle': boolean, 'allow-live-patch': boolean, 'remount-host': boolean, help: helpFlag },
   pack: { repo: string, 'out-dir': string, 'dsh-version': string, 'state-dir': string, 'skip-build': boolean, help: helpFlag },
   status: { ...profileFlags, json: boolean, help: helpFlag },
   rollback: { ...profileFlags, to: string, release: string, update: string, 'restore-db': boolean, yes: boolean, help: helpFlag },
@@ -70,9 +70,10 @@ export async function runStudioDeployCli(argv: readonly string[], options: CliOp
       if (port !== undefined && !/^\d{1,5}$/u.test(port)) throw new Error('Port must be an integer between 1 and 65535')
       const result = await bootstrapStudio({ ...profile(), repo: value('repo') ?? options.defaultRepo, port: port === undefined ? undefined : Number(port),
         installRoot: required('install-root'), stateDir: value('state-dir'), dshBin: value('dsh-bin'), nodeBin: value('node-bin'), skipCheck: flag('skip-check'),
-        dryRun: flag('dry-run'), removeBundle: flag('remove-bundle'), allowLivePatch: flag('allow-live-patch') }, dependencies)
+        dryRun: flag('dry-run'), removeBundle: flag('remove-bundle'), allowLivePatch: flag('allow-live-patch'), remountHost: flag('remount-host') }, dependencies)
       stdout(JSON.stringify(result, null, 2))
-      if (!result.dryRun) stderr('Start or restart the profile with the registered Node.js entry to load Studio. The deployment did not stop any process.')
+      if (!result.dryRun) stderr(flag('remount-host') ? 'Studio Host remounted. Check status for channel readiness.'
+        : 'Start or restart the profile with the registered Node.js entry to load Studio. The deployment did not stop any process.')
       for (const warning of result.warnings) stderr(warning)
     } else if (kind === 'pack') {
       const result = await packStudio({ repo: value('repo') ?? options.defaultRepo, outDir: value('out-dir'), dshVersion: value('dsh-version'),

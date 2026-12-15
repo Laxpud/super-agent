@@ -7,8 +7,11 @@ import { isIP } from 'node:net'
 import { homedir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { backup, DatabaseSync } from 'node:sqlite'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { lockSync } from 'proper-lockfile'
+import satisfies from 'semver/functions/satisfies.js'
+import studio from '../../package.json' with { type: 'json' }
 import { restoreStudioDatabase, unlinkIfPresent, validateStudioDatabase } from '../managed-worker/sqlite-state.ts'
 import { clearDeadStudioHostLock, tryStudioStateGuard } from '../managed-worker/state-lock.ts'
 import { BUILD_ID_PATTERN, RELEASE_ASSETS } from './build-info.ts'
@@ -26,7 +29,7 @@ const studioRows = ['agent-studio-managed-worker', 'agent-studio-managed-worker-
 const hostId = studioRows[0]
 const retiredKeys = ['guiDocumentInbox', 'documentContinuations', 'advisor', 'memory', 'feishuDocumentInbox', 'feishuTextInbox']
 const runtimeDeps = ['@larksuiteoapi/node-sdk', 'proper-lockfile', 'zod']
-const runtimePeers = ['@deepseek-ai/dsh-host-webserver', '@deepseek-ai/dsh-llm', '@deepseek-ai/dsh-session', '@deepseek-ai/schemastery']
+const runtimePeers = ['@deepseek-ai/cordis', '@deepseek-ai/dsh-host-webserver', '@deepseek-ai/dsh-llm', '@deepseek-ai/dsh-session', '@deepseek-ai/schemastery']
 const profileNamePattern = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u
 const packageNamePattern = /^(?:@[a-z\d_.-]+\/)?[a-z\d_-][a-z\d_.-]*$/u
 const versionPattern = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[a-zA-Z\d-]+(?:\.[a-zA-Z\d-]+)*)?(?:\+[a-zA-Z\d-]+(?:\.[a-zA-Z\d-]+)*)?$/u
@@ -46,7 +49,7 @@ export interface StudioDeployDependencies {
 export interface DeployProfileOptions { profile: string; dshHome?: string }
 export interface DeployBootstrapOptions extends DeployProfileOptions {
   repo: string; installRoot: string; port?: number; stateDir?: string; dshBin?: string; nodeBin?: string; skipCheck?: boolean; dryRun?: boolean
-  removeBundle?: boolean; allowLivePatch?: boolean
+  removeBundle?: boolean; allowLivePatch?: boolean; remountHost?: boolean
 }
 export interface DeployPackOptions { repo: string; outDir?: string; dshVersion?: string; stateDir?: string; skipBuild?: boolean }
 export interface DeployRollbackOptions extends DeployProfileOptions { to?: string; release?: string; update?: string; restoreDb?: boolean; yes?: boolean }
@@ -132,11 +135,11 @@ function nodeBinary(path: string): { path: string; version: string } {
   }
   const options: ExecFileSyncOptionsWithStringEncoding = { encoding: 'utf8', env: minimalEnvironment(), stdio: ['ignore', 'pipe', 'pipe'], timeout: 5_000, maxBuffer: 4096 }
   try {
-    const version = execFileSync(binary, ['-v'], options).trim(), parsed = /^v(\d+)\./u.exec(version)
-    if (parsed && versionPattern.test(version.slice(1)) && Number(parsed[1]) >= 22 &&
+    const version = execFileSync(binary, ['-v'], options).trim()
+    if (satisfies(version, studio.engines.node) &&
       execFileSync(binary, ['-p', 'process.release.name'], options).trim() === 'node') return { path: binary, version }
   } catch { /* 不回显任意可执行文件的 stdout 或 stderr。 */ }
-  throw new Error('Node binary must be Node.js 22 or newer and report a valid version with node -v')
+  throw new Error(`Node binary must satisfy Node.js ${studio.engines.node} and report a valid version with node -v`)
 }
 
 function dshScript(path: string): string {
@@ -193,38 +196,37 @@ function findDsh(): DshInstall | undefined {
 }
 
 interface PatchCodec { parse(source: string): Patch[]; write(patches: Patch[]): string; rows(patches: Patch[]): Mapping[] }
-/** 借用运行中 DSH 的 Include schema，读写 `!!js` 作为值而不求值；源码依赖可作为未安装 DSH 时的离线解析器。 */
+/** 借用目标 DSH 的 Include 解析器，读写 `!!js` 作为值而不求值；源码依赖可作为未安装 DSH 时的离线解析器。 */
 async function patchCodec(installation: DshInstall | undefined): Promise<PatchCodec> {
   const req = createRequire(import.meta.url)
   let selectedInclude: string | undefined
-  if (installation) {
+  if (installation && satisfies(installation.version, studio.engines.dsh)) {
     try { selectedInclude = createRequire(installation.script).resolve('@deepseek-ai/cordis-plugin-include') }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'MODULE_NOT_FOUND') throw error }
   }
-  const include = selectedInclude ?? createRequire(req.resolve('@deepseek-ai/cordis/package.json')).resolve('@deepseek-ai/cordis-plugin-include')
-  const { entryListSchema: schema, applyEntryPatches } = await import(pathToFileURL(include).href) as {
-    entryListSchema: unknown; applyEntryPatches(data: Mapping[], patches: Patch[], warn: () => void): Mapping[]
+  const include = selectedInclude ?? req.resolve('@deepseek-ai/cordis-plugin-include')
+  const { parseEntryYaml, stringifyEntryYaml, applyEntryPatches } = await import(pathToFileURL(include).href) as {
+    parseEntryYaml(source: string): unknown
+    stringifyEntryYaml(value: Patch[], options: { lineWidth: number }): string
+    applyEntryPatches(data: Mapping[], patches: Patch[], warn: () => void): { data: Mapping[] }
   }
-  const yaml = createRequire(include)('js-yaml') as {
-    load(source: string, options: { schema: unknown }): unknown
-    dump(value: Patch[], options: { schema: unknown; lineWidth: number }): string
-  }
+  if (typeof parseEntryYaml !== 'function' || typeof stringifyEntryYaml !== 'function') throw new Error('Studio requires Cordis Include 1.2 or newer')
   return {
     parse(source) {
       try {
-        const value = yaml.load(source, { schema }) ?? []
+        const value = parseEntryYaml(source) ?? []
         if (!Array.isArray(value) || !value.every(row => mapping(row) && (row.id === undefined || typeof row.id === 'string') &&
           (row.insert === undefined || (Array.isArray(row.insert) && row.insert.every(mapping))))) throw new Error()
         return value
       } catch { throw new Error('Invalid Cordis patch YAML (configuration values omitted)') }
     },
     write(patches) {
-      try { return yaml.dump(patches, { schema, lineWidth: -1 }) }
+      try { return stringifyEntryYaml(patches, { lineWidth: -1 }) }
       catch { throw new Error('Unable to serialize Cordis patch YAML (configuration values omitted)') }
     },
     rows(patches) {
       let warned = false
-      const entries = applyEntryPatches([], patches, () => { warned = true })
+      const { data: entries } = applyEntryPatches([], patches, () => { warned = true })
       if (warned) throw new Error('Cordis Include reported a patch warning')
       return entries
     },
@@ -560,6 +562,16 @@ async function observeHost(stateDir: string) {
 const bundleConflict = 'The old agent-studio bundle is still listed in the profile package.json. Remove it with plugin_manager or dsh plugin, or pass --remove-bundle.'
 const livePatchConflict = 'DSH HMR watches cordis.patch.yml and the Studio Host is running or its exit cannot be confirmed. Stop the Host (and remove any old npm bundle first) or explicitly pass --allow-live-patch.'
 
+/** 只为显式跨根重挂载等待 HMR；不能把写入配置成功或旧实例仍在响应当成新代码已经加载。 */
+async function waitForHost(stateDir: string, accept: (value: Awaited<ReturnType<typeof observeHost>>) => boolean, failure: string) {
+  const deadline = performance.now() + 20_000
+  do {
+    if (accept(await observeHost(stateDir))) return
+    await delay(250)
+  } while (performance.now() < deadline)
+  throw new Error(failure)
+}
+
 /** 接管前完成只读规划；构建、备份和安装校验均成功后，才将已验证的发布和配置交给 profile。 */
 export async function bootstrapStudio(options: DeployBootstrapOptions, dependencies: StudioDeployDependencies = {}) {
   if (options.port !== undefined && !validPort(options.port)) throw new Error('Port must be an integer between 1 and 65535')
@@ -567,6 +579,7 @@ export async function bootstrapStudio(options: DeployBootstrapOptions, dependenc
   const override = options.dshBin === undefined ? undefined : dshScript(options.dshBin)
   const install = override ? installationOf(override) : findDsh()
   if (!install) throw new Error('Cannot locate an installed @deepseek-ai/dsh package whose bin maps to the entry; pass --dsh-bin with its absolute JS entry path')
+  if (!satisfies(install.version, studio.engines.dsh)) throw new Error(`Studio requires DSH ${studio.engines.dsh}; found ${install.version}`)
   assertRuntimePeers(install)
   const node = nodeBinary(options.nodeBin ?? process.execPath)
   const profile = await inspectProfile(selectedProfile, install)
@@ -609,6 +622,24 @@ export async function bootstrapStudio(options: DeployBootstrapOptions, dependenc
   const hostMayBeLive = async () => (await Promise.all([...new Set([stateDir, previousState])].map(observeHost))).some(result => result.state !== 'stopped')
   const existingHost = await hostMayBeLive(), npmBundleDetected = bundle.detected
   const replacementManifest = options.removeBundle ? bundle.rewritten : undefined
+  const remount = options.remountHost === true
+  const assertRemount = async () => {
+    const live = await statusStudio(selectedProfile)
+    if (!options.allowLivePatch || !profileBytes || bundle.detected || previousState !== stateDir || !live.enabled
+      || !live.selfUpdate?.installRoot || live.selfUpdate.installRoot === installRoot || live.entry === entry
+      || !live.current?.verified || !live.runningBuildMatchesCurrent || live.health?.artifactFingerprint !== live.current.artifactFingerprint
+      || live.health.phase === 'draining' || !live.health.sqlite?.ok || live.health.origin !== `http://${host}:${port}`) {
+      throw new Error('--remount-host requires --allow-live-patch, a running verified managed Host, a new install root and unchanged state and origin')
+    }
+    const db = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      if (db.prepare("SELECT 1 FROM studio_task WHERE status IN ('queued','running','waiting_approval') LIMIT 1").get()
+        || db.prepare("SELECT 1 FROM agent_studio_message WHERE status IN ('queued','running') LIMIT 1").get()) {
+        throw new Error('Studio has unfinished work; wait for idle before remounting')
+      }
+    } finally { db.close() }
+  }
+  if (remount) await assertRemount()
   const warnings = [...(npmBundleDetected && !replacementManifest ? [bundleConflict] : []), ...(existingHost && !options.allowLivePatch ? [livePatchConflict] : [])]
   const plan = { profile: options.profile, profilePatch: profile.patchPath, entry, stateDir, existingHost, npmBundleDetected,
     npmBundleRemovalPlanned: replacementManifest !== undefined, warnings, build: options.skipCheck ? 'pnpm build (full checks skipped)' : 'pnpm check',
@@ -616,7 +647,7 @@ export async function bootstrapStudio(options: DeployBootstrapOptions, dependenc
       reload: { nodeVersion: node.version, dshVersion: install.version, profile: options.profile, port, host, configured: true as const } } }
   if (options.dryRun) return { ...plan, dryRun: true as const, actions: ['Build and verify release', 'Prepare runtime dependencies',
     'Back up SQLite and profile files', 'Claim install root and switch current', ...(replacementManifest ? ['Remove agent-studio from profile package.json'] : []),
-    'Write the profile patch without restarting DSH'] }
+    ...(remount ? ['Temporarily disable the Studio Host, wait for shutdown and verify the replacement build'] : ['Write the profile patch without restarting DSH'])] }
   if (warnings.length) throw new Error(warnings.join(' '))
 
   const buildId = newBuild(repo, shortSha, options.skipCheck ? 'build' : 'check', dependencies)
@@ -624,9 +655,9 @@ export async function bootstrapStudio(options: DeployBootstrapOptions, dependenc
   privateDirectory(stateDir)
   privateDirectory(installRoot)
   const unlock = lockStudioInstallRoot(installRoot, stateDir)
-  const assertUnchanged = () => {
+  const assertUnchanged = (expectedPatch = profileBytes) => {
     checkedProfile(profile)
-    for (const [path, before] of [[profile.patchPath, profileBytes], [profile.packagePath, packageBytes], [profile.homePatchPath, homeBytes]] as const) {
+    for (const [path, before] of [[profile.patchPath, expectedPatch], [profile.packagePath, packageBytes], [profile.homePatchPath, homeBytes]] as const) {
       const after = optionalFile(path)
       if (before ? !after?.equals(before) : after) throw new Error('Profile configuration changed during bootstrap; retry after reviewing the new configuration')
     }
@@ -653,6 +684,7 @@ export async function bootstrapStudio(options: DeployBootstrapOptions, dependenc
       syncPath(staging); renameSync(staging, backupDir); syncPath(backups)
     } finally { rmSync(staging, { recursive: true, force: true }) }
     const staged = join(profile.profileDir, `.${patchName}.${randomUUID()}`)
+    const paused = `${staged}.paused`, originalPatch = `${staged}.original`
     const stagedPackage = join(profile.profileDir, `.package.json.${randomUUID()}`), originalPackage = `${stagedPackage}.original`
     const stageOptions = { mode: 0o600, flag: 'wx', flush: true } as const
     try {
@@ -663,7 +695,22 @@ export async function bootstrapStudio(options: DeployBootstrapOptions, dependenc
       }
       await assertNoLivePatch()
       let packageChanged = false
+      let pausedBytes: Buffer | undefined
       try {
+        if (remount && profileBytes) {
+          // RC.2 对同一行仅更新配置会保留旧模块。只暂停 Studio 行，等宿主释放库锁后再启用新入口。
+          const disabled = enabled.map(row => row.id === hostId ? { ...row, disabled: true } : row)
+          const bytes = Buffer.from(codec.write([...retained, { insert: disabled }]))
+          writeFileSync(paused, bytes, stageOptions)
+          writeFileSync(originalPatch, profileBytes, stageOptions)
+          await assertRemount()
+          assertUnchanged()
+          renameSync(paused, profile.patchPath)
+          pausedBytes = bytes
+          syncPath(profile.profileDir)
+          await waitForHost(stateDir, value => value.state === 'stopped' && !lstatSync(`${stateDir}.lock`, noEntry), 'Studio Host did not stop for remount')
+          assertUnchanged(bytes)
+        }
         selectRelease(installRoot, target, previous)
         if (replacementManifest) {
           // 先撤去旧 bundle，再发布 HMR 可能立即读取的 patch；避免任意时刻出现双重挂载。
@@ -674,6 +721,7 @@ export async function bootstrapStudio(options: DeployBootstrapOptions, dependenc
         renameSync(staged, profile.patchPath)
       } catch (error) {
         try {
+          if (pausedBytes && optionalFile(profile.patchPath)?.equals(pausedBytes)) { renameSync(originalPatch, profile.patchPath); syncPath(profile.profileDir) }
           if (packageChanged) { renameSync(originalPackage, profile.packagePath); syncPath(profile.profileDir) }
         } finally {
           if (lstatSync(join(installRoot, 'current'), noEntry) && releaseTarget(installRoot) === target) {
@@ -684,7 +732,9 @@ export async function bootstrapStudio(options: DeployBootstrapOptions, dependenc
         throw error
       }
       syncPath(profile.profileDir)
-    } finally { for (const path of [staged, stagedPackage, originalPackage]) unlinkIfPresent(path) }
+    } finally { for (const path of [staged, stagedPackage, originalPackage, paused, originalPatch]) unlinkIfPresent(path) }
+    if (remount) await waitForHost(stateDir, ({ health }) => health?.buildId === buildId && health.artifactFingerprint === artifactFingerprint,
+      `Profile updated but Studio did not confirm the new build; check status and restart DSH if needed. Backup: ${backupDir}`)
     return { ...plan, dryRun: false as const, releaseId, buildId, artifactFingerprint, backupDir }
   } finally { unlock() }
 }
@@ -695,6 +745,7 @@ export async function packStudio(options: DeployPackOptions, dependencies: Studi
   const installation = findDsh()
   const dshVersion = options.dshVersion ?? installation?.version
   if (!dshVersion || !versionPattern.test(dshVersion)) throw new Error('A valid DSH version is required; pass --dsh-version when DSH is not installed')
+  if (!satisfies(dshVersion, studio.engines.dsh)) throw new Error(`Studio requires DSH ${studio.engines.dsh}; found ${dshVersion}`)
   const stateDir = options.stateDir === undefined ? { __jsExpr: "dshHomePath('agent-studio')" } : absolutePath(options.stateDir, 'Studio state directory')
   const output = absolutePath(options.outDir ?? join(repo, '.artifacts', `agent-studio-local-${shortSha}`), 'Output directory')
   const home = dshHomePath(), profileDir = process.env.DSH_PROFILE_DIR
@@ -714,7 +765,7 @@ export async function packStudio(options: DeployPackOptions, dependencies: Studi
   const scope = mapping(manifest.peerDependencies)
   const peers = Object.fromEntries(runtimePeers.map(name => {
     if (name.startsWith('@deepseek-ai/dsh-')) return [name, dshVersion]
-    const installed = installation && packageRoot(installation.root, name)
+    const installed = installation?.version === dshVersion && packageRoot(installation.root, name)
     return [name, (installed && text(jsonFile(join(installed, 'package.json')).version)) || text(scope?.[name]) || '*']
   }))
   const packedManifest = { name: 'agent-studio', private: true, license: manifest.license, type: 'module',

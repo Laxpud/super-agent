@@ -17,7 +17,7 @@ const install = process.env.DSH_INSTALL_DIR
 assert.ok(install && isAbsolute(install), 'Set DSH_INSTALL_DIR to the installed CLI package directory.')
 const dsh = realpathSync(join(install, 'lib/bin.js'))
 const pkg = json(join(install, 'package.json'))
-assert.equal(pkg.name, '@deepseek-ai/dsh'); assert.equal(pkg.version, '0.2.2-rc.5')
+assert.equal(pkg.name, '@deepseek-ai/dsh'); assert.equal(pkg.version, '0.3.0-rc.2')
 const requireDSH = createRequire(join(install, 'package.json'))
 const { PROFILE_TEMPLATES } = await import(pathToFileURL(requireDSH.resolve('@deepseek-ai/dsh-official-bundles')).href)
 const browser = process.env.STUDIO_SMOKE_BROWSER ?? ['/usr/bin/chromium', '/usr/bin/google-chrome', '/opt/microsoft/msedge/msedge'].find(existsSync)
@@ -403,7 +403,9 @@ export function apply(ctx) {
     clearInterval(timer)
     const graph = ctx.clientModules.graph().entries.map(entry => entry.id)
     const path = ${JSON.stringify(root)} + '/' + name + '.ready'
-    writeFileSync(path + '.tmp', JSON.stringify({ pid: process.pid, graph, url: ctx.connection.authenticatedUrl(origin + '/'),
+    const entries = []
+    ctx.emit(ctx.webServer, 'webserver/entry-url', origin + '/', entries)
+    writeFileSync(path + '.tmp', JSON.stringify({ pid: process.pid, graph, url: entries.find(entry => entry.label === 'dsh web').url,
       release: name === ${JSON.stringify(profile)} ? realpathSync(${JSON.stringify(current)}) : null }), { mode: 0o600 })
     renameSync(path + '.tmp', path)
   }, 500).unref()
