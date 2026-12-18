@@ -43,7 +43,7 @@ export function projectById(state: StudioState | undefined, id: string) {
 }
 
 export function chatTitle(t: T, state: StudioState | undefined, id: string): string {
-  return id === ASSISTANT_CONVERSATION ? t('assistant') : projectById(state, id)?.name ?? id
+  return id === ASSISTANT_CONVERSATION ? t('assistant') : projectById(state, id)?.name ?? t('unknownProject')
 }
 
 /** 写入只响应明确操作；防止连续点击重复提交，失败后保留调用方的表单内容。 */
@@ -66,6 +66,37 @@ export function useAction() {
 
 export function Button({ primary, className, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { primary?: boolean }) {
   return <button type="button" className={`as-button${primary ? ' as-primary' : ''}${className ? ` ${className}` : ''}`} {...props} />
+}
+
+/** 局域网 HTTP 或剪贴板权限受限时，提供可选中的原值供手动复制。 */
+export function CopyTechId({ value }: { value: string }) {
+  const { t } = useStudio()
+  const [status, setStatus] = useState<'copied' | 'manualCopy'>()
+  useEffect(() => {
+    if (status !== 'copied') return
+    const timer = setTimeout(() => setStatus(undefined), 1800)
+    return () => clearTimeout(timer)
+  }, [status])
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(value); setStatus('copied') }
+    catch { setStatus('manualCopy') }
+  }
+  return <>
+    <Button className="as-copy-id" aria-live="polite" onClick={() => void copy()}>{t(status === 'copied' ? 'copied' : 'copyTechId')}</Button>
+    {status === 'manualCopy' && <label className="as-setting-field">{t('manualCopy')}
+      <input readOnly value={value} onFocus={event => event.currentTarget.select()} />
+    </label>}
+  </>
+}
+
+export function TechDetails({ fields }: { fields: Record<string, string | null | undefined> }) {
+  const { t } = useStudio()
+  return <details className="as-tech as-muted">
+    <summary>{t('techDetails')}</summary>
+    <dl className="as-facts">{Object.entries(fields).map(([label, value]) => value && <div key={label}>
+      <dt>{label}</dt><dd><code>{value}</code><CopyTechId key={value} value={value} /></dd>
+    </div>)}</dl>
+  </details>
 }
 
 export function PageHeading({ title, detail, children, back = true, focusKey }: {

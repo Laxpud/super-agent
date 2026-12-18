@@ -14,6 +14,7 @@ import { ManagedWorkerStore } from '../src/managed-worker/store.ts'
 import { WorkerModelPolicy } from '../src/managed-worker/text-worker-model-policy.ts'
 import { classifySemanticCall, evaluateWorkerToolCall } from '../src/managed-worker/worker-guard.ts'
 import { canonicalizeWorkspaceRoot } from '../src/managed-worker/workspace.ts'
+import { studioTaskText } from '../src/studio/domain.ts'
 import { REGISTER_ARTIFACT, type StudioGitMergeMode, type StudioWorkerPermission } from '../src/studio/protocol.ts'
 import type { StudioSessions } from '../src/studio/sessions.ts'
 
@@ -142,9 +143,10 @@ it('keeps the review branch, independent snapshot and patch across cleanup and r
   await keep.start()
   const kept = keep.task(), receipt = kept.concurrency!
   expect(kept.status).toBe('delivered'); expect(receipt).toMatchObject({ mergeStatus: 'kept_branch', baseCommit: head, targetBranch: 'main' })
-  expect(kept.resultSummary).toContain(`git merge -- refs/heads/${receipt.branchName}`)
+  expect(kept.resultSummary).toBe('Done')
+  expect(studioTaskText(kept)).toContain(`git merge -- refs/heads/${receipt.branchName}`)
   expect(f.db.assets.readContentBuffer(output, 1024).toString()).toBe('snapshot')
-  expect(f.db.assets.get(receipt.patchAssetId!)).toMatchObject({ storageMode: 'managed', mimeType: 'text/x-diff', originChannel: 'worktree', filename: `${receipt.branchName!.replaceAll('/', '-')}.patch` })
+  expect(f.db.assets.get(receipt.patchAssetId!)).toMatchObject({ storageMode: 'managed', mimeType: 'text/x-diff', originChannel: 'worktree', filename: `${kept.displayCode}.patch` })
   expect(git(f.root, 'rev-parse', 'HEAD')).toBe(head); expect(existsSync(join(f.root, 'report.txt'))).toBe(false)
   const empty = f.create(noop); await empty.start(); expect(empty.task().concurrency?.mergeStatus).toBe('no_changes')
   const cancel = f.create(w => { w.file('write', 'aborted', 'unused'); cancel.cancel() }); await cancel.start()

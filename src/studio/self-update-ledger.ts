@@ -16,6 +16,9 @@ export function updateRecordView(record: StudioSelfUpdateRecord): StudioSelfUpda
     projectId, projectEpoch, rollbackOf, pendingId, expiresAt, sourceHead, sourceFingerprint, failedPhase, failureCode, exitCode } = record
   const controller = ['draining', 'failed_drain', 'stopping', 'switching', 'starting', 'reloading', 'rolling_back', 'rolled_back', 'succeeded', 'recovery_required']
   return { updateId, kind, phase, createdAt, updatedAt, baselineBuildId, baselineFingerprint, candidateBuildId,
+    ...(record.baselineCommit && { baselineCommit: record.baselineCommit }), ...(record.baselineBuiltAt !== undefined && { baselineBuiltAt: record.baselineBuiltAt }),
+    ...(record.candidateCommit && { candidateCommit: record.candidateCommit }), ...(record.candidateBuiltAt !== undefined && { candidateBuiltAt: record.candidateBuiltAt }),
+    ...(record.candidateSubject && { candidateSubject: record.candidateSubject }),
     ...(candidateFingerprint !== undefined && { candidateFingerprint }), ...(projectId !== undefined && { projectId }),
     ...(projectEpoch !== undefined && { projectEpoch }), ...(rollbackOf !== undefined && { rollbackOf }), ...(pendingId !== undefined && { pendingId }),
     ...(expiresAt !== undefined && { expiresAt }), ...(sourceHead !== undefined && { sourceHead }), ...(sourceFingerprint !== undefined && { sourceFingerprint }),
@@ -42,6 +45,13 @@ export class StudioSelfUpdateLedger {
     const row = this.db.prepare(`SELECT run_id, request_id, request_hash, record FROM studio_self_update WHERE ${key} = ?`)
       .get(value) as unknown as UpdateRow | undefined
     return row && decode(row)
+  }
+
+  /** 基线可能来自之前的自举构建。只有完整发布指纹匹配时才复用对应提交，不能拿当前源码 HEAD 猜测。 */
+  buildSource(fingerprint: string): StudioSelfUpdateRecord | undefined {
+    const row = this.db.prepare(`SELECT record FROM studio_self_update WHERE json_extract(record, '$.candidateFingerprint') = ?
+      ORDER BY rowid DESC LIMIT 1`).get(fingerprint)
+    if (typeof row?.record === 'string') return updateRecordView(JSON.parse(row.record) as StudioSelfUpdateRecord)
   }
 
   recent(allActive = false): UpdateEntry[] {
@@ -78,7 +88,7 @@ export class StudioSelfUpdateLedger {
       if (!settled) return
       const record: StudioSelfUpdateRecord = { ...entry.record, phase: value === settled.options[0] ? 'approved' : 'cancelled', updatedAt: Date.now() }
       if (!this.update(entry, record)) throw new Error('Studio update decision lost its transaction fence')
-      return settled
+      return { ...settled, selfUpdate: record }
     })
   }
 

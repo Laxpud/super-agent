@@ -4,7 +4,7 @@ import type { StudioPreference } from '../studio/protocol.ts'
 import { StudioApiError } from './api.ts'
 import { createQuery, useQuery } from './query.ts'
 import { SettingText, SettingsConfirm } from './settings-fields.tsx'
-import { Button, FailureNotice, PageHeading, QueryStatus, Time, projectById, useAction, useStudio, type PreferencesView } from './ui.tsx'
+import { Button, CopyTechId, FailureNotice, PageHeading, QueryStatus, Time, projectById, useAction, useStudio, type PreferencesView } from './ui.tsx'
 
 type Existing = { key: string; version: number }
 type Edit = Existing & { text: string }
@@ -79,7 +79,7 @@ function PreferenceScope({ projectId }: { projectId?: string }) {
     </div>}
     {items.map(item => <article className="as-card" key={item.preferenceId}>
       <header className="as-task-row-title"><h3><code>{item.key}</code></h3><div className="as-meta">
-        <span>{t('preferenceVersion', { version: item.version })}</span><Time value={item.updatedAt} />
+        <span>{t('preferenceVersion', { version: item.version })}</span><Time value={item.updatedAt} /><CopyTechId value={item.preferenceId} />
       </div></header>
       {edit?.key === item.key && !readOnly ? <form className="as-fields" onSubmit={event => {
         event.preventDefault()
@@ -131,7 +131,7 @@ export function Preferences({ view }: { view: PreferencesView }) {
         ? () => open({ ...view, scope: 'project' }, true) : undefined}>{t('projectPreferences')}
       </Button>
     </nav>
-    {projectMode ? <h3>{t('projectPreferencesFor', { name: project?.name ?? projectId })}</h3>
+    {projectMode ? <h3>{t('projectPreferencesFor', { name: project?.name ?? t('unknownProject') })}</h3>
       : !projectId && <p className="as-muted">{t('selectProjectForPreferences')}</p>}
     <PreferenceScope key={projectMode ? projectId : ''} projectId={projectMode ? projectId : undefined} />
   </section>

@@ -3,7 +3,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { GIT_CONFLICT_CHOICES, GUARD_PENDING_CHOICES, GUARD_PENDING_PREFIX, type StudioPending } from '../studio/protocol.ts'
 import { StudioApiError } from './api.ts'
 import { createQuery, nextPage, useQuery } from './query.ts'
-import { Button, chatTitle, FailureNotice, PageHeading, Pager, QueryStatus, Time, useStudio } from './ui.tsx'
+import { Button, chatTitle, FailureNotice, PageHeading, Pager, QueryStatus, TechDetails, Time, useStudio } from './ui.tsx'
 
 /** resolved 只表示已处理；只有实际批准或答复的徽标使用成功色。 */
 function pendingBadge(item: StudioPending, guard: boolean) {
@@ -36,6 +36,8 @@ export function PendingCard({ item: snapshot, refresh, onAnswered, inMessage = f
     : value === GIT_CONFLICT_CHOICES[1] ? t('gitDiscardBranch') : value
   const guard = item.id.startsWith(GUARD_PENDING_PREFIX)
   const badge = pendingBadge(item, guard)
+  const tone = item.state === 'pending' ? (item.conflict || choiceBlock ? 'orange' : 'blue')
+    : badge.tone === 'success' ? 'green' : 'grey'
   const answer = async (value: string) => {
     if (running.current || item.state !== 'pending' || !value.trim()) return
     running.current = true
@@ -63,21 +65,20 @@ export function PendingCard({ item: snapshot, refresh, onAnswered, inMessage = f
     else open({ kind: 'chat', conversationId: item.conversationId, topicId: item.topicId })
   }
   const Container = inMessage ? 'section' : 'article'
-  return <Container className={inMessage ? 'as-fields as-pending-item' : 'as-card as-pending-item'} data-pending-id={item.id} data-choice-block={choiceBlock || undefined}>
-    <div className="as-meta">
-      {conflict ? <h3 className="as-pill" data-tone="warn">{t(conflictTitle)}</h3>
-        : <span className="as-pill" data-tone={choiceBlock ? 'warn' : undefined}>{t(`pendingKind.${item.kind}`)}</span>}
+  return <Container className="as-card as-pending-item" data-card-tone={tone} data-pending-id={item.id} data-choice-block={choiceBlock || undefined}>
+    <header className="as-card-header">
+      <h3>{conflict ? t(conflictTitle) : item.title}</h3>
       <span className="as-pill as-pending-badge" data-state={badge.state} data-tone={badge.tone}>{t(`pendingState.${badge.state}`)}</span>
-      {!inMessage && <Time value={item.createdAt} />}
-    </div>
-    {!conflict && <h3>{item.title}</h3>}
+      {item.taskDisplayCode && <span>{t('task', { id: item.taskDisplayCode })}</span>}
+    </header>
     <div className="as-meta">
+      {!conflict && <span>{t(`pendingKind.${item.kind}`)}</span>}
+      {!inMessage && <Time value={item.createdAt} />}
       <strong>{chatTitle(t, state, item.conversationId)}</strong><span>{t('requester', { name: item.requester })}</span>
-      {item.taskId && <span>{t('task', { id: item.taskId })}</span>}
     </div>
     {conflict ? <>
       <dl className="as-facts"><div><dt>{t(item.state === 'pending' ? 'gitPreservedBranch' : 'taskBranch')}</dt><dd><code>{conflict.branchName}</code></dd></div>
-        {conflict.baseCommit && <div><dt>{t('baseCommit')}</dt><dd><code title={conflict.baseCommit}>{conflict.baseCommit.slice(0, 8)}</code></dd></div>}</dl>
+        {conflict.baseCommit && <div><dt>{t('baseCommit')}</dt><dd><code title={conflict.baseCommit}>{conflict.baseCommit.slice(0, 7)}</code></dd></div>}</dl>
       {!!conflict.conflictFiles.length && <div><strong>{t('conflictFiles')}</strong><ul className="as-task-files">
         {conflict.conflictFiles.map(path => <li key={path}><code>{path}</code></li>)}</ul></div>}
       <p>{t(conflict.patchAssetId ? 'gitPatchSaved' : 'gitPatchMissing')}</p>
@@ -108,6 +109,9 @@ export function PendingCard({ item: snapshot, refresh, onAnswered, inMessage = f
       {item.answer && <p className="as-message-text">{optionLabel(item.answer)}</p>}
       {item.answeredBy && <p className="as-meta">{t(`answerFrom.${item.answeredBy}`)}</p>}
     </div>}
+    <TechDetails fields={{ pendingId: item.id, taskId: item.taskId, baseCommit: conflict?.baseCommit, patchAssetId: conflict?.patchAssetId,
+      updateId: item.selfUpdate?.updateId, baselineFingerprint: item.selfUpdate?.baselineFingerprint,
+      candidateFingerprint: item.selfUpdate?.candidateFingerprint }} />
   </Container>
 }
 

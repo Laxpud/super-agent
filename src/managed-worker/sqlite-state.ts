@@ -27,9 +27,15 @@ export function validateStudioCopy(db: DatabaseSync): void {
   const version = db.prepare('PRAGMA user_version').get()?.user_version
   if (version !== CURRENT_STUDIO_VERSION) throw new Error(`Unsupported Studio database copy user_version: ${String(version)}`)
   validateForeignKeys(db, V2_TABLES, 'Studio database copy')
-  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'studio_schema_extension'").get()
-    && db.prepare("SELECT 1 FROM studio_schema_extension WHERE name = 'stage-a-1'").get()) {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'studio_schema_extension'").get()) return
+  if (db.prepare("SELECT 1 FROM studio_schema_extension WHERE name = 'stage-a-1'").get()) {
     validateForeignKeys(db, ['studio_task_retry', 'studio_advisor_consultation'], 'Studio database copy')
+  }
+  // 旧 V2 副本仍可恢复；声明已升级的副本必须保留短号唯一约束。
+  if (db.prepare("SELECT 1 FROM studio_schema_extension WHERE name = 'v2.1-1'").get()
+    && !db.prepare(`SELECT 1 FROM pragma_index_list('studio_task') i WHERE i."unique" = 1 AND i.partial = 0
+      AND (SELECT group_concat(name) FROM pragma_index_info(i.name)) = 'display_code'`).get()) {
+    throw new Error('Studio database copy lacks a unique task display code index')
   }
 }
 

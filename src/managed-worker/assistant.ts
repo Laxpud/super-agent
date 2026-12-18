@@ -6,6 +6,7 @@ import { freezeMessage, MessageId, type UserMessage } from '@deepseek-ai/dsh-llm
 import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session'
 import type { ToolExecution, ToolExecutionResult, ToolOutputDefinition } from '@deepseek-ai/dsh-tools'
 import { studioTaskText } from '../studio/domain.ts'
+import { taskDisplayCodePattern } from '../studio/presentation.ts'
 import { z } from 'zod'
 import { CONSULT_ADVISOR, GUARD_REVIEW, FORWARD_PROJECT, LIST_PROJECTS, PREPARE_SELF_UPDATE, REGISTER_ARTIFACT, STUDIO_TEXT_LIMIT, WORKER_DELEGATE, WORKER_READ, type StudioModel, type StudioRole, type StudioWorkerPermission } from '../studio/protocol.ts'
 import { StudioError } from '../studio/pending.ts'
@@ -40,7 +41,9 @@ const delegateArgs = z.strictObject({
   title: boundedText(120).exactOptional().describe('A display label only; do not put directions or permissions in it.'),
   request: boundedText(STUDIO_TEXT_LIMIT).exactOptional().describe('Omit to use the current owner request. If supplied, it must match that request verbatim.'),
 })
-const taskArg = z.strictObject({ taskId: z.uuid() })
+const displayCode = z.string().regex(taskDisplayCodePattern)
+const taskArg = z.strictObject({ taskId: z.union([z.uuid(), displayCode]).optional(), displayCode: displayCode.optional() })
+  .refine(input => !!input.taskId !== !!input.displayCode)
 const artifactArgs = z.strictObject({ path: boundedText(4_096), label: z.string().max(256).exactOptional(),
   snapshot: z.boolean().exactOptional().describe('Request an independent copy instead of the default workspace reference. Oversize files remain references.') })
 const forwardArgs = z.strictObject({
@@ -358,12 +361,12 @@ Even on ACP routes with local tools, change Studio source through the explicit p
           return { text: `Studio task ${task.taskId} ${!task.created ? 'already registered' : permission === 'workspace-write' ? this.semantic ? 'registered for Guard review' : 'registered and waiting for owner approval' : 'registered'}.` }
         },
       }))
-      disposers.push(agent.ctx.tools.register({ name: WORKER_READ, description: 'Read the exact saved status or delivered result of a task in your conversation.',
+      disposers.push(agent.ctx.tools.register({ name: WORKER_READ, description: 'Read saved task status or results in your conversation by taskId or displayCode (T-YYYYMMDD-NN).',
         parameters: z.toJSONSchema(taskArg), output: receipt,
         execute: async (args, exec) => {
           const input = taskArg.safeParse(args)
           if (!input.success || exec.agent !== agent || !this.ready(agent, role)) throw new Error('Studio result read denied')
-          const task = this.store.task(input.data.taskId)
+          const task = this.store.task(input.data.taskId ?? input.data.displayCode!)
           const projectId = role === 'leader' ? this.sessions.activeLeader(agent)?.id : null
           if (!task || (task.projectId !== projectId && (role !== 'assistant' || !this.sessions.canReadForwardTask(task)))) throw new Error('No Studio task in this conversation')
           return { text: studioTaskText(task) }

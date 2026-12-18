@@ -371,6 +371,12 @@ it.each(['gui', 'feishu'] as const)('creates only a confirmation and settles a W
   port.activate('offline', Date.now())
   const ready = await f.awaiting(), id = `self-update:${ready.updateId}`
   expect(ready).toMatchObject({ phase: 'awaiting_confirmation', pendingId: id, candidateFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/u) })
+  const card = f.domain.studio.pendingItem(id)!
+  expect(card.selfUpdate).toEqual(ready)
+  expect(card.detail).toContain(`当前版本：${ready.baselineFingerprint.slice(0, 8)}（`)
+  expect(card.detail).toContain('目标版本：aaaaaaa')
+  expect(card.detail).toContain('批准后将排空并重启本服务。有效期至 ')
+  expect(card.detail).not.toMatch(/[a-f0-9]{64}|self-update:|待办 ID/u)
   expect(f.domain.studio.pending().items).toEqual([expect.objectContaining({ id, kind: 'confirmation', state: 'pending', options: [approve, cancel] })])
   expect(f.handoff).not.toHaveBeenCalled()
   expect(releaseTarget(f.installRoot)).toBe(f.packageRoot)

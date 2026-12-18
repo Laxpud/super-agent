@@ -2,11 +2,12 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { SELF_UPDATE_CHOICES, type StudioHealthStatus, type StudioProjectSummary, type StudioSelfUpdatePhase,
   type StudioSelfUpdateRecord, type StudioSelfUpdateStatus } from '../studio/protocol.ts'
+import { formatLocalTime, formatUpdateVersion } from '../studio/presentation.ts'
 import { callStudioHealth, STUDIO_WEB_BUILD_ID, StudioApiError } from './api.ts'
 import type { en } from './locales.ts'
 import { createQuery, useQuery } from './query.ts'
 import { SettingSelect } from './settings-fields.tsx'
-import { Button, Time, useStudio } from './ui.tsx'
+import { Button, TechDetails, useStudio } from './ui.tsx'
 
 const pollInterval = 2_500
 const switching = new Set<StudioSelfUpdatePhase>(['approved', 'draining', 'stopping', 'switching', 'starting', 'reloading', 'rolling_back'])
@@ -63,10 +64,11 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
   return <div><dt>{label}</dt><dd>{children}</dd></div>
 }
 
-function Fingerprint({ value, brief }: { value?: string; brief?: boolean }) {
-  const { t } = useStudio()
-  if (!value) return <span>{t('updateUnknown')}</span>
-  return brief ? <code title={value} aria-label={value}>{value.slice(0, 12)}…{value.slice(-6)}</code> : <code>{value}</code>
+// 更新记录可能对应失败的候选或已回滚的发布。只有完整指纹匹配时，才借用记录中的提交信息。
+function runningVersion(fingerprint: string, record?: StudioSelfUpdateRecord | null) {
+  if (record && fingerprint === record.candidateFingerprint) return formatUpdateVersion(record, 'candidate')
+  if (record && fingerprint === record.baselineFingerprint) return formatUpdateVersion(record, 'baseline')
+  return fingerprint.slice(0, 8)
 }
 
 function HealthFacts({ health }: { health: StudioHealthStatus }) {
@@ -97,17 +99,20 @@ function UpdateRecord({ record, busy, locked, canApprove, resolved, answer, roll
     </div>
     <p role="status">{t(resolved && confirming ? 'updateDecisionRecorded' : `updateHint.${phase}`)}</p>
     <dl className="as-facts">
-      <Fact label={t('updateCandidateBuild')}><code>{record.candidateBuildId}</code></Fact>
-      <Fact label={t('updateCandidateFingerprint')}><Fingerprint value={record.candidateFingerprint} /></Fact>
-      <Fact label={t('updateBaselineFingerprint')}><Fingerprint value={record.baselineFingerprint} /></Fact>
-      {confirming && record.expiresAt !== undefined && <Fact label={t('updateConfirmationExpiry')}><Time value={record.expiresAt} /></Fact>}
+      <Fact label={t('baselineVersion')}>{formatUpdateVersion(record, 'baseline')}</Fact>
+      <Fact label={t('candidateVersion')}>{formatUpdateVersion(record, 'candidate')}</Fact>
+      <Fact label={t('updatedAt')}>{formatLocalTime(record.updatedAt)}</Fact>
+      {confirming && record.expiresAt !== undefined && <Fact label={t('updateConfirmationExpiry')}>{formatLocalTime(record.expiresAt)}</Fact>}
       {record.failedPhase && <Fact label={t('updateFailedPhase')}>{t(`updatePhase.${record.failedPhase}`)}</Fact>}
       {record.failureCode && <Fact label={t('updateFailureCode')}>
         {t(`updateFailure.${record.failureCode}`)} <code>{record.failureCode}</code>
       </Fact>}
       {record.exitCode !== undefined && <Fact label={t('updatePrecheckExit')}>{record.exitCode ?? t('updateUnknown')}</Fact>}
-      <Fact label={t('updateLog')}><code>{reference}</code></Fact>
     </dl>
+    <TechDetails fields={{ updateId: record.updateId, pendingId: record.pendingId, baselineFingerprint: record.baselineFingerprint,
+      candidateFingerprint: record.candidateFingerprint, baselineBuildId: record.baselineBuildId, candidateBuildId: record.candidateBuildId,
+      baselineCommit: record.baselineCommit, candidateCommit: record.candidateCommit, sourceHead: record.sourceHead,
+      sourceFingerprint: record.sourceFingerprint, [t('updateLog')]: reference }} />
     {confirming && !resolved && <>
       <p className="as-warning">{t('updateInterruption')}</p>
       <div className="as-actions">
@@ -216,13 +221,12 @@ export function Updates({ locked, busyChange }: { locked: boolean; busyChange: (
       {!current && status.failure === undefined && <p className="as-muted" role="status">{t('loading')}</p>}
       <dl className="as-facts">
         <Fact label={t('updateHostVersion')}>{current?.version || t('updateUnknown')}</Fact>
-        <Fact label={t('updateHostBuild')}><code>{current?.buildId || t('updateUnknown')}</code></Fact>
-        <Fact label={t('updateHostFingerprint')}><Fingerprint value={current?.artifactFingerprint} brief /></Fact>
-        <Fact label={t('updateBrowserBuild')}><code>{STUDIO_WEB_BUILD_ID}</code></Fact>
+        <Fact label={t('runningVersion')}>{current?.artifactFingerprint ? runningVersion(current.artifactFingerprint, record) : t('updateUnknown')}</Fact>
         <Fact label={t('updateManagedRepository')}>{t(!snapshot ? 'updateUnknown' : snapshot.enabled ? 'updateEnabled' : 'updateDisabled')}</Fact>
         <Fact label={t('updateManagedReload')}>{t(!snapshot ? 'updateUnknown' : snapshot.managedReload ? 'updateEnabled' : 'updateDisabled')}</Fact>
       </dl>
       {health ? <HealthFacts health={health} /> : <p className="as-muted">{t('updateHealthUnconfirmed')}</p>}
+      <TechDetails fields={{ buildId: current?.buildId, artifactFingerprint: current?.artifactFingerprint, [t('updateBrowserBuild')]: STUDIO_WEB_BUILD_ID }} />
       {reconnecting && <p className="as-warning" role="status">
         {t(reloading || hostDraining ? 'updateReconnecting' : 'updateCheckingConnection')}
       </p>}
@@ -235,7 +239,7 @@ export function Updates({ locked, busyChange }: { locked: boolean; busyChange: (
       </div>}
     </section>
     {failure !== undefined && !(reconnecting && draining(failure)) && <UpdateFailure failure={failure} write />}
-    {record && <UpdateRecord record={record} locked={blocked} busy={busy} canApprove={canApprove}
+    {record && <UpdateRecord key={record.updateId} record={record} locked={blocked} busy={busy} canApprove={canApprove}
       resolved={!!resolvedId && record.pendingId === resolvedId} answer={approve => void submit(approve ? 'approve' : 'cancel')}
       rollback={canRollback ? { available: available.rollback, request: () => void submit('rollback') } : undefined} />}
     {snapshot && <section className="as-card as-fields">

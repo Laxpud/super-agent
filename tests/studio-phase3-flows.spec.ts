@@ -587,7 +587,7 @@ describe('Studio Phase 3 owner flows', () => {
     const waiting = (await f.currentTask(id))!
     const pending = (await f.call('pending', {})).items.find(item => item.taskId === waiting.taskId)!
     expect(await f.status(id)).toMatchObject({ accepted: true, forward: { status: 'delegated', projectId: project.id }, tasks: [{ taskId: waiting.taskId, status: 'waiting_approval' }] })
-    expect((await f.replies(id)).map(item => item.text)).toEqual([expect.stringContaining('已受理登记'), expect.stringContaining(waiting.taskId)])
+    expect((await f.replies(id)).map(item => item.text)).toEqual([expect.stringContaining('已受理登记'), expect.stringContaining(waiting.displayCode)])
     expect((await f.call('timeline', { conversationId: project.id })).items.map(item => item.text)).not.toContain(internal)
     expect(f.domain.notifyForwardTask(waiting.taskId)).toBe(false)
     if (channel === 'feishu') {
@@ -605,7 +605,7 @@ describe('Studio Phase 3 owner flows', () => {
     expect(delivered).toMatchObject({ messageId: id, messageStatus: 'completed', forward: { status: 'delivered' }, tasks: [{ taskId: waiting.taskId, status: 'delivered' }] })
     expect(f.domain.notifyForwardTask(waiting.taskId)).toBe(false)
     expect((await f.replies(id)).map(item => item.text)).toEqual([expect.stringContaining('已受理登记'),
-      expect.stringContaining(waiting.taskId), expect.stringContaining(result)])
+      expect.stringContaining(waiting.displayCode), expect.stringContaining(result)])
     if (channel === 'feishu') {
       const update = f.service.feishu.next(scope)!
       expect(update).toMatchObject({ kind: 'pending-update', cardMessageId: 'om_write_card', pending: { state: 'resolved', answeredBy: 'feishu' } })
@@ -742,14 +742,14 @@ describe('Studio Phase 3 owner flows', () => {
     await f.wait(async () => (await f.currentTask(id))?.status === 'running')
     await hold.promise
     await f.wait(async () => (await f.status(id)).messageStatus === 'completed')
-    const status = await f.status(id), { taskId } = status.tasks[0]!
+    const status = await f.status(id), { taskId, displayCode } = status.tasks[0]!
     expect(await f.call('feishuMessageStatus', { messageId: good })).toEqual({ feishuMessageId: good, ...status })
     expect(await f.call('resubmitFeishuMessage', { messageId: good })).toEqual({ feishuMessageId: good, ...status })
     expect((await f.call('tasks', {})).items.map(item => item.taskId)).toEqual([taskId])
     expect(f.readSql('SELECT task_id FROM studio_task_execution')).toEqual([{ task_id: taskId }])
     expect(f.readSql("SELECT id FROM agent_studio_message WHERE role = 'user'")).toEqual([{ id }])
     await expect(f.call('messageStatus', { conversationId: assistant, id: 'unknown' })).rejects.toMatchObject(expectError('MESSAGE_NOT_FOUND', 404))
-    for (const [query, expected] of [[`查询受理 ${id}`, '已受理登记'], ['最近任务', taskId], [`查询任务 ${taskId}`, taskId], [`停止任务 ${taskId}`, '已停止任务']]) {
+    for (const [query, expected] of [[`查询受理 ${id}`, '已受理登记'], ['最近任务', displayCode], [`查询任务 ${taskId}`, displayCode], [`查询任务 ${displayCode.toLowerCase()}`, displayCode], [`停止任务 ${taskId}`, '已停止任务']]) {
       const receipt = await f.send(query!)
       expect((await f.replies(receipt.id)).map(item => item.text)).toEqual([expect.stringContaining(expected!)])
       expect(f.turn('assistant', query!)).toBeUndefined()
@@ -758,7 +758,7 @@ describe('Studio Phase 3 owner flows', () => {
     const query = `查询受理 ${good}`
     await f.service.feishu.receive({ scope: transport.scope, id: 'om_query', sourceTimeMs: cutover + 2, text: query }, f.signal)
     const source = f.domain.studio.feishuInput(transport.scope, 'om_query')!
-    await f.wait(async () => (await f.replies(source.id))[0]?.text.includes(taskId))
+    await f.wait(async () => (await f.replies(source.id))[0]?.text.includes(displayCode))
     expect(f.turn('assistant', query)).toBeUndefined()
     expect(lookup.mock.calls.map(([id]) => id).filter(id => id === good)).toHaveLength(3)
   })

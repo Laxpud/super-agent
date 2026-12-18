@@ -4,7 +4,7 @@ import type { StudioInput, StudioProjectArchive, StudioProjectCreate, StudioProj
 import { StudioApiError } from './api.ts'
 import { createQuery, useQuery } from './query.ts'
 import { SettingText, SettingsConfirm } from './settings-fields.tsx'
-import { Button, FailureNotice, QueryStatus, Time, projectById, useAction, useStudio } from './ui.tsx'
+import { Button, CopyTechId, FailureNotice, QueryStatus, Time, projectById, useAction, useStudio } from './ui.tsx'
 
 type ProjectFields = Required<StudioProjectCreate>
 const blankProject: ProjectFields = { name: '', objective: '', workspacePath: '' }
@@ -65,7 +65,7 @@ export function ProjectNavigation({ currentId, disabled, select }: { currentId: 
     <select aria-label={t('project')} value={viewingArchive ? '' : currentId} disabled={disabled || !active.length}
       onChange={event => select(event.currentTarget.value)}>
       <option value="">{t('project')}</option>
-      {currentId && !viewingArchive && !active.some(project => project.id === currentId) && <option value={currentId}>{currentId}</option>}
+      {currentId && !viewingArchive && !active.some(project => project.id === currentId) && <option value={currentId}>{t('unknownProject')}</option>}
       {active.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
     </select>
     <Button disabled={disabled || creating} aria-expanded={creating} aria-controls={form} onClick={() => setCreating(true)}>
@@ -220,6 +220,7 @@ export function ProjectBar({ project, refreshTimeline }: { project: StudioProjec
     {action.failure !== undefined && <FailureNotice failure={action.failure} />}
     {saved && <p className="as-success" role="status">{t(`projectSaved.${saved}`)}</p>}
     <div id={panel} className="as-project-drawer" hidden={!visible}>
+      {visible && <CopyTechId key={projectId} value={projectId} />}
       {visible === 'archive' && <ProjectArchive key={project.state} project={project} />}
       {visible === 'manage' && <>
         <ProjectEditor project={project} busy={action.busy} save={changes => run('updateProject', changes)} />

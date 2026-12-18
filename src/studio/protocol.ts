@@ -59,6 +59,7 @@ export interface StudioMessage {
   assets?: StudioAssetSummary[]
   guardApprovals?: StudioGuardAuditSummary[]
   guardInterceptions?: StudioGuardAuditSummary[]
+  receipt?: StudioDeliveryReceiptSummary
   feishuDelivery?: 'pending' | 'sent' | 'unconfirmed'
 }
 
@@ -78,6 +79,7 @@ export const DRAFT_READ = 'studio_read_draft'
 export type StudioRole = 'assistant' | 'leader' | 'worker'
 export type StudioRecordRole = StudioRole | 'document-worker' | 'draft-worker' | 'study-worker' | 'advisor' | 'subagent' | 'legacy'
 export type StudioWorkerPermission = 'read-only' | 'workspace-write'
+export type StudioTaskPermission = StudioWorkerPermission
 export const STUDIO_TASK_STATUSES = ['queued', 'running', 'waiting_approval', 'blocked', 'interrupted', 'cancelled', 'delivered'] as const
 export type StudioTaskStatus = typeof STUDIO_TASK_STATUSES[number]
 export const STUDIO_ACTIVE_TASK_STATUSES = ['queued', 'running', 'waiting_approval', 'blocked'] as const satisfies readonly StudioTaskStatus[]
@@ -102,6 +104,14 @@ export interface StudioCheckResult {
   /** 达到收据容量后仍统计省略条数，并用全部检查计算总体状态。 */
   omittedChecks?: number
   omittedChangedFiles?: number
+}
+/** 仅在关联交付消息上公开宿主证据；历史纯文本没有可推断的改动数或检查状态。 */
+export interface StudioDeliveryReceiptSummary extends Omit<StudioCheckResult, 'version'> {
+  taskId: string
+  taskDisplayCode: string
+  workspacePath: string | null
+  permission: StudioTaskPermission
+  legacySummary?: string
 }
 export interface StudioConsultation {
   consultationId: string; projectId: string | null; taskId: string | null; conversationId: string
@@ -136,6 +146,7 @@ export interface StudioTaskSummary {
   failureStreak?: number
   blockedReason?: StudioBlockedReason | null
   taskId: string
+  displayCode: string
   /** 项目任务由项目 Leader 负责；未立项任务由 Assistant 负责。 */
   projectId: string | null
   projectName: string | null
@@ -233,6 +244,12 @@ export interface StudioSelfUpdateRecord {
   pendingId?: string
   expiresAt?: number
   sourceHead?: string
+  /** 以下均为展示提示，不参与构建身份或更新授权校验。 */
+  baselineCommit?: string
+  baselineBuiltAt?: number
+  candidateCommit?: string
+  candidateSubject?: string
+  candidateBuiltAt?: number
   sourceFingerprint?: string
   failedPhase?: StudioSelfUpdatePhase
   failureCode?: StudioSelfUpdateFailureCode
@@ -275,6 +292,8 @@ export interface StudioPending {
   topicId?: string
   messageId?: string
   taskId?: string
+  taskDisplayCode?: string
+  selfUpdate?: StudioSelfUpdateRecord
   /** Read-only native task record when the action has no Studio timeline message. */
   recordSessionId?: string
   requester: string
@@ -292,6 +311,9 @@ export interface StudioPending {
 
 export interface StudioSessionRecord {
   id: string
+  projectName?: string
+  taskDisplayCode?: string
+  taskTitle?: string
   conversationId: string
   role: StudioRecordRole
   readonlyLegacy?: boolean

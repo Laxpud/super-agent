@@ -1,12 +1,14 @@
 import { studioAssetSummary, type StudioAssetManager } from './assets.ts'
+import { updateRecordView } from './self-update-ledger.ts'
+import { formatUpdateConfirmation } from './presentation.ts'
 import { StudioError } from './pending.ts'
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { studioGuardAudits, studioRecordRole, studioRecords, studioSession } from './domain.ts'
+import { studioDeliveryReceipts, studioGuardAudits, studioRecordRole, studioRecords, studioSession, studioTaskStatusLabel } from './domain.ts'
 import {
   ASSISTANT_CONVERSATION, SELF_UPDATE_PENDING_ID, GUARD_PENDING_PREFIX, GUARD_PENDING_TEXT_HINT, STUDIO_PAGE_SIZE, STUDIO_TEXT_LIMIT,
-  type StudioAssetSummary, type StudioArtifact, type StudioForwardStatus, type StudioForwardSummary, type StudioGuardAuditSummary,
-  type StudioMessage, type StudioModel, type StudioPage, type StudioPending, type StudioSend, type StudioSessionRecord, type StudioSettings, type StudioSource,
+  type StudioAssetSummary, type StudioArtifact, type StudioDeliveryReceiptSummary, type StudioForwardStatus, type StudioForwardSummary, type StudioGuardAuditSummary,
+  type StudioMessage, type StudioModel, type StudioPage, type StudioPending, type StudioSend, type StudioSessionRecord, type StudioSelfUpdateRecord, type StudioSettings, type StudioSource,
 } from './protocol.ts'
 
 export interface StudioFeishuInput {
@@ -24,6 +26,7 @@ export interface StudioFeishuInput {
 export type StudioPendingInput = Omit<StudioPending, 'recordSessionId'>
 
 export interface StudioFeishuDelivery {
+  receipt?: StudioDeliveryReceiptSummary
   outputs?: StudioAssetSummary[]
   guardApprovals?: StudioGuardAuditSummary[]
   guardInterceptions?: StudioGuardAuditSummary[]
@@ -373,6 +376,27 @@ export class StudioStore {
     }, false)
   }
 
+  /** 技术字段仍由各自账本持有；历史待办及 RETURNING 返回的行同样补齐展示信息。 */
+  private readonly decodePending = (row: PendingRow): StudioPending => {
+    const item = decodePending(row)
+    if (this.unifiedSessions && item.taskId) {
+      const code = this.db.prepare('SELECT display_code FROM studio_task WHERE task_id = ?').get(item.taskId)?.display_code
+      if (typeof code === 'string') item.taskDisplayCode = code
+    }
+    if (SELF_UPDATE_PENDING_ID.test(item.id) && this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='studio_self_update'").get()) {
+      const raw = this.db.prepare('SELECT record FROM studio_self_update WHERE update_id = ?').get(item.id.split(':')[1]!)?.record
+      if (typeof raw === 'string') {
+        const record = updateRecordView(JSON.parse(raw) as StudioSelfUpdateRecord)
+        if (record.pendingId === item.id) {
+          item.selfUpdate = record
+          // 旧确认正文含完整指纹；只在读取时替换已知模板，不改写历史消息或原授权记录。
+          if (item.detail.startsWith('当前发布指纹：')) item.detail = formatUpdateConfirmation(record)
+        }
+      }
+    }
+    return item
+  }
+
   private write<T>(operation: () => T, notify = true): T {
     this.assertActive()
     if (this.db.isTransaction) throw new Error('Studio mutations require a new transaction')
@@ -437,15 +461,20 @@ export class StudioStore {
     return studioGuardAudits(this.db, [taskId], true).get(taskId) ?? []
   }
 
-  private guardReceipts(row: MessageRow, byTask?: ReadonlyMap<string, StudioGuardAuditSummary[]>) {
-    if (!row.output_task_id) return {}
-    const audits = (byTask ?? studioGuardAudits(this.db, [row.output_task_id])).get(row.output_task_id) ?? []
-    const guardApprovals = audits.filter(item => item.decision === 'approve'), guardInterceptions = audits.filter(item => item.decision === 'deny')
-    return { ...(guardApprovals.length && { guardApprovals }), ...(guardInterceptions.length && { guardInterceptions }) }
+  private deliveryEvidence(taskIds: readonly string[]) {
+    return { audits: studioGuardAudits(this.db, taskIds), receipts: studioDeliveryReceipts(this.db, taskIds) }
   }
 
-  private view(row: MessageRow, byTask?: ReadonlyMap<string, StudioGuardAuditSummary[]>): StudioMessage {
-    const message = { ...decodeMessage(row), ...this.guardReceipts(row, byTask) }
+  private deliveryFields(row: MessageRow, byTask?: ReturnType<StudioStore['deliveryEvidence']>) {
+    if (!row.output_task_id) return {}
+    const evidence = byTask ?? this.deliveryEvidence([row.output_task_id])
+    const audits = evidence.audits.get(row.output_task_id) ?? [], receipt = evidence.receipts.get(row.output_task_id)
+    const guardApprovals = audits.filter(item => item.decision === 'approve'), guardInterceptions = audits.filter(item => item.decision === 'deny')
+    return { ...(receipt && { receipt }), ...(guardApprovals.length && { guardApprovals }), ...(guardInterceptions.length && { guardInterceptions }) }
+  }
+
+  private view(row: MessageRow, byTask?: ReturnType<StudioStore['deliveryEvidence']>): StudioMessage {
+    const message = { ...decodeMessage(row), ...this.deliveryFields(row, byTask) }
     const assets = row.role === 'user' ? this.assets?.list({ messageId: row.id, direction: 'input' }).map(studioAssetSummary) : this.deliveredAssets(row.id)
     return assets?.length ? { ...message, assets } : message
   }
@@ -604,8 +633,8 @@ export class StudioStore {
     const rows = this.db.prepare(`${MESSAGES} WHERE m.conversation_id = ? AND m.topic_id IS ? ${before === undefined ? '' : 'AND m.sequence < ?'}
       ORDER BY m.sequence DESC LIMIT ?`).all(conversationId, topicId ?? null, ...(before === undefined ? [] : [before]), STUDIO_PAGE_SIZE + 1) as unknown as MessageRow[]
     const taskIds = rows.slice(0, STUDIO_PAGE_SIZE).flatMap(row => row.output_task_id ? [row.output_task_id] : [])
-    const audits = studioGuardAudits(this.db, taskIds)
-    return page(rows, row => this.view(row, audits), row => row.sequence, true)
+    const evidence = this.deliveryEvidence(taskIds)
+    return page(rows, row => this.view(row, evidence), row => row.sequence, true)
   }
 
   /** 即使长轮次的原请求已经翻出最新页，也保留该时间线的工作态；不跨话题选择。 */
@@ -626,7 +655,7 @@ export class StudioStore {
       WHERE p.conversation_id = ? AND (p.id IN anchors OR p.message_id IN anchors OR (p.state = 'pending' AND
         (COALESCE(p.topic_id, m.topic_id) IS ? OR (? IS NULL AND p.topic_id = m.id AND m.topic_id IS NULL))))
       ORDER BY p.sequence`).all(JSON.stringify(messages.map(message => message.id)), conversationId, topicId ?? null, topicId ?? null) as unknown as PendingRow[]
-    return rows.map(decodePending)
+    return rows.map(this.decodePending)
   }
 
   startMessage(id: string, sessionId: string, parallel = false): void {
@@ -823,7 +852,7 @@ export class StudioStore {
       const expired = this.db.prepare(`UPDATE agent_studio_pending SET state = 'expired', answer = NULL, answered_by = NULL
         WHERE state = 'pending' AND kind IN ('confirmation', 'question') RETURNING *`).all() as unknown as PendingRow[]
       for (const row of expired) {
-        this.updateConfirmationNotice(decodePending(row))
+        this.updateConfirmationNotice(this.decodePending(row))
         this.enqueuePendingUpdate(row.id)
       }
     })
@@ -882,9 +911,9 @@ export class StudioStore {
         this.db.prepare(`UPDATE agent_studio_pending SET conflict_json=?, title=?, detail=?, options=?, mobile=?, accepts_text=0 WHERE id=?`)
           .run(JSON.stringify(item.conflict), item.title, item.detail, JSON.stringify(item.options), item.mobile, item.id)
         this.enqueuePendingUpdate(item.id)
-        return decodePending(this.pendingRow(item.id)!)
+        return this.decodePending(this.pendingRow(item.id)!)
       }
-      return decodePending(existing)
+      return this.decodePending(existing)
     }
     requireTime(item.createdAt, 'pending item timestamp')
     this.db.prepare(`INSERT INTO agent_studio_pending (id, kind, conversation_id, topic_id, message_id, task_id, requester,
@@ -907,26 +936,26 @@ export class StudioStore {
       const parent = item.kind === 'question' && item.conversationId === ASSISTANT_CONVERSATION ? item.messageId ?? item.topicId : undefined
       this.enqueue(binding.generation, 'pending', null, item.id, parent)
     }
-    return decodePending(this.pendingRow(item.id)!)
+    return this.decodePending(this.pendingRow(item.id)!)
   }
 
   pendingItem(id: string): StudioPending | undefined {
     this.assertReadable()
     const row = this.pendingRow(id)
-    return row && decodePending(row)
+    return row && this.decodePending(row)
   }
 
   /** 文字确认必须找全当前候选，不能因为分页截断就把多个匹配误判成唯一。 */
   openConfirmations(): StudioPending[] {
     this.assertReadable()
     return (this.db.prepare(`SELECT * FROM agent_studio_pending WHERE state = 'pending' AND kind = 'confirmation'
-      ORDER BY sequence DESC`).all() as unknown as PendingRow[]).map(decodePending)
+      ORDER BY sequence DESC`).all() as unknown as PendingRow[]).map(this.decodePending)
   }
 
   recentDecisions(): StudioPending[] {
     this.assertReadable()
     return (this.db.prepare(`SELECT * FROM agent_studio_pending WHERE state <> 'pending' AND kind = 'confirmation'
-      ORDER BY sequence DESC LIMIT ?`).all(STUDIO_PAGE_SIZE) as unknown as PendingRow[]).map(decodePending)
+      ORDER BY sequence DESC LIMIT ?`).all(STUDIO_PAGE_SIZE) as unknown as PendingRow[]).map(this.decodePending)
   }
 
   feishuOutboxBusy(): boolean {
@@ -946,7 +975,7 @@ export class StudioStore {
     this.assertReadable()
     const rows = this.db.prepare(`SELECT * FROM agent_studio_pending WHERE kind = 'blocked' AND (state = 'pending') = 1
       ORDER BY sequence DESC`).all() as unknown as PendingRow[]
-    return rows.map(decodePending)
+    return rows.map(this.decodePending)
   }
 
   /** Pack priority in the low bit so a cursor can cross into history even if the boundary item was just settled. */
@@ -956,7 +985,7 @@ export class StudioStore {
       ${before === undefined ? '' : "WHERE ((state = 'pending'), sequence) < (?, ?)"}
       ORDER BY (state = 'pending') DESC, sequence DESC LIMIT ?`)
       .all(...(before === undefined ? [] : [before % 2, Math.floor(before / 2)]), STUDIO_PAGE_SIZE + 1) as unknown as PendingRow[]
-    return page(rows, decodePending, row => row.sequence * 2 + Number(row.state === 'pending'))
+    return page(rows, this.decodePending, row => row.sequence * 2 + Number(row.state === 'pending'))
   }
 
   settlePending(id: string, status: PendingDecision, answer?: string, answeredBy?: StudioPending['answeredBy']): StudioPending | undefined {
@@ -970,7 +999,7 @@ export class StudioStore {
     const row = this.db.prepare(`UPDATE agent_studio_pending SET state = ?, answer = ?, answered_by = ?
       WHERE id = ? AND state = 'pending' RETURNING *`).get(status, answer ?? null, answeredBy ?? null, id) as unknown as PendingRow | undefined
     if (!row) return undefined
-    const item = decodePending(row)
+    const item = this.decodePending(row)
     this.updateConfirmationNotice(item)
     this.enqueuePendingUpdate(id)
     return item
@@ -1120,7 +1149,7 @@ export class StudioStore {
     const binding = this.binding(scope)
     const delivery = binding && this.sentRemote(binding.generation, remoteId)
     const item = delivery?.kind === 'pending' && delivery.pending_id ? this.pendingRow(delivery.pending_id) : undefined
-    return item && decodePending(item)
+    return item && this.decodePending(item)
   }
 
   /** Claim one send before handing it to the asynchronous transport. Leave dependent writes waiting for an in-flight anchor. */
@@ -1154,13 +1183,18 @@ export class StudioStore {
         let delivery: StudioFeishuDelivery
         if (row.kind === 'message') {
           const message = this.messageRow(row.message_id!)!
-          const text = message.quote_text === null ? message.text : `引用：${message.quote_text}\n\n${message.text}`
+          let text = message.quote_text === null ? message.text : `引用：${message.quote_text}\n\n${message.text}`
+          // 项目交付在 Web 与正文共用一个消息 ID；飞书仍只允许发送宿主状态和证据，不能镜像项目原文。
+          if (message.conversation_id !== ASSISTANT_CONVERSATION && message.channel === 'studio' && message.output_task_id) {
+            const task = this.db.prepare('SELECT display_code, title, status FROM studio_task WHERE task_id = ?').get(message.output_task_id)
+            text = task ? `${task.display_code} · ${task.title}（${studioTaskStatusLabel[task.status as keyof typeof studioTaskStatusLabel]}）` : '项目任务状态已更新。'
+          }
           const outputs = this.deliveredAssets(message.id)
-          delivery = { id: row.id, kind: row.kind, text, ...(outputs.length > 0 && { outputs }), ...this.guardReceipts(message),
+          delivery = { id: row.id, kind: row.kind, text, ...(outputs.length > 0 && { outputs }), ...this.deliveryFields(message),
             channel: message.channel === 'gui' ? 'gui' : 'studio',
             ...(row.parent_remote !== null && { parentId: row.parent_remote, ...(message.topic_id === null ? { inThread: false } : {}) }) }
         } else {
-          const pending = decodePending(this.pendingRow(row.pending_id!)!)
+          const pending = this.decodePending(this.pendingRow(row.pending_id!)!)
           delivery = { id: row.id, kind: row.kind, pending, ...(row.parent_remote !== null && { parentId: row.parent_remote }),
             ...(row.card_remote !== null && { cardMessageId: row.card_remote }) }
         }

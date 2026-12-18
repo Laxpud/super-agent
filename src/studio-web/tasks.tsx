@@ -1,15 +1,17 @@
 /** 任务账本以对话和生命周期筛选；宿主收据与原请求和交付正文分开展示。 */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ASSISTANT_CONVERSATION, isStudioTaskActive, type StudioCheckResult, type StudioConsultation, type StudioPage, type StudioTaskConcurrencySummary, type StudioTaskScope, type StudioTaskSummary } from '../studio/protocol.ts'
+import { ASSISTANT_CONVERSATION, isStudioTaskActive, type StudioConsultation, type StudioPage, type StudioTaskConcurrencySummary, type StudioTaskScope, type StudioTaskSummary } from '../studio/protocol.ts'
+import { formatTaskLabel } from '../studio/presentation.ts'
 import { AssetCard } from './assets.tsx'
 import { StudioApiError } from './api.ts'
 import { snippet } from './drafts.ts'
+import { CheckEvidence } from './receipt.tsx'
 import { GuardAudits } from './guard-audits.tsx'
 import { createQuery, nextPage, useQuery, type StudioQuery } from './query.ts'
-import { Button, FailureNotice, PageHeading, QueryStatus, Time, projectById, useAction, useStudio, type TasksView } from './ui.tsx'
+import { Button, FailureNotice, PageHeading, QueryStatus, TechDetails, Time, projectById, useAction, useStudio, type TasksView } from './ui.tsx'
 
 const scopes = ['all', 'active', 'terminal'] as const satisfies readonly StudioTaskScope[]
-type TaskListItem = Pick<StudioTaskSummary, 'taskId' | 'title' | 'status' | 'requestText' | 'projectId' | 'projectName' | 'permission' | 'updatedAt' | 'workspacePath' | 'authorizationVersion'>
+type TaskListItem = Pick<StudioTaskSummary, 'taskId' | 'displayCode' | 'title' | 'status' | 'requestText' | 'projectId' | 'projectName' | 'permission' | 'updatedAt' | 'workspacePath' | 'authorizationVersion'>
 const inScope = (task: TaskListItem, scope: StudioTaskScope): boolean => scope === 'all' || isStudioTaskActive(task.status) === (scope === 'active')
 
 function TaskStatus({ status }: { status: StudioTaskSummary['status'] }) {
@@ -21,13 +23,13 @@ function TaskStatus({ status }: { status: StudioTaskSummary['status'] }) {
 
 function ProjectName({ task }: { task: TaskListItem }) {
   const { t, state } = useStudio()
-  return task.projectId ? task.projectName ?? projectById(state, task.projectId)?.name ?? task.projectId : t('unassignedProject')
+  return task.projectId ? task.projectName ?? projectById(state, task.projectId)?.name ?? t('unknownProject') : t('unassignedProject')
 }
 
 function TaskRow({ task, selected, choose }: { task: TaskListItem; selected: boolean; choose: () => void }) {
   const { t } = useStudio()
   return <button className="as-record-row as-task-row" type="button" aria-pressed={selected} onClick={choose}>
-    <span className="as-task-row-title"><strong>{task.title || t('task', { id: task.taskId })}</strong><TaskStatus status={task.status} /></span>
+    <span className="as-task-row-title"><span><code>{task.displayCode}</code> <strong>{task.title}</strong></span><TaskStatus status={task.status} /></span>
     {task.requestText && <span className="as-task-snippet">{snippet(task.requestText)}</span>}
     <span className="as-meta"><strong><ProjectName task={task} /></strong><span>{t(`permission.${task.permission}`)}</span>
       <Time value={task.updatedAt} /></span>
@@ -35,44 +37,17 @@ function TaskRow({ task, selected, choose }: { task: TaskListItem; selected: boo
   </button>
 }
 
-function CheckStatus({ status }: { status: StudioCheckResult['overallCheckStatus'] }) {
-  const { t } = useStudio()
-  return <span className="as-pill" data-tone={status === 'passed' ? 'success' : status === 'failed' ? 'error' : undefined}>
-    <span className="as-dot" aria-hidden="true" />{t(`checkStatus.${status}`)}</span>
-}
-
 function CheckReceipt({ value }: { value: StudioTaskSummary['checkResult'] }) {
   const { t } = useStudio()
   return <section className="as-fields as-task-section">
     <h4>{t('checkReceipt')}</h4>
     {value === null ? <p className="as-muted">{t('noReceipt')}</p> : typeof value === 'string'
-      ? <p className="as-message-text">{value}</p> : <>
-        <div className="as-meta">{t('overallCheckStatus')} <CheckStatus status={value.overallCheckStatus} /></div>
-        <strong>{t('changedFiles')}</strong>
-        {value.changedFiles.length ? <ul className="as-task-files">{value.changedFiles.map((file, index) => <li key={index}>
-          <code>{file.path}</code> <span className="as-muted">{t(`fileAction.${file.action}`)}</span>
-        </li>)}</ul> : <p className="as-muted">{t('noChangedFiles')}</p>}
-        {!!value.omittedChangedFiles && <p className="as-muted">{t('omittedFiles', { count: value.omittedChangedFiles })}</p>}
-        <strong>{t('commandChecks')}</strong>
-        {!value.checks.length && <p className="as-muted">{t('noChecks')}</p>}
-        {value.checks.map((check, index) => <details key={index} className="as-artifact">
-          <summary><code>{check.command}</code> <CheckStatus status={check.status} />
-            <span className="as-muted"> {t('checkExitCode', { code: check.exitCode ?? t('unknownValue') })}</span></summary>
-          <div className="as-meta">
-            <span>{t('checkWorkdir')}: <code>{check.workdir}</code></span>
-            {check.signal && <span>{t('checkSignal', { signal: check.signal })}</span>}
-            {check.timedOut && <span>{t('checkTimedOut')}</span>}
-            {check.aborted && <span>{t('checkAborted')}</span>}
-          </div>
-          <pre className="as-message-text as-check-output" tabIndex={0} aria-label={t('checkOutput')}>{check.output || t('noOutput')}</pre>
-        </details>)}
-        {!!value.omittedChecks && <p className="as-muted">{t('omittedChecks', { count: value.omittedChecks })}</p>}
-      </>}
+      ? <p className="as-message-text">{value}</p> : <CheckEvidence value={value} />}
   </section>
 }
 
 function ShortCommit({ sha }: { sha: string }) {
-  return <code title={sha} aria-label={sha}>{sha.slice(0, 8)}</code>
+  return <code title={sha}>{sha.slice(0, 7)}</code>
 }
 
 function ConcurrencyReceipt({ value, patchName, focusPatch }: {
@@ -80,7 +55,7 @@ function ConcurrencyReceipt({ value, patchName, focusPatch }: {
 }) {
   const { t } = useStudio()
   if (value.mode === 'dir-lock') return value.waitingOnTaskId && <p><span className="as-pill" data-tone="warn">
-    {t('waitingOnWriter', { id: value.waitingOnTaskId })}</span></p>
+    {t('waitingOnWriter')}</span></p>
   const { mergeStatus, mergeCommit, conflictReason, conflictFiles } = value
   const tone = mergeStatus === 'conflict' ? 'error' : mergeStatus === 'merged' ? 'success'
     : mergeStatus === 'aborted' || mergeStatus === 'kept_branch' ? 'warn' : undefined
@@ -101,7 +76,7 @@ function ConcurrencyReceipt({ value, patchName, focusPatch }: {
     </>}
     {value.patchAssetId && <div className="as-actions">{patchName
       ? <Button onClick={focusPatch}>{t('viewTaskPatch', { name: patchName })}</Button>
-      : <span className="as-pill">{t('taskPatch')}: <code>{value.patchAssetId}</code></span>}</div>}
+      : <span className="as-pill">{t('taskPatch')}</span>}</div>}
   </section>
 }
 
@@ -162,17 +137,16 @@ function TaskDetail({ taskId, close, updated, stopped, refresh }: {
     }
   })
   return <article className="as-card as-task-detail" aria-label={t('taskDetails')}>
-    <header className="as-task-row-title"><h3 ref={heading} tabIndex={-1}>{task?.title || t('taskDetails')}</h3>
+    <header className="as-task-row-title"><h3 ref={heading} tabIndex={-1}>{task ? formatTaskLabel(task) : t('taskDetails')}</h3>
       <Button onClick={close}>{t('closeDetails')}</Button></header>
     <QueryStatus query={result} reload={query.reload} />
     {action.failure !== undefined && <FailureNotice failure={action.failure} />}
     {task && <>
       <dl className="as-facts">
-        <div><dt>{t('taskId')}</dt><dd><code>{task.taskId}</code></dd></div>
         <div><dt>{t('owningProject')}</dt><dd><ProjectName task={task} /></dd></div>
         <div><dt>{t('taskOwner')}</dt><dd>{t(task.projectId ? 'taskProjectLeader' : 'assistant')}</dd></div>
         <div><dt>{t('taskExecutor')}</dt><dd>{task.workerSessionId
-          ? <>{t('taskWorker')} <code>{task.workerSessionId}</code></> : t('taskExecutorUnassigned')}</dd></div>
+          ? t('taskWorker') : t('taskExecutorUnassigned')}</dd></div>
         <div><dt>{t('projectWorkspace')}</dt><dd><code>{task.workspacePath ?? t('noWorkspace')}</code></dd></div>
         <div><dt>{t('taskPermission')}</dt><dd>{t(`permission.${task.permission}`)} <code>{task.permission}</code></dd></div>
         <div><dt>{t('authorizationVersion')}</dt><dd>{task.authorizationVersion}</dd></div>
@@ -206,6 +180,9 @@ function TaskDetail({ taskId, close, updated, stopped, refresh }: {
       <section className="as-fields as-task-section"><h4>{t('resultSummary')}</h4>
         <p className={task.resultSummary ? 'as-message-text' : 'as-muted'}>{task.resultSummary ?? t('noTaskResult')}</p>
       </section>
+      <TechDetails fields={{ taskId: task.taskId, workerSessionId: task.workerSessionId, sourceSessionId: task.sourceSessionId,
+        projectId: task.projectId, baseCommit: task.concurrency?.baseCommit, mergeCommit: task.concurrency?.mergeCommit,
+        waitingOnTaskId: task.concurrency?.waitingOnTaskId, patchAssetId: patchId }} />
     </>}
   </article>
 }
@@ -249,8 +226,8 @@ export function Tasks({ view }: { view: TasksView }) {
   const load = useCallback<LoadTasks>((before, signal) => call('tasks', { scope, conversationId, before }, signal), [call, scope, conversationId])
   const pages = useMemo(() => new Set<TaskListQuery>(), [load])
   const [refreshed, setRefreshed] = useState(() => new Map<string, TaskListItem>())
-  const updated = useCallback(({ taskId, title, status, requestText, projectId, projectName, permission, updatedAt, workspacePath, authorizationVersion }: StudioTaskSummary) => {
-    setRefreshed(current => new Map(current).set(taskId, { taskId, title, status, requestText, projectId, projectName, permission, updatedAt, workspacePath, authorizationVersion }))
+  const updated = useCallback(({ taskId, displayCode, title, status, requestText, projectId, projectName, permission, updatedAt, workspacePath, authorizationVersion }: StudioTaskSummary) => {
+    setRefreshed(current => new Map(current).set(taskId, { taskId, displayCode, title, status, requestText, projectId, projectName, permission, updatedAt, workspacePath, authorizationVersion }))
   }, [])
   const refresh = () => { for (const query of pages) query.reload(); reloadState() }
   const stopped = (task: StudioTaskSummary) => { updated(task); refresh() }
@@ -272,7 +249,7 @@ export function Tasks({ view }: { view: TasksView }) {
         <select value={conversationId ?? ''} onChange={event => open({ kind: 'tasks', scope, conversationId: event.currentTarget.value || undefined }, true)}>
           <option value="">{t('allConversations')}</option><option value={ASSISTANT_CONVERSATION}>{t('assistant')}</option>
           {conversationId && conversationId !== ASSISTANT_CONVERSATION && !projects.some(project => project.id === conversationId)
-            && <option value={conversationId}>{conversationId}</option>}
+            && <option value={conversationId}>{t('unknownProject')}</option>}
           {projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
         </select>
       </label>

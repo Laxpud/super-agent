@@ -4,6 +4,7 @@ import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, open
 import { devNull } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
+import { normalizeTaskCode } from '../studio/presentation.ts'
 import { protectedHostRoots, workspaceGitConfigSafe } from './workspace.ts'
 
 export type GitConcurrentMergeMode = 'auto-merge' | 'keep-branch'
@@ -203,6 +204,23 @@ export class WorkspaceConcurrencyManager {
     this.#db.prepare('UPDATE studio_task_worktree SET patch_asset_id=?, updated_at=? WHERE task_id=?').run(assetId, Date.now(), taskId)
   }
 
+  /** 独立资源管理器可没有任务表；受管任务的分支名必须从同一账本读取，不能信任调用者拼出的分支。 */
+  #taskCode(taskId: string): string | undefined {
+    if (!this.#db.prepare("SELECT 1 FROM pragma_table_info('studio_task') WHERE name='display_code'").get()) return
+    const row = this.#db.prepare('SELECT display_code FROM studio_task WHERE task_id=?').get(taskId)
+    if (!row) return
+    const code = normalizeTaskCode(String(row.display_code))
+    if (!code) throw new Error('Invalid Studio task display code')
+    return code
+  }
+
+  #ownsBranch({ taskId, branchName }: GitWorktreeLease): boolean {
+    const old = `studio/task-${safeTaskId(taskId).slice(0, 16)}`
+    if (branchName.replace(/-e[1-9]\d*$/u, '') === old || branchName === old) return true
+    const code = this.#taskCode(taskId)
+    return !!code && branchName.replace(/-r[1-9]\d*$/u, '') === `studio/${code}`
+  }
+
   prepareGitWorktree({ taskId, resource, mergeMode }: { taskId: string; resource: WorkspaceResourceInfo; mergeMode: GitConcurrentMergeMode }): GitWorktreeLease {
     if (resource.kind !== 'git' || !resource.hasCommits || !resource.headCommit) throw new Error('Git worktree requires a committed base; use a directory lock')
     const { repoRoot, headCommit: baseCommit, targetBranch, relativeSubpath } = resource
@@ -214,10 +232,11 @@ export class WorkspaceConcurrencyManager {
     if (realpathSync(this.#worktrees) !== this.#worktrees) throw new Error('Managed worktree directory changed')
     const prior = this.getTaskWorktree(taskId)
     if (prior?.mergeStatus === 'active') throw new Error('Task already has an active worktree')
-    const id = safeTaskId(taskId), stem = `studio/task-${id.slice(0, 16)}`
-    let branchName: string, worktreePath: string, epoch = prior ? 1 + Number(prior.branchName.slice(stem.length).replace(/^-e/u, '') || 1) : 1
+    const id = safeTaskId(taskId), code = this.#taskCode(taskId), stem = `studio/${code ?? `task-${id.slice(0, 16)}`}`
+    let branchName: string, worktreePath: string, epoch = prior ? 1 + Number(/-[re](\d+)$/u.exec(prior.branchName)?.[1] ?? 1) : 1
     do {
-      const suffix = epoch === 1 ? '' : `-e${epoch}`
+      if (!Number.isSafeInteger(epoch)) throw new Error('Invalid Studio worktree retry epoch')
+      const suffix = epoch === 1 ? '' : `-${code ? 'r' : 'e'}${epoch}`
       branchName = stem + suffix; worktreePath = join(this.#worktrees, id + suffix); epoch++
     } while (lstatSync(worktreePath, { throwIfNoEntry: false }) || prior?.branchName === branchName
       || optionalGit(repoRoot, 'show-ref', '--verify', '--quiet', `refs/heads/${branchName}`) !== null)
@@ -257,7 +276,7 @@ export class WorkspaceConcurrencyManager {
   /** 删除前双向核验 Git 登记与私有目录，避免替换后的目录、分支或 .git 指针被当成租约现场。 */
   #registered(lease: GitWorktreeLease): boolean {
     const { worktreePath, repoRoot, branchName } = lease
-    if (dirname(worktreePath) !== this.#worktrees || worktreePath === repoRoot || !branchName.startsWith('studio/task-')) throw new Error('Invalid managed lease')
+    if (dirname(worktreePath) !== this.#worktrees || worktreePath === repoRoot || !this.#ownsBranch(lease)) throw new Error('Invalid managed lease')
     const records = git(repoRoot, 'worktree', 'list', '--porcelain', '-z').split('\0\0').map(record => record.split('\0'))
     const record = records.find(fields => fields[0] === `worktree ${worktreePath}`)
     if (!record) return false
@@ -355,9 +374,8 @@ export class WorkspaceConcurrencyManager {
 
   /** 只删除该任务收尾时保留的同一分支。若用户移动了分支、另行签出或缺少补丁回执，则拒绝丢弃。 */
   discardTaskBranch(taskId: string, savedPatchSha256?: string): void {
-    const lease = this.getTaskWorktree(taskId), stem = `studio/task-${safeTaskId(taskId).slice(0, 16)}`
-    if (lease?.mergeStatus !== 'conflict' || !lease.patchAssetId
-      || !(lease.branchName === stem || lease.branchName.startsWith(stem) && /^-e[1-9]\d*$/u.test(lease.branchName.slice(stem.length)))) {
+    const lease = this.getTaskWorktree(taskId)
+    if (lease?.mergeStatus !== 'conflict' || !lease.patchAssetId || !this.#ownsBranch(lease)) {
       throw new Error('No verifiable preserved task branch and patch.')
     }
     this.#checkRepository(lease.repoRoot)

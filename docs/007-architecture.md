@@ -405,6 +405,7 @@ Approval drains existing work; the Linux controller holds a `flock` on the owner
 | `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |
 | `src/sources/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
 | `src/studio/protocol.ts` | Browser-safe conversation, task, project, pending-item and Session record contracts, with active and historical tool wire names |
+| `src/studio/presentation.ts` | Shared pure presentation helpers for Web and Feishu: task display codes, Session labels, readable self-update versions, human-readable guard interception copy, and compact delivery receipt summaries |
 | `src/studio/source.ts` | Allocates native Studio Session IDs and marks exact owner input separately from supplemental context |
 | `src/studio/store.ts` | The shared timeline, model CAS, pending decisions and Feishu outbox; transaction-aware pending operations join a task transition without opening a nested transaction |
 | `src/studio/assets.ts` | Manages the Stage B SQLite asset ledger (`reference` metadata and `managed` content-addressed blobs), path and symlink verification, safe content descriptors, and quota/retention GC |
@@ -439,6 +440,7 @@ Approval drains existing work; the Linux controller holds a `flock` on the owner
 | `src/studio-web/markdown.tsx` | Renders AI messages and artifacts as React elements with HTTP(S) links, literal HTML and copyable fenced code |
 | `src/studio-web/assets.tsx` | Renders timeline and task asset cards with on-demand text/image blob previews, safe binary downloads, and pinning |
 | `src/studio-web/tasks.tsx` | Unified task ledger by status scope and conversation, cursor paging, literal Host check receipts, direct stop and links to the read-only source or pending queue |
+| `src/studio-web/receipt.tsx` | Shared structured delivery receipt details component used by conversation timeline folds and task detail views |
 | `src/studio-web/guard-audits.tsx` | Renders chronological plain-text Semantic Guard audit entries with decision/risk pills, target summaries, reasons and owner authorization quotes for timeline strips and task details |
 | `src/studio-web/projects.tsx` | Project creation, archive navigation, epoch-checked management and Leader changes, and the project archive editor that becomes read only when archived |
 | `src/studio-web/preferences.tsx` | Global and project preferences, explicit creation, version-checked editing and confirmed forgetting |
@@ -538,6 +540,7 @@ Approval drains existing work; the Linux controller holds a `flock` on the owner
 | `tests/studio-stage-d-settings.spec.ts` | Stage D `gitConcurrentMergeMode` configuration defaults, legacy omission compatibility, explicit persistence, and validation |
 | `tests/studio-stage-d.spec.ts` | End-to-end Stage D concurrent Git worktree isolation, dirty-target and conflict refusal, managed snapshot retention, directory waiter cancellation/waking, and Guard-approved pre-write baseline checks |
 | `tests/studio-v2-polish.spec.ts` | V2 polish regressions: ancestor workspace binding for named files, Advisor activity/ceiling timeouts, semantic task-write authorization and supplement rechecks, read-only shell review and worktree inspection boundaries, durable Git conflict actions, and deduplicated hard-redline audit projections |
+| `tests/studio-v2-1.spec.ts` | V2.1 regression tests for task display codes, readable Sessions and self-updates, human-readable guard copy, structured delivery receipts, and unified cards |
 | `tests/studio-service.spec.ts`, `studio-feishu.spec.ts` | Shared conversation intake, page-scoped pending decisions, task blocker clearance, Card 2.0 size and reply receipts with offline network fixtures |
 | `tests/studio-feishu-message.spec.ts` | Feishu Card 2.0 local Markdown link sanitization and cross-card Markdown table splitting with repeated headers within the byte budget |
 | `tests/studio-markdown.spec.tsx` | Studio Markdown structure, copy feedback, literal HTML and local or unsafe link handling |

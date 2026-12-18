@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState, type Ref } from 'react'
 import type { StudioAssetSummary } from '../studio/protocol.ts'
 import { fetchAssetContent, setAssetPinned, StudioApiError } from './api.ts'
 import { createQuery, useQuery } from './query.ts'
-import { Button, FailureNotice, QueryStatus, useAction, useStudio } from './ui.tsx'
+import { Button, CopyTechId, FailureNotice, QueryStatus, useAction, useStudio } from './ui.tsx'
 
 export function formatBytes(bytes: number) {
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'] as const
@@ -80,6 +80,7 @@ export function AssetCard({ asset, onPinned, showSourcePath, mergePatchRef }: {
         if (receipt.assetId !== asset.assetId || receipt.pinned === asset.pinned) throw new StudioApiError('badResponse', 200)
         onPinned(receipt)
       })}>{t(asset.pinned ? 'assetPinned' : 'assetPin')}</Button>}
+      <CopyTechId value={asset.assetId} />
     </div>
     {action.failure !== undefined && <FailureNotice failure={action.failure} />}
     {preview && open && <AssetPreview asset={asset} />}

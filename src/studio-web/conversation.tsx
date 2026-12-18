@@ -2,6 +2,8 @@
 import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { ASSISTANT_CONVERSATION, STUDIO_TEXT_LIMIT, type StudioActivity, type StudioAssetSummary, type StudioMessage, type StudioPending, type StudioResult } from '../studio/protocol.ts'
 import { registerAssetReference, uploadAsset } from './api.ts'
+import { formatGuardApprovalTitle, parseLegacyReceiptText, summarizeGuardInterceptions } from '../studio/presentation.ts'
+import { DeliveryReceipt } from './receipt.tsx'
 import { AssetCard, formatBytes } from './assets.tsx'
 import { GuardAudits, GuardInterceptions } from './guard-audits.tsx'
 import { setSendKeyMode, useSendKeyMode } from './input-prefs.ts'
@@ -85,6 +87,12 @@ function Message({ message, group = 'single', quoteRole, inTopic = false, focuse
   const author = t(`role.${message.role}`)
   const delivery = message.feishuDelivery === 'sent' && !showSynced ? undefined : message.feishuDelivery
   const hasTools = !readOnly || !!message.source, hasStatus = !!(message.status || delivery)
+  const entries = message.guardInterceptions
+  const interception = entries?.length ? summarizeGuardInterceptions(entries) : undefined
+  // 用户粘贴的旧收据是对话内容，不应被误认成宿主证据。
+  const legacy = !message.receipt && message.role !== 'user' ? parseLegacyReceiptText(message.text) : undefined
+  const body = legacy?.bodyText ?? message.text
+  const text = (legacy || message.receipt) && !body.trim() ? t('receiptOnly') : body
   return <article ref={original} className="as-message" aria-label={author} data-role={message.role} data-message-id={message.id}
     data-group={group} data-channel={message.channel} data-focused={focused || undefined} tabIndex={focused ? -1 : undefined}>
     {first && <Avatar role={message.role} />}
@@ -95,9 +103,19 @@ function Message({ message, group = 'single', quoteRole, inTopic = false, focuse
         <Time value={message.createdAt} />
       </header>}
       <div className="as-bubble-wrap">
-        <div className="as-bubble">
+        <div className="as-bubble" data-card-tone={interception?.template}>
+          {interception && entries && <>
+            <header className="as-card-header">
+              <svg aria-hidden="true" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
+                <circle cx="10" cy="10" r="8" /><path d={interception.severity === 'error' ? 'M4.5 4.5l11 11' : 'M10 6v5m0 3v.1'} />
+              </svg>
+              <h3>{interception.title}</h3><span>{interception.subtitle}</span>
+            </header>
+            <GuardInterceptions entries={entries} />
+            <hr />
+          </>}
           {message.quote && <QuoteJump conversationId={message.conversationId} id={message.quote.messageId} text={message.quote.text} role={quoteRole} />}
-          {children ?? (message.text && (message.role === 'user' ? <div className="as-message-text">{message.text}</div> : <Markdown text={message.text} t={t} />))}
+          {children ?? (text && (message.role === 'user' ? <div className="as-message-text">{text}</div> : <Markdown text={text} t={t} />))}
           {message.assets?.map(asset => <AssetCard key={asset.assetId} asset={asset}
             onPinned={!readOnly && asset.storageMode === 'managed' && asset.state === 'available' ? onPinned : undefined} />)}
           {message.error && <p className="as-error">{message.error}</p>}
@@ -108,13 +126,13 @@ function Message({ message, group = 'single', quoteRole, inTopic = false, focuse
               <SourceButton source={artifact.source} />
             </details>)}
           </div>}
+          {(message.receipt || legacy) && <DeliveryReceipt receipt={message.receipt} legacyHeader={legacy?.legacyReceiptHeader} />}
+          {!!message.guardApprovals?.length && <details className="as-guard-disclosure">
+            <summary>{formatGuardApprovalTitle(message.guardApprovals.length)}</summary>
+            <GuardAudits entries={message.guardApprovals} />
+          </details>}
         </div>
       </div>
-      {!!message.guardApprovals?.length && <details className="as-guard-disclosure">
-        <summary>{message.guardApprovals.length === 1 ? t('guardApprovedOne') : t('guardApprovedMany', { count: message.guardApprovals.length })}</summary>
-        <GuardAudits entries={message.guardApprovals} />
-      </details>}
-      {!!message.guardInterceptions?.length && <GuardInterceptions entries={message.guardInterceptions} />}
       {(hasTools || hasStatus) && <div className="as-message-foot" data-has-status={hasStatus}>
         <div className="as-message-foot-row">
           {hasTools && <div className="as-message-tools"><div className="as-actions" role="group" aria-label={t('messageActions')}>

@@ -199,7 +199,7 @@ describe('Studio owner conversation and Feishu port', () => {
     const query = await f.send('list-active', '现在正在处理什么任务？')
     expect(query.status).toBe('completed')
     expect((await f.timeline()).items.filter(item => item.replyTo === query.id).map(item => item.text)).toEqual([
-      `Assistant 当前正在处理：\n- Wait for source · blocked（${blocked}）\n- Research in progress · running（${running}）`,
+      `Assistant 当前正在处理：\n- ${f.domain.task(blocked)!.displayCode} · Wait for source（受阻）\n- ${f.domain.task(running)!.displayCode} · Research in progress（执行中）`,
     ])
     expect(f.enqueue).not.toHaveBeenCalled()
   })

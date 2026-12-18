@@ -126,7 +126,7 @@ export class StudioService {
     }
     if (input.kind === 'active-work') {
       const active = this.domain.studioActiveTasks()
-        .map(task => `${task.title} · ${task.status}（${task.taskId}）`).concat(this.sessions.activeWork())
+        .map(task => `${task.displayCode} · ${task.title}（${studioTaskStatusLabel[task.status]}）`).concat(this.sessions.activeWork())
       this.reply(message.id, active.length ? `Assistant 当前正在处理：\n${active.map(item => `- ${item}`).join('\n')}`
         : 'Assistant 当前没有在处理的请求。')
       return
@@ -137,7 +137,7 @@ export class StudioService {
       const task = this.domain.task(input.taskId)
       if (!task || (message.conversationId !== ASSISTANT_CONVERSATION && message.conversationId !== task.projectId)) {
         this.reply(message.id, '没有找到对应的任务。未停止任何工作。')
-      } else if (this.sessions.stopTask(task.taskId)) this.reply(message.id, `已停止任务 ${task.taskId}，其他任务不受影响。`)
+      } else if (this.sessions.stopTask(task.taskId)) this.reply(message.id, `已停止任务 ${task.displayCode}，其他任务不受影响。`)
       else this.reply(message.id, '该任务不再运行，没有改变任何工作。')
       return
     }
@@ -193,8 +193,8 @@ export class StudioService {
       const validRoom = message.conversationId === ASSISTANT_CONVERSATION || task?.projectId === message.conversationId
       if (task && validRoom) {
         if (this.sessions.stopTask(task.taskId)) {
-          if (control.kind === 'redirect') this.reply(message.id, `任务 ${task.taskId} 已停止。请另发明确的新请求；不会沿用旧任务授权。`)
-          else this.reply(message.id, `已停止任务 ${task.taskId}，其他任务不受影响。`)
+          if (control.kind === 'redirect') this.reply(message.id, `任务 ${task.displayCode} 已停止。请另发明确的新请求；不会沿用旧任务授权。`)
+          else this.reply(message.id, `已停止任务 ${task.displayCode}，其他任务不受影响。`)
         } else this.reply(message.id, '该任务不再运行，没有改变任何工作。')
         return
       }
@@ -246,7 +246,7 @@ export class StudioService {
     const messageStage = { queued: '排队中', running: '执行中', completed: '对话已处理（不等于任务已交付）', failed: '处理失败', interrupted: '已中断' } as const
     return [`已受理登记（${status.messageId}）${status.messageStatus ? ` · ${messageStage[status.messageStatus]}` : ''}`,
       ...(status.forward ? [`项目「${status.forward.projectName}」 · ${stage[status.forward.status]}（${status.forward.forwardId}）`] : []),
-      ...status.tasks.map(task => `任务 ${task.taskId} · ${studioTaskStatusLabel[task.status]} · ${task.title}`)].join('\n')
+      ...status.tasks.map(task => `任务 ${task.displayCode} · ${studioTaskStatusLabel[task.status]} · ${task.title}`)].join('\n')
   }
 
   private ownerWorkQuery(message: StudioMessage, query: Extract<OwnerInput, { kind: 'work-query' }>['query']): void {
@@ -254,13 +254,13 @@ export class StudioService {
     if (kind === 'tasks') {
       const room = message.conversationId === ASSISTANT_CONVERSATION ? undefined : message.conversationId
       const tasks = this.domain.tasks(room).items.slice(0, 10)
-      this.reply(message.id, tasks.map(task => `${task.taskId} · ${studioTaskStatusLabel[task.status]} · ${task.title}`).join('\n') || '没有已登记的任务。')
+      this.reply(message.id, tasks.map(task => `${task.displayCode} · ${studioTaskStatusLabel[task.status]} · ${task.title}`).join('\n') || '没有已登记的任务。')
       return
     }
     if (kind === 'task') {
       const task = id && this.domain.task(id)
       this.reply(message.id, task && (message.conversationId === ASSISTANT_CONVERSATION || message.conversationId === task.projectId)
-        ? `任务 ${task.taskId} · ${studioTaskStatusLabel[task.status]} · ${task.title}` : '没有找到对应的任务。')
+        ? `任务 ${task.displayCode} · ${studioTaskStatusLabel[task.status]} · ${task.title}` : '没有找到对应的任务。')
       return
     }
     if (id && /^om_/u.test(id) && message.conversationId === ASSISTANT_CONVERSATION) {
@@ -347,8 +347,8 @@ export class StudioService {
     if (!item || message.createdAt < item.createdAt) return '没有找到对应的当前拦截事项，未改变任何任务。'
     try {
       this.sessions.answer(item.id, action, message.channel === 'feishu' ? 'feishu' : 'gui', 'text')
-      return action === GUARD_PENDING_CHOICES[0] ? `已取消任务 ${item.taskId}，原执行不会重启。`
-        : `已解除任务 ${item.taskId} 的等待，不重放被拒动作。如需继续，请另发合规范围的新请求。`
+      return action === GUARD_PENDING_CHOICES[0] ? `已取消任务 ${item.taskDisplayCode ?? ''}，原执行不会重启。`
+        : `已解除任务 ${item.taskDisplayCode ?? ''} 的等待，不重放被拒动作。如需继续，请另发合规范围的新请求。`
     } catch (error) {
       if (error instanceof StudioError) return '该拦截事项已经处理或失效，未改变任何任务。'
       throw error
@@ -395,7 +395,7 @@ export class StudioService {
     const count = this.store.pendingCount()
     const items = this.store.pending().items.filter(item => item.state === 'pending').slice(0, 10)
     const summary = !count ? '目前没有待你处理的事项。' : [`还有 ${count} 项待你处理：`, ...items.map((item, index) =>
-      `${index + 1}. ${item.requester} — ${item.title.slice(0, 160)}${item.taskId ? `（任务 ${item.taskId}）` : ''}`
+      `${index + 1}. ${item.requester} — ${item.title.slice(0, 160)}${item.taskDisplayCode ? `（任务 ${item.taskDisplayCode}）` : ''}`
       + (item.kind === 'confirmation' ? ` · 待你确认（${item.id}）` : '')),
     ...(items.some(item => item.kind === 'confirmation' && !item.id.startsWith(GUARD_PENDING_PREFIX))
       ? ['可直接回复对应的确认消息说「批准」或「拒绝」，也可以在私聊说清决定和事项。'] : []),
@@ -562,12 +562,12 @@ export class StudioService {
     },
     consultations: ({ conversationId, taskId, before }) => this.domain.consultations(conversationId, taskId, before),
     task: ({ taskId }) => {
-      const task = this.task(taskId), consultations = this.domain.consultations(task.conversationId, taskId)
+      const task = this.task(taskId), consultations = this.domain.consultations(task.conversationId, task.taskId)
       return consultations.items.length ? { ...task, consultations } : task
     },
     stopTask: ({ taskId }) => {
-      this.task(taskId)
-      if (!this.sessions.stopTask(taskId)) throw new StudioError('TASK_NOT_ACTIVE', 'This task is no longer active.', 409)
+      const task = this.task(taskId)
+      if (!this.sessions.stopTask(task.taskId)) throw new StudioError('TASK_NOT_ACTIVE', 'This task is no longer active.', 409)
       return this.task(taskId)
     },
     pending: ({ before }) => {

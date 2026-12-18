@@ -4,6 +4,7 @@ import { accessSync, appendFileSync, constants, lstatSync, mkdirSync, readFileSy
 import { homedir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { canonicalDirectory, verifyRelease, within } from './self-update-files.ts'
+import { formatCommitSubject } from './presentation.ts'
 
 const gateScripts = {
   typecheck: 'tsc --noEmit', test: 'vitest run', build: 'tsdown', check: 'pnpm typecheck && pnpm test && pnpm build',
@@ -37,7 +38,7 @@ export function verifySource(root: string): void {
 }
 
 /** 复制 Git 跟踪和未忽略的工作树字节，包括实际未提交修改；不转移 git 元数据、忽略文件或现有产物。 */
-function snapshot(source: string, target: string, env: NodeJS.ProcessEnv): { sourceHead: string; sourceFingerprint: string } {
+function snapshot(source: string, target: string, env: NodeJS.ProcessEnv): Omit<PrecheckResult, 'exitCode'> {
   const git = executable('git', env)
   const run = (args: string[]) => execFileSync(git, ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
     '-C', source, ...args], { env, encoding: 'utf8', timeout: 10_000,
@@ -77,10 +78,13 @@ function snapshot(source: string, target: string, env: NodeJS.ProcessEnv): { sou
     if (now !== entriesDigest.get(path)) throw new Error('Studio source changed during snapshot')
   }
   verifySource(target)
-  return { sourceHead, sourceFingerprint: digest.digest('hex') }
+  let candidateSubject = ''
+  try { candidateSubject = formatCommitSubject(run(['show', '-s', '--format=%s', sourceHead, '--'])) }
+  catch { /* 摘要仅供展示，不能改变已验证的快照。 */ }
+  return { sourceHead, sourceFingerprint: digest.digest('hex'), ...(candidateSubject && { candidateSubject }) }
 }
 
-export interface PrecheckResult { exitCode: number | null; sourceHead: string; sourceFingerprint: string }
+export interface PrecheckResult { exitCode: number | null; sourceHead: string; sourceFingerprint: string; candidateSubject?: string }
 export type RunStudioPrecheck = (source: string, workspace: string, log: string, buildId: string, signal: AbortSignal) => Promise<PrecheckResult>
 
 async function runCommand(path: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, log: string, signal: AbortSignal): Promise<number | null> {

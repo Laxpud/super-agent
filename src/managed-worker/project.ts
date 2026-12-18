@@ -2,6 +2,7 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
 import { studioTaskText, type StudioProjectRoute } from '../studio/domain.ts'
+import { normalizeTaskCode } from '../studio/presentation.ts'
 import type { StudioSessions } from '../studio/sessions.ts'
 import type { StudioWorkerPermission } from '../studio/protocol.ts'
 import { canonicalizeWorkspaceRoot, verifyWorkspaceIdentity, WorkspacePathError } from './workspace.ts'
@@ -125,8 +126,8 @@ export class StudioProjectControl {
       }
       if (verb === 'work') {
         const room = this.store.projects.currentLeader(agent.id)?.id
-        if (!value) return ok(this.store.tasks(room).items.map(task => `${task.taskId}: ${task.status} · ${task.title}`).join('\n') || 'No Studio tasks.')
-        const task = this.store.task(id.parse(value))
+        if (!value) return ok(this.store.tasks(room).items.map(task => `${task.displayCode}: ${task.status} · ${task.title}`).join('\n') || 'No Studio tasks.')
+        const task = this.store.task(normalizeTaskCode(value) ?? id.parse(value))
         return task && (role === 'assistant' || task.projectId === room) ? ok(studioTaskText(task)) : reject('No accessible Studio task.')
       }
       const archived = projectArchiveCommand(this.store.projectArchive, verb, value, allowed)

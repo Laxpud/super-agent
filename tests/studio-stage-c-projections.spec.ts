@@ -150,15 +150,18 @@ it('preserves confirmation commands, targets and risk literally, and appends app
     expect(sendCard.mock.calls[0]![2]).toMatchObject({ schema: '2.0', body: { elements: expect.arrayContaining([block(command), block(`Guard 风险说明：${risk}`)]) } })
     expect(sendText).toHaveBeenCalledTimes(1)
     expect(sendText.mock.calls[0]![2]).toContain(detail); expect(sendText.mock.calls[0]![2]).toContain(risk)
-    const footer = '已由 Guard 自动放行 2 项动作，详见任务收据'
+    const footer = 'Guard 已自动放行 2 项操作'
     const cards = replies.mock.calls.map(call => call[2]); expect(cards).toHaveLength(tableCards.length + 1)
-    const panel = { tag: 'collapsible_panel', expanded: false, header: { title: { content: '已由 Guard 自动放行 2 项动作' } },
+    const panel = { tag: 'collapsible_panel', expanded: false, header: { title: { content: 'Guard 已自动放行 2 项操作' } },
       elements: [{ tag: 'markdown', content: expect.stringMatching(/write · report\.md.*Reason allow-1.*Update the report.*Reason allow-2/su) }] }
-    expect(cards[0]).toMatchObject({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: '完成' }, panel] } })
-    expect(cards.slice(1, -1)).toEqual(tableCards.slice(0, -1))
-    expect(cards.at(-1)).toMatchObject({ body: { elements: [...tableCards.at(-1)!.body.elements, panel] } })
+    const top = [{ tag: 'markdown' }, { tag: 'collapsible_panel', expanded: false, header: { title: { content: '查看技术详情' } } }, { tag: 'hr' }]
+    expect(cards[0]).toMatchObject({ schema: '2.0', header: { template: 'orange' }, body: { elements: [...top, { tag: 'markdown', content: '完成' }, panel] } })
+    expect(cards[1]).toMatchObject({ header: { template: 'orange' }, body: { elements: [...top, { tag: 'markdown' }] } })
+    expect(cards.at(-1)).toMatchObject({ body: { elements: [{ tag: 'markdown' }, panel] } })
+    const rows = cards.slice(1).map((card, i) => (card as { body: { elements: { content: string }[] } }).body.elements[i ? 0 : 3]!.content)
+    expect(rows.map((part, i) => i ? part.split('\n').slice(2).join('\n') : part).join('')).toBe(table)
     for (const card of cards) expect(Buffer.byteLength(JSON.stringify(card))).toBeLessThanOrEqual(CARD_CONTENT_BYTES)
-    expect(text).toHaveBeenCalledExactlyOnceWith(binding.chatId, 'om_input', `${exact}\n\n${footer}`, expect.any(String), expect.any(AbortSignal), false)
+    expect(text).toHaveBeenCalledExactlyOnceWith(binding.chatId, 'om_input', `Guard 未批准\n\n${exact}\n\n${footer}`, expect.any(String), expect.any(AbortSignal), false)
     expect(store.nextFeishu(scope)).toBeUndefined()
   } finally { stop.abort(); await run }
 })

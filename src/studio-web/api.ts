@@ -92,13 +92,16 @@ const guardAudit = (v: unknown): v is StudioGuardAuditSummary => object(v) && [v
   && nullableText(v.requestedMode) && nullableText(v.authorizedByQuote)
   && choice(v.riskLevel, ['low', 'medium', 'high']) && boolean(v.isReview) && whole(v.reviewAttempt) && whole(v.createdAt)
 const artifact = (value: unknown) => object(value) && text(value.title) && text(value.text) && source(value.source)
-const checkReceipt = (value: unknown) => nullableText(value) || (object(value) && value.version === 1
-  && choice(value.overallCheckStatus, ['passed', 'failed', 'not_run'])
+const checkEvidence = (value: Record<string, unknown>) =>
+  choice(value.overallCheckStatus, ['passed', 'failed', 'not_run'])
   && items(value.changedFiles, file => object(file) && text(file.path) && choice(file.action, ['write', 'edit']))
   && items(value.checks, check => object(check) && [check.command, check.workdir, check.output].every(text) && nullableText(check.signal)
     && (check.exitCode === null || Number.isSafeInteger(check.exitCode)) && boolean(check.timedOut) && boolean(check.aborted)
     && choice(check.status, ['passed', 'failed']))
-  && optional(value.omittedChecks, positiveWhole) && optional(value.omittedChangedFiles, positiveWhole))
+  && optional(value.omittedChecks, positiveWhole) && optional(value.omittedChangedFiles, positiveWhole)
+const checkReceipt = (value: unknown) => nullableText(value) || (object(value) && value.version === 1 && checkEvidence(value))
+const deliveryReceipt = (value: unknown) => object(value) && text(value.taskId) && text(value.taskDisplayCode)
+  && nullableText(value.workspacePath) && permission(value.permission) && optional(value.legacySummary, text) && checkEvidence(value)
 const consultation = (v: unknown) => object(v) && [v.consultationId, v.conversationId, v.requesterSessionId, v.advisorSessionId,
       v.question, v.adviceText].every(text) && nullableText(v.projectId) && nullableText(v.taskId) && choice(v.requesterRole, ['assistant', 'leader'])
       && model(v.model) && whole(v.createdAt)
@@ -132,6 +135,7 @@ const message = (value: unknown) => object(value) && [value.id, value.conversati
   && optional(value.feishuDelivery, field => choice(field, ['pending', 'sent', 'unconfirmed'])) && optional(value.source, source)
   && optional(value.quote, quote => object(quote) && text(quote.messageId) && text(quote.text))
   && optional(value.artifacts, list => items(list, artifact)) && optional(value.assets, assetList)
+  && optional(value.receipt, deliveryReceipt)
   && optional(value.guardApprovals, list => items(list, v => guardAudit(v) && v.decision === 'approve'))
   && optional(value.guardInterceptions, list => items(list, v => guardAudit(v) && v.decision === 'deny'))
 

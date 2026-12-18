@@ -718,11 +718,17 @@ else console.log('fixture assertion passed')
   assert.match(modified.checkResult.checks[1].output, /fixture assertion failed/u)
   assert.equal(modified.checkResult.overallCheckStatus, 'failed')
   assert.deepEqual(await post('task', { taskId: modified.taskId }), modified)
-  assert.match(modified.resultSummary, /检查总体状态：failed[\s\S]*Worker 正文（不作为宿主证据）：\nWorker claim: all checks passed\./u)
+  assert.equal(modified.resultSummary, 'Worker claim: all checks passed.')
+  const projectDelivery = await until('linked project delivery', async () => (await post('timeline', { conversationId: project.id })).items
+    .find(item => item.receipt?.taskId === modified.taskId))
+  assert.equal(projectDelivery.text, modified.resultSummary)
+  assert.equal(projectDelivery.receipt.overallCheckStatus, 'failed')
+  assert.deepEqual(projectDelivery.receipt.checks, modified.checkResult.checks)
   const readLocal = 'Read the saved result and observed checks for the project workspace task.'
   plan(readLocal, { id: 'readback', frontend: [['studio_read_task', { taskId: modified.taskId }]], capture: true })
   await completed((await invoke('smoke-local-readback', readLocal, project.id)).id, project.id)
   assert.ok(workspaceReadbacks.get('readback')?.includes(modified.resultSummary))
+  assert.match(workspaceReadbacks.get('readback'), /检查总体状态：failed[\s\S]*Worker 正文（不作为宿主证据）：\nWorker claim: all checks passed\./u)
   for (const index of [2, 3]) assert.equal(nativeResults.get(`offline-local-modify-worker-${index}`)?.value.exitCode, 0)
 
   const stopRequest = 'Save a partial project file, run a check and begin another check before owner stop.'

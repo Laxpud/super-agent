@@ -61,7 +61,7 @@ function message(fields: object = {}, sender = owner, appId = binding.appId) {
     create_time: String(cutover + 1), message_type: 'text', content: JSON.stringify({ text: '  原始文字\n保留换行  ' }), ...fields } }, appId)
 }
 
-const confirmation: StudioPending = { id: 'pending-one', conversationId: 'project-one', taskId: 'task-one', title: '继续检查？',
+const confirmation: StudioPending = { id: 'pending-one', conversationId: 'project-one', taskId: 'task-one', taskDisplayCode: 'T-20261210-01', title: '继续检查？',
   detail: '只检查修改过的文档。', requester: 'Leader', kind: 'confirmation', mobile: 'card', state: 'pending',
   acceptsText: false, options: ['继续检查', '停止检查'], createdAt: cutover + 1 }
 
@@ -404,6 +404,30 @@ describe('Studio Feishu official SDK channel', () => {
     expect(port.finish.mock.calls).toEqual([['gui-message', 'om_out1'], ['assistant-message', 'om_out2'], ['card-reply', 'om_out3']])
   })
 
+  it('preserves interception, receipt and approvals when the SDK patches an attachment summary', async () => {
+    installHttp(request => request.method === 'patch' ? { code: 0 } : receipt('om_delivery'))
+    const audit = { auditId: 'audit', taskId: 'task', toolName: 'read', targetSummary: 'managed-worker.sqlite', requestedMode: null,
+      riskLevel: 'low' as const, reason: 'protected path', authorizedByQuote: null, summary: '读取', isReview: false, reviewAttempt: 0, createdAt: 1 }
+    const { port } = harness([{ id: 'delivery', kind: 'message', channel: 'studio', text: '已停止',
+      guardInterceptions: [{ ...audit, decision: 'deny', source: 'hard-redline' }], guardApprovals: [{ ...audit, decision: 'approve', targetSummary: 'docs' }],
+      receipt: { taskId: 'task', taskDisplayCode: 'T-20261218-01', workspacePath: '/work', permission: 'read-only', changedFiles: [], checks: [], overallCheckStatus: 'not_run' },
+      outputs: [{ assetId: 'report', direction: 'output', storageMode: 'managed', originChannel: 'workspace', filename: 'report.zip', mimeType: 'application/zip',
+        sizeBytes: 10, sourcePath: null, label: null, pinned: false, state: 'expired', safeInline: false }] }])
+    ;(await socket()).open()
+    await vi.waitFor(() => expect(port.finish).toHaveBeenCalledExactlyOnceWith('delivery', 'om_delivery'))
+    expect(writes().map(request => request.method)).toEqual(['post', 'patch'])
+    expect(path(writes()[1]!)).toBe('/open-apis/im/v1/messages/om_delivery')
+    for (const [index, request] of writes().entries()) {
+      const content = body(request).content
+      expect(Buffer.byteLength(content)).toBeLessThanOrEqual(28_000)
+      expect(JSON.parse(content)).toMatchObject({ header: { template: 'red' }, body: { elements: [
+        { tag: 'markdown' }, { header: { title: { content: '查看技术详情' } } }, { tag: 'hr' }, { content: '已停止' },
+        ...(index ? [{ text: { content: expect.stringContaining('report.zip') } }] : []),
+        { header: { title: { content: '执行收据 · 只读 · 未改文件' } } }, { header: { title: { content: 'Guard 已自动放行 1 项操作' } } },
+      ] } })
+    }
+  })
+
   it.each(['studio', 'gui'] as const)('splits %s cards on paragraph, line and code point boundaries and binds only the first receipt', async channel => {
     let sequence = 0
     installHttp(() => receipt(`om_part${++sequence}`))
@@ -482,7 +506,8 @@ describe('Studio Feishu official SDK channel', () => {
       await vi.waitFor(() => expect(port.finish).toHaveBeenCalledWith('card', 'om_card'))
       const initial = JSON.parse(body(writes()[0]!).content)
       expect(initial).toMatchObject({ schema: '2.0', config: { update_multi: true, enable_forward: false } })
-      expect(JSON.stringify(initial)).toContain('task-one')
+      expect(JSON.stringify(initial)).toContain('T-20261210-01')
+      expect(JSON.stringify(initial)).not.toContain('task-one')
       expect(JSON.stringify(initial)).toContain('Leader')
       expect(JSON.stringify(initial)).toContain('只检查修改过的文档')
       const value = initial.body.elements.find((entry: { tag: string }) => entry.tag === 'button').behaviors[0].value
@@ -558,7 +583,7 @@ describe('Studio Feishu official SDK channel', () => {
     expect(full!.msg_type).toBe('text')
     expect(JSON.parse(full!.content).text).toContain(detail)
     expect(settled!.msg_type).toBe('text')
-    expect(JSON.parse(settled!.content).text).toBe(`已取消任务 · Leader\n继续检查？（${guard.id}）\n任务：task-one\n\n答复：取消任务`)
+    expect(JSON.parse(settled!.content).text).toBe(`已取消任务 · Leader\n继续检查？（${guard.id}）\n任务：T-20261210-01\n\n答复：取消任务`)
   })
 
   it('has no choice buttons for expired, unsupported, or exact-card text questions', async () => {

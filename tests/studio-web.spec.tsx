@@ -7,6 +7,7 @@ import { DRAFT_DELEGATE, DRAFT_READ, STUDIO_API, STUDIO_EVENTS, STUDIO_HEADER, W
   type StudioState } from '../src/studio/protocol.ts'
 import { STUDIO_TASK_STATUSES, type StudioAssetSummary, type StudioAssetStorageStats, type StudioGuardAuditSummary, type StudioPreference, type StudioProjectArchive, type StudioProjectSummary, type StudioTaskSummary } from '../src/studio/protocol.ts'
 import type { ConfigurationSnapshot } from '../src/studio/settings-protocol.ts'
+import { formatLocalTime, formatUpdateConfirmation } from '../src/studio/presentation.ts'
 import { apply } from '../src/studio-web/index.tsx'
 import { STUDIO_WEB_BUILD_ID } from '../src/studio-web/api.ts'
 import { subscribeStudioEvents } from '../src/studio-web/events.ts'
@@ -71,6 +72,30 @@ function button(label: string, root: ParentNode = document) {
 }
 async function click(target: string | HTMLElement, root?: ParentNode) {
   await act(async () => { (typeof target === 'string' ? button(target, root) : target).click() })
+}
+function readingText(root: HTMLElement) {
+  const copy = root.cloneNode(true) as HTMLElement
+  copy.querySelectorAll('details.as-tech:not([open])').forEach(details => details.remove())
+  return copy.textContent
+}
+async function expectCopy(root: HTMLElement, id: string) {
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  await click(en.copyTechId, root)
+  expect(writeText).toHaveBeenCalledWith(id)
+  expect(root.textContent).toContain(en.copied)
+}
+async function expectTechnicalFields(root: HTMLElement, values: string[]) {
+  const details = node<HTMLDetailsElement>('details.as-tech', root)
+  expect(details.open).toBe(false)
+  for (const value of values) expect(readingText(root)).not.toContain(value)
+  await click(node('summary', details))
+  expect(details.open).toBe(true)
+  for (const value of values) {
+    const row = [...details.querySelectorAll('dd')].find(item => item.querySelector('code')?.textContent === value)
+    expect(row).toBeDefined()
+    await expectCopy(row!, value)
+  }
 }
 async function change(field: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, value: string) {
   await act(async () => {
@@ -374,6 +399,34 @@ it('places pending cards once at their anchors or above the composer and refresh
   expect(node('[data-pending-id="self-update"]').textContent).toContain('Assistant')
 })
 
+const deliveryReceipt = { taskId: 'task-1', taskDisplayCode: 'T-20261210-01', workspacePath: '/work', permission: 'read-only',
+  changedFiles: [], overallCheckStatus: 'not_run', checks: [] } satisfies NonNullable<StudioMessage['receipt']>
+
+it('decodes and folds delivery evidence below Markdown, including structured and raw historical receipts', async () => {
+  const header = '宿主执行收据｜工作区 /work\n  保留原文 <test>', original = `${header}\n\nWorker 正文（不作为宿主证据）：\n**历史正文**`
+  const items = [message('delivery', '**交付正文**', { role: 'assistant', receipt: { ...deliveryReceipt, permission: 'workspace-write',
+    changedFiles: [{ path: 'src/app.ts', action: 'edit' }], omittedChangedFiles: 1, omittedChecks: 2, overallCheckStatus: 'failed',
+    checks: [{ command: 'npm test', workdir: '/work/src', output: 'example failure', status: 'failed', exitCode: 7, signal: null, timedOut: false, aborted: false }] } }),
+  message('projected', '正文', { role: 'leader', receipt: { ...deliveryReceipt, workspacePath: null, legacySummary: header } }),
+  message('legacy', original, { role: 'assistant' }), message('empty', header, { role: 'assistant' }), message('paste', original)]
+  server(({ op }) => op === 'timeline' ? { items } : undefined)
+  const panel = await render(slots().main, { t: translator(zh) }), translate = translator(zh)
+  const receipt = node<HTMLDetailsElement>('[data-message-id="delivery"] .as-markdown + details.as-receipt', panel)
+  expect(receipt.previousElementSibling!.textContent).toBe('交付正文')
+  expect(receipt.open).toBe(false); expect(receipt.dataset.tone).toBe('warn')
+  expect(node('summary', receipt).textContent).toBe('执行收据 · 已改 2 个文件 · 3 项检查中有失败')
+  await click(node('summary', receipt)); expect(receipt.open).toBe(true)
+  for (const text of ['T-20261210-01', '/work', 'workspace-write', 'src/app.ts', 'npm test', '/work/src', 'example failure',
+    translate('checkExitCode', { code: 7 }), translate('omittedFiles', { count: 1 }), translate('omittedChecks', { count: 2 })]) expect(receipt.textContent).toContain(text)
+  for (const [id, body] of [['projected', '正文'], ['legacy', '历史正文'], ['empty', zh.receiptOnly]]) {
+    const details = node<HTMLDetailsElement>(`[data-message-id="${id}"] .as-markdown + details`, panel)
+    expect(details.previousElementSibling!.textContent).toBe(body)
+    expect(details.open).toBe(false); expect(node('summary', details).textContent).toBe('执行收据 · 历史记录')
+    await click(node('summary', details)); expect(node('.as-message-text', details).textContent).toBe(header)
+  }
+  expect(node('[data-message-id="paste"] .as-message-text', panel).textContent).toBe(original)
+})
+
 it.each(['en', 'zh'] as const)('shows collapsed approvals, visible interceptions and the task audit trail in %s', async locale => {
   const copy = locale === 'zh' ? zh : en, translate = translator(copy)
   const approve: StudioGuardAuditSummary = { auditId: 'approved', taskId: 'task-1', toolName: 'edit', targetSummary: 'reports/draft.md',
@@ -382,30 +435,42 @@ it.each(['en', 'zh'] as const)('shows collapsed approvals, visible interceptions
   const other: StudioGuardAuditSummary = { ...approve, auditId: 'second', toolName: 'read', targetSummary: '/materials/notes.md',
     summary: 'Read the notes', reason: 'The owner named this file.', authorizedByQuote: null, isReview: false, reviewAttempt: 0 }
   const denied: StudioGuardAuditSummary = { ...approve, auditId: 'denied', source: 'semantic', decision: 'deny', riskLevel: 'high',
-    targetSummary: 'reports/', reason: 'The request covers only one file.' }
+    targetSummary: 'reports/', summary: '仅授权修改单个文件', reason: 'The request covers only one file.' }
   const hard: StudioGuardAuditSummary = { ...other, auditId: 'redline', source: 'hard-redline', decision: 'deny', riskLevel: 'high',
-    targetSummary: '/protected/store', reason: 'This location is protected.' }
+    targetSummary: '/protected/store', reason: 'STUDIO_TOOL_FORBIDDEN: Protected host location in shell proposal' }
   const guardAudits: StudioGuardAuditSummary[] = [denied, hard,
     approve, other, { ...other, auditId: 'escalated', decision: 'escalate', riskLevel: 'medium', reason: 'The destination is unclear.' },
   ]
-  const task: StudioTaskSummary = { taskId: approve.taskId, title: 'Prepare report', requestText: 'Update the draft.', status: 'delivered',
+  const task: StudioTaskSummary = { displayCode: 'T-20261210-01', taskId: approve.taskId, title: 'Prepare report', requestText: 'Update the draft.', status: 'delivered',
     projectId: null, projectName: null, conversationId: 'assistant', workerSessionId: null, sourceSessionId: null, sourceMessageId: null,
     assigneeBotId: null, requesterBotId: null, workspacePath: '/work', permission: 'workspace-write', authorizationVersion: 1,
     resultSummary: null, checkResult: null, externalJob: null, artifacts: [], createdAt: at, updatedAt: at }
   server(({ op }) => op === 'task' ? { ...task, guardAudits } : op === 'tasks' ? { items: [task] } : op === 'timeline' ? { items: [
-    message('ordinary', 'No decisions', { guardApprovals: [] }), message('report', 'Updated.', { role: 'assistant', guardApprovals: [approve, other], guardInterceptions: [denied, hard] }),
+    message('ordinary', 'No decisions', { guardApprovals: [] }),
+    message('denial', 'Try again', { role: 'assistant', guardInterceptions: [denied] }),
+    message('report', '**Updated.**', { role: 'assistant', receipt: deliveryReceipt, guardApprovals: [approve, other], guardInterceptions: [denied, hard] }),
   ] } : undefined)
   const panel = await render(slots().main, { t: translate })
   expect(node('[data-message-id="ordinary"]', panel).querySelector('details')).toBeNull()
-  const disclosure = node<HTMLDetailsElement>('[data-message-id="report"] .as-bubble-wrap + details', panel), summary = node('summary', disclosure)
-  expect(disclosure.open).toBe(false); expect(summary.textContent).toBe(translate('guardApprovedMany', { count: 2 }))
-  const cards = node('[data-message-id="report"] .as-guard-interceptions', panel)
-  expect(disclosure.nextElementSibling).toBe(cards)
-  for (const [entry, tone, badge] of [[denied, 'warn', locale === 'zh' ? 'Guard 拒绝拦截' : 'Guard denied'],
-    [hard, 'error', locale === 'zh' ? '硬红线拦截' : 'Hard-redline blocked']] as const) {
+  const orange = node('[data-message-id="denial"] [data-card-tone="orange"]', panel)
+  expect(node('.as-card-header h3', orange).textContent).toBe('Guard 未批准')
+  expect(node('.as-interception > strong', orange).textContent).toBe(denied.summary)
+  const red = node('[data-message-id="report"] [data-card-tone="red"]', panel)
+  expect(node('.as-card-header h3', red).textContent).toBe('系统禁止此操作')
+  expect(node('.as-card-header', red).textContent).toContain('已拦截 2 项操作')
+  expect(node('.as-guard-interceptions + hr + .as-markdown strong', red).textContent).toBe('Updated.')
+  expect(node('.as-markdown + .as-receipt > summary', red).textContent).toBe('执行收据 · 只读 · 未改文件')
+  const disclosure = node<HTMLDetailsElement>('.as-receipt + .as-guard-disclosure', red), summary = node('summary', disclosure)
+  expect(disclosure.open).toBe(false); expect(summary.textContent).toBe('Guard 已自动放行 2 项操作')
+  const cards = node('.as-guard-interceptions', red)
+  expect(node('[data-severity="error"] > strong', cards).textContent).toBe('已禁止访问受保护的宿主数据或本机凭据')
+  for (const [entry, tone, badge] of [[denied, 'warn', copy.guardDenied], [hard, 'error', copy.guardHardRedline]] as const) {
     const card = node(`li[data-severity="${tone}"]`, cards)
     expect(node(`[data-tone="${tone}"]`, card).textContent).toBe(badge)
-    for (const text of [entry.toolName, entry.targetSummary, entry.reason]) expect(card.textContent).toContain(text)
+    const details = node<HTMLDetailsElement>('details', card)
+    expect(details.open).toBe(false); expect(node('summary', details).textContent).toBe(copy.viewTechDetails)
+    await click(node('summary', details)); expect(details.open).toBe(true)
+    for (const text of [entry.toolName, entry.targetSummary, entry.reason]) expect(details.textContent).toContain(text)
     expect(card.textContent!.includes(copy['guardRisk.high'])).toBe(entry === denied)
     expect(card.textContent!.includes(translate('guardReviewAttempt', { count: 1 }))).toBe(entry === denied)
   }
@@ -424,7 +489,7 @@ it.each(['en', 'zh'] as const)('shows collapsed approvals, visible interceptions
   const rows = [...trail.querySelectorAll('li')]; expect(rows).toHaveLength(guardAudits.length)
   for (const [index, entry] of guardAudits.entries()) {
     if (entry === hard) expect(node('.as-pill[data-tone="error"]', rows[index]).textContent).toBe(copy.guardHardRedline)
-    for (const text of [entry === hard ? copy.guardHardRedline : copy[`guardDecision.${entry.decision}`], copy[`guardRisk.${entry.riskLevel}`], entry.toolName, entry.targetSummary, entry.reason]) {
+    for (const text of [entry === hard ? copy.guardHardRedline : entry === denied ? copy.guardDenied : copy[`guardDecision.${entry.decision}`], copy[`guardRisk.${entry.riskLevel}`], entry.toolName, entry.targetSummary, entry.reason]) {
       expect(rows[index]!.textContent).toContain(text)
     }
     expect(rows[index]!.textContent!.includes(translate('guardReviewAttempt', { count: 1 }))).toBe(entry.isReview)
@@ -440,7 +505,8 @@ it.each(['merge_conflict', 'dirty_overlap'] as const)('shows %s as a choice-only
   const app = server(({ op, input }) => op === 'timeline' ? { items: [], pending: [conflict, manual] }
     : op === 'answer' ? { ...conflict, state: 'resolved', answeredBy: 'gui', answer: input.value } : undefined)
   const panel = await render(slots().main, { t: translator(zh) }), card = node('[data-pending-id="conflict"]', panel)
-  expect(node('[data-tone="warn"]', card).textContent).toBe(reason === 'dirty_overlap' ? '工作区未提交改动冲突' : '合并冲突')
+  expect(card.dataset.cardTone).toBe('orange')
+  expect(node('.as-card-header h3', card).textContent).toBe(reason === 'dirty_overlap' ? '工作区未提交改动冲突' : '合并冲突')
   expect(card.textContent).toContain(branchName); expect(card.textContent).toContain('主工作区未被覆盖，.patch 补丁已保存为任务产物。')
   expect([...card.querySelectorAll('li code')].map(file => file.textContent)).toEqual(files)
   expect(card.querySelector('textarea')).toBeNull(); expect(card.textContent).not.toContain(zh.unblockHint)
@@ -449,17 +515,20 @@ it.each(['merge_conflict', 'dirty_overlap'] as const)('shows %s as a choice-only
   for (const choice of GIT_CONFLICT_CHOICES) expect(button(choice, card).disabled).toBe(false)
   const value = GIT_CONFLICT_CHOICES[reason === 'merge_conflict' ? 0 : 1]; await click(value, card)
   expect(app.requests.filter(req => req.op === 'answer').map(req => req.input)).toEqual([{ id: conflict.id, value }])
+  expect(card.dataset.cardTone).toBe('green')
   expect(card.textContent).toContain(zh['answerFrom.gui']); expect(card.querySelector('textarea')).toBeNull()
 })
 
 it('shows the Guard risk summary before answering either the inline confirmation or the standalone card', async () => {
-  const item = { ...confirmation, conversationId: 'assistant', guardSummary: 'The target lies outside the named workspace.' }
+  const item = { ...confirmation, conversationId: 'assistant', taskDisplayCode: 'T-20261210-01', guardSummary: 'The target lies outside the named workspace.' }
   server(({ op }) => op === 'timeline' ? { items: [message(item.id, 'Notice', { role: 'assistant' })], pending: [item] }
     : op === 'pending' ? { items: [item] } : undefined)
   const panel = await render(slots().main)
   for (const location of ['.as-bubble', '.as-detail']) {
     if (location === '.as-detail') await click(en.pending, panel)
     const card = node(`${location} [data-pending-id="${item.id}"]`, panel), box = node('.as-warning', card)
+    expect(card.dataset.cardTone).toBe('blue')
+    expect(node('.as-card-header', card).textContent).toContain(item.taskDisplayCode)
     expect(box.textContent).toContain(en.guardRiskSummary); expect(box.textContent).toContain(item.guardSummary)
     expect(box.compareDocumentPosition(button('Approve', card)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   }
@@ -485,7 +554,7 @@ it.each(['notice', 'source'] as const)('retains a resolved self-update confirmat
   expect(card.textContent).toContain(en[anchor === 'notice' ? 'pendingState.approved' : 'pendingState.cancelled'])
   expect(card.textContent).toContain(answer)
   expect(card.textContent).toContain(en[`answerFrom.${answeredBy}`])
-  expect(Array.from(card.querySelectorAll('button'), el => el.textContent)).toEqual([en.source])
+  expect(Array.from(card.querySelectorAll('button:not(.as-copy-id)'), el => el.textContent)).toEqual([en.source])
 })
 
 it('keeps three avatar roles left-aligned, attributes mirrored owner messages and preserves literal input', async () => {
@@ -659,12 +728,13 @@ it('distinguishes confirmation and Guard decisions from answered questions and e
   await click(en.pending)
   for (const [index, [, state, tone]] of scenarios.entries()) {
     const badge = node(`[data-pending-id="${items[index]!.id}"] [data-state]`)
+    expect(badge.closest('[data-card-tone]')?.getAttribute('data-card-tone')).toBe(tone === 'info' ? 'blue' : tone === 'success' ? 'green' : 'grey')
     expect(badge.dataset).toMatchObject({ state, tone })
     expect(badge.textContent).toBe(en[`pendingState.${state}`])
   }
 })
 
-it.each([{ items: [null] }, { items: [], pending: [{}] }])('retains the current timeline and retries when its messages or pending cards are unreadable', async invalid => {
+it.each([{ items: [null] }, { items: [], pending: [{}] }, { items: [{ ...message('bad', ''), receipt: { ...deliveryReceipt, checks: [null] } }] }])('retains the current timeline and retries when its messages or pending cards are unreadable', async invalid => {
   let stateReads = 0, timelineReads = 0
   server(({ op }) => {
     if (op === 'state' && ++stateReads === 1) return { projects: null }
@@ -797,6 +867,39 @@ it('drops a late timeline, keeps drafts isolated from a late send, and retries a
   expect(compose().value).toBe('')
 })
 
+it('groups six Session types by role, owner and task and copies only the selected full ID', async () => {
+  const time = formatLocalTime(at), taskDisplayCode = 'T-20261210-03', taskTitle = 'Prepare report'
+  const project = { conversationId: updateId, projectName: 'Orchid' }
+  const fixtures: [Partial<StudioSessionRecord>, string, string][] = [
+    [{ role: 'assistant' }, `Assistant · ${time}`, en.mainConversation],
+    [{ ...project, role: 'leader', readonlyLegacy: true }, `Leader · Orchid · ${time}`, en.legacyReadOnly],
+    [{ role: 'worker', taskDisplayCode, taskTitle }, `Worker · Assistant · ${taskDisplayCode} ${taskTitle}`, time],
+    [{ ...project, role: 'worker', taskDisplayCode, taskTitle }, `Worker · Orchid · ${taskDisplayCode} ${taskTitle}`, time],
+    [{ ...project, role: 'advisor', taskDisplayCode }, `Advisor · Orchid · ${time}`, taskDisplayCode],
+    [{ role: 'subagent', readonlyLegacy: true }, `Subagent · Assistant · ${time}`, en.legacyReadOnly],
+  ]
+  const items = fixtures.map(([fields], i) => ({ ...record, ...fields, id: `agent-studio-${updateId}-${i}` }))
+  server(({ op, input }) => op === 'records' ? { items } : op === 'record' ? { record: items.find(item => item.id === input.sessionId), events: [] } : undefined)
+  const panel = await render(slots().main)
+  await click(en.records, panel)
+  expect(node<HTMLInputElement>('input[type=search]', panel).placeholder).toBe(en.searchPlaceholder)
+  for (const [index, [, title, subtitle]] of fixtures.entries()) {
+    const row = panel.querySelectorAll<HTMLButtonElement>('.as-record-row')[index]!
+    expect(node('strong', row).textContent).toBe(title)
+    expect(node('.as-meta', row).textContent).toContain(subtitle)
+    expect(panel.textContent).not.toContain('agent-studio-')
+    await click(row)
+    expect(node('h2', panel).textContent).toBe(title)
+    expect(panel.textContent).not.toContain('agent-studio-')
+    await expectCopy(node('.as-view-heading', panel), items[index]!.id)
+    await back()
+  }
+  vi.stubGlobal('navigator', {})
+  await click(node('.as-record-row', panel))
+  await click(en.copyTechId, panel)
+  expect(node<HTMLInputElement>('.as-view-heading input[readonly]', panel).value).toBe(items[0]!.id)
+})
+
 it('searches Session history read-only and opens the precise source event without scanning earlier pages', async () => {
   const app = server(({ op, input }) => {
     if (op === 'timeline') return { items: [message('with-source', 'Recorded answer', { source: { sessionId: record.id, eventSeq: 87 } })] }
@@ -840,7 +943,7 @@ it.each([undefined, 42])('refreshes a Feishu decision on the current standalone 
   expect(reads()).toEqual([...previousReads, before])
   expect(card.textContent).toContain(en['pendingState.rejected'])
   expect(card.textContent).toContain(en['answerFrom.feishu'])
-  expect(Array.from(card.querySelectorAll('button'), el => el.textContent)).toEqual([en.source])
+  expect(Array.from(card.querySelectorAll('button:not(.as-copy-id)'), el => el.textContent)).toEqual([en.source])
 })
 
 it('opens a pending item’s context, serializes explicit answers, and keeps text after a rejection', async () => {
@@ -1057,7 +1160,7 @@ it('shows task file provenance and availability, fetches authenticated content o
   const output = assetFixture(2, 'report.md', { direction: 'output', label: 'Final report', storageMode: 'reference', originChannel: 'workspace',
     sourcePath: '/work/report.md', mimeType: 'text/markdown', sizeBytes: longText.length })
   const unavailable = (['source_changed', 'source_missing', 'expired'] as const).map((state, i) => assetFixture(i + 3, `${state}.txt`, { state, direction: 'output' }))
-  const task: StudioTaskSummary = { taskId: 't', projectId: null, projectName: null, conversationId: 'assistant', sourceSessionId: null, workerSessionId: null,
+  const task: StudioTaskSummary = { displayCode: 'T-20261210-01', taskId: 't', projectId: null, projectName: null, conversationId: 'assistant', sourceSessionId: null, workerSessionId: null,
     sourceMessageId: null, requesterBotId: null, assigneeBotId: null, workspacePath: null, permission: 'read-only', authorizationVersion: 1, status: 'delivered',
     title: 'Asset task', requestText: 'Review photo', resultSummary: null, checkResult: null, artifacts: [], externalJob: null, createdAt: at, updatedAt: at,
     inputs: [input], outputs: [output, ...unavailable, assetFixture(6, 'unsafe.svg', { safeInline: false, mimeType: 'image/svg+xml' })] }
@@ -1084,6 +1187,8 @@ it('shows task file provenance and availability, fetches authenticated content o
   }
   expect(node('[aria-label="unsafe.svg"]', detail).textContent).not.toContain(en.assetPreview)
   expect(reads).toEqual([]); const card = node(`[aria-label="${input.filename}"]`, detail)
+  expect(card.textContent).not.toContain(input.assetId)
+  await expectCopy(card, input.assetId)
   await click(en.assetPin, card); await click(en.assetPinned, card); expect(pins).toEqual([true, false])
   await click(en.assetPreview, card); expect(node<HTMLImageElement>('img', card).src).toBe('blob:test-1')
   await click(en.assetDownload, card); expect(downloaded).toEqual({ url: 'blob:test-2', filename: '图.png' })
@@ -1099,19 +1204,23 @@ it.each(['merged', 'kept_branch', 'conflict', 'dir-lock'] as const)('shows the c
   const patch = assetFixture(7, 'changes.patch', { direction: 'output', originChannel: 'worktree' })
   const kept = outcome === 'kept_branch' || outcome === 'conflict', mergeMode = outcome === 'kept_branch' ? 'keep-branch' : 'auto-merge'
   const reason = 'Uncommitted edits overlap the task changes.', files = ['src/entry.ts', 'notes with spaces.md']
-  const task: StudioTaskSummary = { taskId: 't', projectId: null, projectName: null, conversationId: 'assistant', sourceSessionId: null, workerSessionId: null,
+  const task: StudioTaskSummary = { displayCode: 'T-20261210-01', taskId: updateId, projectId: null, projectName: null, conversationId: 'assistant', sourceSessionId: null, workerSessionId: `agent-studio-${rollbackId}`,
     sourceMessageId: null, requesterBotId: null, assigneeBotId: null, workspacePath: '/work', permission: 'workspace-write', authorizationVersion: 1,
     status: outcome === 'dir-lock' ? 'queued' : outcome === 'conflict' ? 'blocked' : 'delivered', title: 'Workspace edit', requestText: 'Update the docs',
     resultSummary: null, checkResult: null, artifacts: [], externalJob: null, createdAt: at, updatedAt: at,
-    concurrency: outcome === 'dir-lock' ? { mode: 'dir-lock', waitingOnTaskId: 'other-task' } : { mode: 'git-worktree', branchName, mergeMode, mergeStatus: outcome,
+    concurrency: outcome === 'dir-lock' ? { mode: 'dir-lock', waitingOnTaskId: 'other-task' } : { mode: 'git-worktree', branchName, baseCommit: 'a'.repeat(40), mergeMode, mergeStatus: outcome,
       ...(outcome === 'merged' && { mergeCommit: sha }), ...(outcome === 'conflict' && { conflictReason: reason, conflictFiles: files }),
       ...(kept && { patchAssetId: patch.assetId }) },
     outputs: kept ? [assetFixture(8, 'notes.patch', { direction: 'output' }), patch] : [] }
   server(({ op }) => op === 'tasks' ? { items: [task] } : op === 'task' ? task : undefined)
   const panel = await render(slots().main); await click(en.tasks, panel); await click(node('.as-task-row', panel))
   const detail = node('.as-task-detail', panel)
+  expect(node('.as-task-row', panel).textContent).toContain(`${task.displayCode} ${task.title}`)
+  expect(node('.as-task-row', panel).textContent).not.toContain(task.taskId)
+  expect(node('h3', detail).textContent).toBe(`${task.displayCode} · ${task.title}`)
   if (outcome === 'dir-lock') {
-    expect(node('.as-pill[data-tone="warn"]', detail).textContent).toBe(t('waitingOnWriter', { id: 'other-task' }))
+    await expectTechnicalFields(detail, ['other-task'])
+    expect(node('.as-pill[data-tone="warn"]', detail).textContent).toBe(en.waitingOnWriter)
     expect(detail.textContent).toContain(en['taskStatus.queued']); expect(detail.textContent).not.toContain(en.concurrencyTitle)
     return
   }
@@ -1119,7 +1228,9 @@ it.each(['merged', 'kept_branch', 'conflict', 'dir-lock'] as const)('shows the c
   expect(node('.as-pill', receipt).textContent).toBe(en[`mergeStatus.${outcome}`])
   for (const value of [en.taskBranch, branchName, en.gitConcurrentMergeMode, mergeMode]) expect(receipt.textContent).toContain(value)
   if (outcome === 'merged') {
-    expect(receipt.textContent).toContain(en.mergeCommit); expect(node(`code[title="${sha}"]`, receipt).textContent).toBe(sha.slice(0, 8))
+    expect(receipt.textContent).toContain(en.mergeCommit); expect(node(`code[title="${sha}"]`, receipt).textContent).toBe(sha.slice(0, 7))
+    expect(node(`code[title="${'a'.repeat(40)}"]`, receipt).textContent).toBe('aaaaaaa')
+    await expectTechnicalFields(detail, [task.taskId, task.workerSessionId!, sha, 'a'.repeat(40)])
   } else {
     expect(receipt.textContent).not.toContain(en.mergeCommit)
     await click(t('viewTaskPatch', { name: patch.filename }), receipt)
@@ -1177,7 +1288,7 @@ it('edits and validates the storage policy, refreshes live storage counts after 
 it('renders all seven task badges, filters the ledger and opens evidence and source without writing to the Session', async () => {
   const tasks = STUDIO_TASK_STATUSES.map((status, index): StudioTaskSummary => {
     const project = status !== 'queued' && status !== 'cancelled'
-    return { taskId: `task-${index}`, projectId: project ? 'project-a' : null, projectName: project ? 'Project A' : null,
+    return { displayCode: `T-20261210-${String(index + 1).padStart(2, '0')}`, taskId: `task-${index}`, projectId: project ? 'project-a' : null, projectName: project ? 'Project A' : null,
       conversationId: project ? 'project-a' : 'assistant', sourceSessionId: 'origin-session', workerSessionId: record.id,
       sourceMessageId: 'origin-message', requesterBotId: 'bot-1', assigneeBotId: null, workspacePath: '/studio-work',
       permission: 'workspace-write', authorizationVersion: 3, status, title: `Fixture ${status}`, requestText: 'Exact test request',
@@ -1331,7 +1442,7 @@ it('shows model and stop-loss evidence with a read-only Advisor source link', as
   const entry = { consultationId: 'consult-1', taskId: 'task-block', conversationId: 'assistant', projectId: null,
     requesterRole: 'assistant', requesterSessionId: 'frontend', advisorSessionId: 'expert', model: { provider: 'p', model: 'expert' },
     question: 'What changed?', adviceText: 'Review the failed parser check.', createdAt: at }
-  const task: StudioTaskSummary = { taskId: entry.taskId, projectId: null, projectName: null, conversationId: 'assistant', sourceSessionId: null,
+  const task: StudioTaskSummary = { displayCode: 'T-20261210-01', taskId: entry.taskId, projectId: null, projectName: null, conversationId: 'assistant', sourceSessionId: null,
     workerSessionId: null, sourceMessageId: null, requesterBotId: null, assigneeBotId: null, workspacePath: '/studio-work', permission: 'read-only',
     authorizationVersion: 3, status: 'blocked', title: 'Parser investigation', requestText: 'Check parser', resultSummary: null, checkResult: null,
     artifacts: [], externalJob: null, createdAt: at, updatedAt: at, model: { provider: 'p', model: 'worker' }, routeId: 'cheap-edit', failureStreak: 2,
@@ -1353,7 +1464,7 @@ it('shows model and stop-loss evidence with a read-only Advisor source link', as
 it('renders task owners and executors and merges each selected historical task poll into page two', async () => {
   vi.useFakeTimers()
   vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
-  const unassigned: StudioTaskSummary = { taskId: 'latest', projectId: null, projectName: null, conversationId: 'assistant', sourceSessionId: 'assistant-session',
+  const unassigned: StudioTaskSummary = { displayCode: 'T-20261210-01', taskId: 'latest', projectId: null, projectName: null, conversationId: 'assistant', sourceSessionId: 'assistant-session',
     workerSessionId: null, sourceMessageId: 'source', requesterBotId: 'bot-assistant', assigneeBotId: null, workspacePath: null, permission: 'read-only',
     authorizationVersion: 1, status: 'queued', title: 'Latest Assistant work', requestText: 'First page',
     resultSummary: null, checkResult: null, artifacts: [], externalJob: null, createdAt: at, updatedAt: at }
@@ -1382,7 +1493,7 @@ it('renders task owners and executors and merges each selected historical task p
   expect(app.requests.filter(request => request.op === 'task' && request.input.taskId === historical.taskId)).toHaveLength(2)
   expect(app.requests.filter(request => request.op === 'tasks' && request.input.before === 20)).toHaveLength(1)
   expect(fact(en.taskState)).toBe(en['taskStatus.delivered'])
-  expect(fact(en.taskExecutor)).toBe(`${en.taskWorker} historical-worker`)
+  expect(fact(en.taskExecutor)).toBe(en.taskWorker)
   expect(node('.as-pill', row(historical.title)).textContent).toBe(en['taskStatus.delivered'])
   await click(en.closeDetails, node('.as-task-detail', panel))
   expect(node('.as-pill', row(historical.title)).textContent).toBe(en['taskStatus.delivered'])
@@ -1390,7 +1501,7 @@ it('renders task owners and executors and merges each selected historical task p
 })
 
 it('creates and edits an active project, sends an explicit null workspace and saves only edited archive fields', async () => {
-  let current: StudioProjectSummary = { id: 'created', name: 'Phase Three', objective: 'Test workflow', workspacePath: '/work/phase3', state: 'active', managementEpoch: 1 }
+  let current: StudioProjectSummary = { id: updateId, name: 'Phase Three', objective: 'Test workflow', workspacePath: '/work/phase3', state: 'active', managementEpoch: 1 }
   const archive: StudioProjectArchive = { projectId: current.id, decisions: 'Keep evidence', progress: '', openIssues: '', updatedAt: null, readonly: false }
   const app = server(({ op, input }) => {
     if (op === 'createProject' || op === 'updateProject') {
@@ -1416,6 +1527,8 @@ it('creates and edits an active project, sends an explicit null workspace and sa
   expect(panel.querySelector('.as-project-nav form')).toBeNull()
   const bar = node('.as-project-bar', panel)
   await click(en.manageProject, bar)
+  expect(panel.textContent).not.toContain(current.id)
+  await expectCopy(bar, current.id)
   const edit = node('.as-project-drawer form', bar)
   await change(field<HTMLTextAreaElement>(en.projectObjective, edit), 'Updated objective')
   await change(field<HTMLInputElement>(en.projectWorkspace, edit), '')
@@ -1486,7 +1599,7 @@ it('confirms replacement and archiving, then opens the archived project read-onl
 
 it('isolates global and project preferences, edits the displayed version and forgets only after confirming literal text', async () => {
   const sample = '<img src=x onerror="bad()"> & <b>literal</b>'
-  const global: StudioPreference = { preferenceId: 'global', key: 'format', projectId: null, text: 'Global value', state: 'active', version: 1,
+  const global: StudioPreference = { preferenceId: rollbackId, key: 'format', projectId: null, text: 'Global value', state: 'active', version: 1,
     updatedAt: new Date(at).toISOString() }
   let current: StudioPreference | undefined
   const app = server(({ op, input }) => {
@@ -1504,6 +1617,8 @@ it('isolates global and project preferences, edits the displayed version and for
   await click(en.preferences, panel)
   expect(app.requests.at(-1)).toMatchObject({ op: 'preferences', input: {} })
   expect(panel.textContent).toContain(global.text)
+  expect(panel.textContent).not.toContain(global.preferenceId)
+  await expectCopy(node('article.as-card', panel), global.preferenceId)
   await click(en.projectPreferences, panel)
   expect(app.requests.at(-1)).toMatchObject({ op: 'preferences', input: { projectId: 'project-a' } })
   expect(panel.textContent).not.toContain(global.text)
@@ -1566,6 +1681,36 @@ async function renderUpdates() {
   await click(en['section.updates'], panel)
   return panel
 }
+
+it('shows readable update versions and keeps full build identities inside technical details', async () => {
+  const app = updatesServer()
+  app.current.buildId = rollbackId
+  app.show(updateRecord('awaiting_confirmation', { baselineCommit: '851e7dd', baselineBuiltAt: at,
+    candidateCommit: '04682c4', candidateSubject: 'Verify release', expiresAt: at, pendingId: `self-update:${updateId}` }))
+  const panel = await renderUpdates()
+  const card = node('.as-update-record', panel)
+  const running = node('.as-update-heading', panel).parentElement!
+  expect(readingText(running)).toContain(`851e7dd（${formatLocalTime(at)}）`)
+  expect(readingText(card)).toContain('04682c4 · Verify release')
+  expect(readingText(card)).toContain(formatLocalTime(at))
+  await expectTechnicalFields(running, [oldHash, rollbackId, STUDIO_WEB_BUILD_ID])
+  await expectTechnicalFields(card, [updateId, oldHash, nextHash, literalBuild])
+})
+
+it('keeps task and self-update identifiers out of the pending reading flow but available to copy', async () => {
+  const selfUpdate = updateRecord('awaiting_confirmation', { sourceHead: '04682c4', candidateSubject: 'Verify release' })
+  const items = [{ ...confirmation, taskDisplayCode: 'T-20261210-03', taskId: rollbackId },
+    { ...confirmation, id: `self-update:${updateId}`, taskId: undefined, selfUpdate, detail: formatUpdateConfirmation(selfUpdate) }]
+  server(({ op }) => op === 'pending' ? { items } : undefined)
+  const panel = await render(slots().main)
+  await click(en.pending, panel)
+  const cards = panel.querySelectorAll<HTMLElement>('.as-pending-item')
+  expect(readingText(cards[0]!)).toContain('T-20261210-03')
+  await expectTechnicalFields(cards[0]!, [rollbackId, confirmation.id])
+  expect(readingText(cards[1]!)).toContain('当前版本：aaaaaaaa')
+  expect(readingText(cards[1]!)).toContain('目标版本：04682c4 · Verify release')
+  await expectTechnicalFields(cards[1]!, [updateId, oldHash, nextHash])
+})
 
 it('shows the Host version and current browser build, then offers a manual refresh only for a mismatch', async () => {
   const app = updatesServer()

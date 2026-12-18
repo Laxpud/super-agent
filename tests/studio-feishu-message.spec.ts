@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { CARD_CONTENT_BYTES, cardWithApprovals, deliveryParts, formatFeishuMarkdown, messageCards } from '../src/studio/feishu-message.ts'
-import type { StudioGuardAuditSummary } from '../src/studio/protocol.ts'
+import { CARD_CONTENT_BYTES, deliveryParts, formatFeishuMarkdown, messageCards } from '../src/studio/feishu-message.ts'
+import type { StudioDeliveryReceiptSummary, StudioGuardAuditSummary } from '../src/studio/protocol.ts'
 
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value), 'utf8')
 
@@ -68,9 +68,9 @@ describe('Feishu mobile Markdown', () => {
 describe('Feishu Guard approval panel', () => {
   const approval: StudioGuardAuditSummary = { auditId: 'audit', taskId: 'task', toolName: 'write', targetSummary: 'report.md', requestedMode: null,
     decision: 'approve', riskLevel: 'low', reason: '限定报告目录', authorizedByQuote: '请更新报告', summary: '报告', isReview: false, reviewAttempt: 0, createdAt: 1 }
-  const footer = '已由 Guard 自动放行 1 项动作，详见任务收据'
+  const footer = 'Guard 已自动放行 1 项操作，详见任务收据'
   const oneCard = (text: string, gui: boolean, entries: StudioGuardAuditSummary[]) => {
-    const parts = Array.from(deliveryParts(text, gui, entries))
+    const parts = Array.from(deliveryParts(text, gui, { guardApprovals: entries }))
     expect(parts).toHaveLength(1)
     const [part] = parts
     if (!part || !('card' in part)) throw new Error('Expected a single card')
@@ -78,12 +78,106 @@ describe('Feishu Guard approval panel', () => {
     return part.card
   }
 
+  const unsafe = '[文件](/tmp/a) <at id=all></at> @all `示例`'
+  const denied: StudioGuardAuditSummary = { ...approval, source: 'hard-redline', decision: 'deny', toolName: 'read',
+    targetSummary: `managed-worker.sqlite ${unsafe}`, reason: `STUDIO_DENIED: protected path ${unsafe}` }
+  const receipt: StudioDeliveryReceiptSummary = { taskId: 'opaque', taskDisplayCode: 'T-20261218-01', workspacePath: '/private/work/',
+    permission: 'workspace-write', changedFiles: [{ path: unsafe, action: 'edit' }], omittedChangedFiles: 1, overallCheckStatus: 'passed',
+    checks: [{ command: 'npm test', workdir: '/work', output: `完成\n${unsafe}`, status: 'passed', exitCode: 0, signal: null, timedOut: false, aborted: false }] }
+  const evidence = { guardInterceptions: [denied], guardApprovals: [approval], receipt }
+  const collapsed = (content: string) => ({ tag: 'collapsible_panel', expanded: false, header: { title: { tag: 'plain_text', content } } })
+  const panels = [collapsed('执行收据 · 已改 2 个文件 · 1 项检查通过'), collapsed('Guard 已自动放行 1 项操作')]
+  const reply = { tag: 'markdown', content: '请查看 `说明`' }
+
+  it('places literal technical details above the reply and both collapsed panels below it', () => {
+    const parts = Array.from(deliveryParts('请查看 [说明](/tmp/doc)', false, evidence))
+    expect(parts).toMatchObject([{ card: { schema: '2.0', header: { template: 'red', title: { content: '系统禁止此操作' },
+      subtitle: { content: '已拦截 1 项受保护路径访问' }, icon: { tag: 'standard_icon' } }, body: { elements: [
+      { tag: 'markdown', content: expect.stringContaining('已禁止访问受保护的宿主数据或本机凭据') },
+      collapsed('查看技术详情'), { tag: 'hr' }, reply, ...panels] } } }])
+    const data = JSON.stringify(parts)
+    expect(data).not.toMatch(/<at|@all|\[文件\]|`示例`|opaque/u)
+    for (const value of ['工具：read', '目标：managed-worker.sqlite', '错误码：STUDIO&#95;DENIED', 'protected path', 'T-20261218-01',
+      '工作区：work', '权限：工作区可写', '编辑：&#91;', '另有 1 个文件已省略', 'npm test', '退出码：0', '输出：完成']) expect(data).toContain(value)
+  })
+
+  it.each(['/private/owner/work/', 'C:\\private\\owner\\work\\'])('redacts absolute receipt paths for %s including legacy headers', workspacePath => {
+    const check = receipt.checks[0]!
+    const checks = [workspacePath, `${workspacePath}src/lib`, '/private/owner/work-old/cache'].map(workdir => ({ ...check, workdir,
+      command: `cat "${workspacePath}log file"`, output: `结果：${workspacePath}log` }))
+    const structured = { ...receipt, workspacePath, checks, changedFiles: [{ action: 'write' as const, path: `${workspacePath}src/test.ts` }] }
+    const rendered = JSON.stringify(Array.from(deliveryParts('完成', false, { receipt: structured })))
+    expect(rendered).not.toMatch(/private|owner|work-old/u)
+    for (const field of ['工作区：work', '目录：.', '目录：src/lib', '目录：cache', '写入：src/test.ts', '结果：log']) expect(rendered).toContain(field)
+    const raw = `宿主执行收据｜工作区：${JSON.stringify(workspacePath)}｜权限：read-only\n日志：${workspacePath}log`
+    for (const parts of [deliveryParts(`${raw}\n\nWorker 正文（不作为宿主证据）：\n完成`, false),
+      deliveryParts('完成', false, { receipt: { ...receipt, legacySummary: raw } })]) {
+      const result = JSON.stringify(Array.from(parts))
+      expect(result).not.toMatch(/private|owner/u)
+      expect(result).toContain('工作区：\\"work\\"｜权限')
+    }
+  })
+
+  it.each(['/', 'C:\\', '', null])('uses a safe workspace label for root or missing paths (%s)', workspacePath => {
+    expect(JSON.stringify(Array.from(deliveryParts('完成', false, { receipt: { ...receipt, workspacePath } })))).toContain('工作区：—')
+  })
+
+  it('uses orange for semantic denials but prioritizes any hard redline', () => {
+    const semantic = { ...denied, source: 'semantic' as const, summary: '未授权覆盖文件' }
+    const parts = (guardInterceptions: StudioGuardAuditSummary[]) => Array.from(deliveryParts('已停止', false, { guardInterceptions }))
+    expect(parts([semantic])).toMatchObject([{ card: { header: { template: 'orange', title: { content: 'Guard 未批准' } } } }])
+    expect(JSON.stringify(parts([semantic]))).toContain('未授权覆盖文件')
+    expect(parts([semantic, denied])).toMatchObject([{ card: { header: { template: 'red' } } }])
+  })
+
+  it('keeps the reply first and folds structured and historical evidence, never parsing GUI input', () => {
+    const raw = '宿主执行收据｜旧任务\n历史检查', text = `${raw}\n\nWorker 正文（不作为宿主证据）：\n正文`
+    const body = { tag: 'markdown', content: '正文' }
+    expect(Array.from(deliveryParts('正文', false, { receipt }))).toMatchObject([{ card: { body: { elements: [body, panels[0]] } } }])
+    for (const entries of [Array.from(deliveryParts(text, false)), Array.from(deliveryParts('正文', false, { receipt: { ...receipt, legacySummary: raw } }))]) {
+      expect(entries).toMatchObject([{ card: { body: { elements: [body, { ...collapsed('执行收据 · 历史记录'), elements: [{ content: raw }] }] } } }])
+    }
+    expect(Array.from(deliveryParts(text, true))).toEqual([{ card: Array.from(messageCards(text, true))[0] }])
+  })
+
+  it('keeps all reply code points and reserves evidence only on the first and last pages', () => {
+    const text = '文🧪"\\'.repeat(6_000)
+    const cards = Array.from(deliveryParts(text, false, evidence), part => {
+      if (!('card' in part)) throw new Error('Expected a card')
+      expect(bytes(part.card)).toBeLessThanOrEqual(CARD_CONTENT_BYTES)
+      return part.card
+    })
+    expect(cards).toHaveLength(Array.from(messageCards(text, false)).length)
+    expect(cards[0]).toMatchObject({ header: { template: 'red' }, body: { elements: [expect.anything(), collapsed('查看技术详情'), { tag: 'hr' }, { tag: 'markdown' }] } })
+    for (const card of cards.slice(1)) expect(card).not.toHaveProperty('header')
+    expect(cards.at(-1)!.body.elements).toMatchObject([{ tag: 'markdown' }, ...panels])
+    expect(cards.map((card, i) => (card.body.elements[i ? 0 : 3] as { content: string }).content).join('')).toBe(text)
+  })
+
+  it('degrades oversized evidence in place and budgets the serialized plain text fallback', () => {
+    const huge = '🧪'.repeat(10_000)
+    const fields = { ...evidence, receipt: { ...receipt, checks: [{ ...receipt.checks[0]!, output: huge }] }, guardInterceptions: [{ ...denied, reason: huge }] }
+    const compact = Array.from(deliveryParts('完成', false, fields))
+    expect(compact).toMatchObject([{ card: { body: { elements: [expect.anything(), collapsed('查看技术详情'), { tag: 'hr' }, { content: '完成' }, ...panels] } } }])
+    expect(JSON.stringify(compact)).toContain('…')
+    const exact = CARD_CONTENT_BYTES - bytes(Array.from(messageCards('', false))[0])
+    for (const length of [26_900, exact]) {
+      const body = 'x'.repeat(length), result = Array.from(deliveryParts(body, false, fields))
+      expect(result).toHaveLength(1)
+      const part = result[0]!
+      expect(bytes('card' in part ? part.card : part)).toBeLessThanOrEqual(CARD_CONTENT_BYTES)
+      if (length === exact) expect(part).toMatchObject({ text: expect.stringContaining(body) })
+      else expect(part).toMatchObject({ card: { header: { template: 'red' }, body: { elements: [expect.anything(), { tag: 'hr' }, { content: body },
+        { text: { content: expect.stringMatching(/执行收据.*Guard 已自动放行/) } }] } } })
+    }
+  })
+
   it('renders a native collapsed panel with literal, bounded mobile details and a total count', () => {
     const second = { ...approval, toolName: 'bash', targetSummary: 'git diff', riskLevel: 'medium' as const,
       reason: '仅查看差异', authorizedByQuote: null }
     const { body } = oneCard('完成', false, [approval, second])
     expect(body.elements).toEqual([{ tag: 'markdown', content: '完成' }, {
-      tag: 'collapsible_panel', expanded: false, header: { title: { tag: 'plain_text', content: '已由 Guard 自动放行 2 项动作' },
+      tag: 'collapsible_panel', expanded: false, header: { title: { tag: 'plain_text', content: 'Guard 已自动放行 2 项操作' },
         icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', size: '16px 16px' }, icon_position: 'right', icon_expanded_angle: -180 },
       border: { color: 'grey', corner_radius: '6px' }, vertical_spacing: '4px', padding: '8px 10px 8px 10px',
       elements: [{ tag: 'markdown', content: '- write · report.md（低风险）：限定报告目录；授权原话：「请更新报告」\n- bash · git diff（中风险）：仅查看差异' }],
@@ -105,14 +199,16 @@ describe('Feishu Guard approval panel', () => {
     expect(compact).toMatchObject({ tag: 'collapsible_panel', expanded: false, elements: [{ tag: 'markdown', content: expect.stringContaining('…') }] })
     expect(bytes(compact)).toBeLessThan(bytes(full.body.elements[1]))
     const summary = { tag: 'div', text: { tag: 'plain_text', content: '附件仅支持在 Web Studio 下载。' } }
-    const patched = cardWithApprovals({ ...boundary, body: { elements: [boundary.body.elements[0], summary] } }, entries)!
+    const root = Array.from(deliveryParts(exact, gui, { guardApprovals: entries }, true))[0]!
+    if (!('card' in root)) throw new Error('Expected the root card')
+    const patched = root.patch!(summary.text.content)!
     expect(patched.body.elements).toEqual([boundary.body.elements[0], summary, compact]); expect(bytes(patched)).toBeLessThanOrEqual(28_000)
     const base = Array.from(messageCards('', gui))[0]!, block = { tag: 'div', text: { tag: 'plain_text', content: footer } }
     const footerBoundary = 'x'.repeat(28_000 - bytes({ ...base, body: { elements: [...base.body.elements, block] } }))
     const short = oneCard(footerBoundary, gui, entries)
     expect(bytes(short)).toBe(28_000); expect(short.body.elements[1]).toEqual(block)
-    expect(Array.from(deliveryParts(footerBoundary + 'x', gui, entries))).toEqual([{ text: `${footerBoundary}x\n\n${footer}` }])
-    expect(Array.from(deliveryParts('完成', gui, []))).toEqual([{ card: Array.from(messageCards('完成', gui))[0] }])
+    expect(Array.from(deliveryParts(footerBoundary + 'x', gui, { guardApprovals: entries }))).toEqual([{ text: `${footerBoundary}x\n\n${footer}` }])
+    expect(Array.from(deliveryParts('完成', gui))).toEqual([{ card: Array.from(messageCards('完成', gui))[0] }])
   })
 })
 

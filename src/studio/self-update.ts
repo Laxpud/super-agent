@@ -6,6 +6,7 @@ import { setImmediate as yieldToHost, setTimeout as delay } from 'node:timers/pr
 import type { ManagedWorkerStore } from '../managed-worker/store.ts'
 import { resolveLoadedBuildInfo } from './build-info.ts'
 import { StudioError } from './pending.ts'
+import { formatUpdateConfirmation } from './presentation.ts'
 import { ASSISTANT_CONVERSATION, SELF_UPDATE_CHOICES, SELF_UPDATE_PENDING_ID, type StudioBuildInfo, type StudioPending,
   type StudioPrepareSelfUpdate, type StudioRollbackSelfUpdate, type StudioSelfUpdateRecord, type StudioSelfUpdateStatus } from './protocol.ts'
 import { runStudioPrecheck, verifySource, type RunStudioPrecheck } from './self-update-build.ts'
@@ -260,7 +261,14 @@ export class StudioSelfUpdate {
     mkdirSync(directory, { mode: 0o700 })
     const logPath = join(directory, 'precheck.log')
     writeFileSync(logPath, '', { mode: 0o600, flag: 'wx' })
+    // studio-deploy 的构建号携带提交和毫秒时间；老发布只有客户端产物时间时不冒用源码仓库版本。
+    const prior = this.#ledger.buildSource(this.#build.artifactFingerprint)
+    const deployed = /^studio-([a-f\d]{7,64})-(\d{13})-[a-f\d]{8}$/u.exec(this.#build.buildId)
+    const baselineCommit = (prior?.candidateCommit ?? prior?.sourceHead ?? deployed?.[1])?.slice(0, 7)
+    const baselineBuiltAt = prior?.candidateBuiltAt ?? (deployed ? Number(deployed[2])
+      : lstatSync(join(this.#build.packageRoot, 'studio-web/lib/client.js'), { throwIfNoEntry: false })?.mtime.getTime())
     const record = writeUpdateState(directory, { updateId, kind, phase: 'prechecking', candidateBuildId: randomUUID(),
+      ...(baselineCommit && { baselineCommit }), ...(baselineBuiltAt !== undefined && { baselineBuiltAt }),
       createdAt: now, updatedAt: now, baselineBuildId: this.#build.buildId, baselineFingerprint: this.#build.artifactFingerprint, logRef: 'precheck.log', ...fields }, 'prechecking')
     this.#ledger.start(record, requestId, key)
     return { record, requestId, requestHash: key, runId: this.store.runId }
@@ -298,7 +306,7 @@ export class StudioSelfUpdate {
     const record = this.#transition(entry, 'awaiting_confirmation', { ...fields, expiresAt, pendingId: id }, {
       id, kind: 'confirmation', ...(origin ?? { conversationId: ASSISTANT_CONVERSATION, messageId: id }), requester: 'Agent Studio',
       title: rollback ? '确认回滚 Agent Studio' : '确认更新 Agent Studio',
-      detail: `当前发布指纹：${entry.record.baselineFingerprint}\n目标发布指纹：${fields.candidateFingerprint}\n批准将排空并重启本 profile。确认有效至 ${new Date(expiresAt).toISOString()}。\n待办 ID：${id}`,
+      detail: formatUpdateConfirmation({ ...entry.record, ...fields, expiresAt }),
       acceptsText: true, options: [...SELF_UPDATE_CHOICES], mobile: 'card', state: 'pending', createdAt: now,
     })
     const timer = setTimeout(() => {
@@ -347,7 +355,7 @@ export class StudioSelfUpdate {
         const candidateFingerprint = copyRelease(workspace, join(dir, 'candidate'), record.candidateBuildId)
         this.#checkCurrent(input.expectedCurrentFingerprint)
         this.#project(input.projectId, input.expectedEpoch)
-        this.#confirm(entry, { ...result, candidateFingerprint }, origin)
+        this.#confirm(entry, { ...result, candidateFingerprint, candidateCommit: result.sourceHead.slice(0, 7), candidateBuiltAt: Date.now() }, origin)
       } catch {
         try { appendFileSync(join(dir, 'precheck.log'), 'Studio precheck or staging did not complete. No release was selected.\n') }
         finally {
@@ -376,7 +384,7 @@ export class StudioSelfUpdate {
     try {
       const candidateFingerprint = copyRelease(join(baseline, 'baseline'), join(this.#directory(entry.record.updateId), 'candidate'),
         target.record.baselineBuildId, target.record.baselineFingerprint)
-      return this.#confirm(entry, { candidateFingerprint })
+      return this.#confirm(entry, { candidateFingerprint, candidateCommit: target.record.baselineCommit, candidateBuiltAt: target.record.baselineBuiltAt })
     } catch {
       try { appendFileSync(join(this.#directory(entry.record.updateId), 'precheck.log'), 'Studio could not verify or stage the saved rollback baseline.\n') }
       catch { /* 即使日志不可写也结算失败。 */ }

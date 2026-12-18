@@ -4,7 +4,7 @@ import { win32 } from 'node:path'
 import { setImmediate as yieldToHost, setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { feishuSourceScope, validateFeishuInbox, type FeishuBindingConfig } from './feishu-binding.ts'
-import { CARD_CONTENT_BYTES, cardWithApprovals, deliveryParts, type DeliveryCard } from './feishu-message.ts'
+import { CARD_CONTENT_BYTES, deliveryParts, type DeliveryCard } from './feishu-message.ts'
 import { isFeishuCheck } from './owner-text.ts'
 import { StudioError } from './pending.ts'
 import { classifyFeishuOutboundAsset, FEISHU_FILE_MAX_BYTES, FEISHU_IMAGE_MAX_BYTES, type StudioFeishuCardResponse, type StudioFeishuSdk } from './feishu-sdk.ts'
@@ -232,7 +232,7 @@ function renderPending(pending: StudioPending, appId: string): object {
     ? pending.options : []
   const context = pending.conversationId === ASSISTANT_CONVERSATION ? 'Assistant 对话' : `项目对话：${excerpt(pending.conversationId, 120)}`
   const who = `发起人：${excerpt(pending.requester, 120)}`
-  const where = pending.taskId ? `${context}\n任务：${excerpt(pending.taskId, 120)}` : context
+  const where = pending.taskDisplayCode ? `${context}\n任务：${pending.taskDisplayCode}` : context
   const { subtitle, template, token, note } = pendingCardStatus(pending, choices.length > 0), risk = guardRisk(pending)
   const source = pending.answeredBy ? ` · 来自 ${pending.answeredBy === 'gui' ? 'GUI' : '飞书'}` : ''
   const resolution = pending.state === 'resolved' ? [subtitle + source, note].filter(Boolean).join('\n') : note
@@ -262,7 +262,7 @@ function renderPending(pending: StudioPending, appId: string): object {
 /** 正文超过卡片容量时直接发完整文字，不能让批准只覆盖一份截断的摘要。 */
 function confirmationText(item: StudioPending): string {
   const { subtitle, note } = pendingCardStatus(item, false), risk = guardRisk(item)
-  return `${subtitle} · ${item.requester}\n${item.title}（${item.id}）${item.taskId ? `\n任务：${item.taskId}` : ''}`
+  return `${subtitle} · ${item.requester}\n${item.title}${item.selfUpdate ? '' : `（${item.id}）`}${item.taskDisplayCode ? `\n任务：${item.taskDisplayCode}` : ''}`
     + (risk ? `\n\n${risk}` : '') + (item.state === 'pending' ? `\n\n${item.detail}` : '') + (note ? `\n\n${note}` : '')
 }
 
@@ -636,10 +636,10 @@ export class StudioFeishuConversation {
     const key = `studio-${createHash('sha256').update(this.scope).update('\0').update(id).digest('hex').slice(0, 32)}`
     if (delivery.kind === 'message') {
       if (delivery.text === undefined) return
-      let first: string | undefined, firstCard: DeliveryCard | undefined, index = 0
+      let first: string | undefined, patchRoot: ((summary: string) => DeliveryCard | undefined) | undefined, index = 0
       const generation = this.port.ledger()?.feishuBindingGeneration(this.scope)
       if (delivery.outputs?.length && generation === undefined) return
-      for (const part of deliveryParts(delivery.text, delivery.channel === 'gui', delivery.guardApprovals)) {
+      for (const part of deliveryParts(delivery.text, delivery.channel === 'gui', delivery, !!delivery.outputs?.length)) {
         if (signal.aborted || !this.ready()) return
         const partKey = `${key}-${index}`
         const receipt = 'card' in part
@@ -653,13 +653,11 @@ export class StudioFeishuConversation {
         if (!receipt || (index === 0 && delivery.outputs?.length && ledger?.findMessageByFeishuRemoteId(receipt, this.scope))
           || !ledger?.recordFeishuDeliveryPart(id, index, receipt)) return
         if (index++ === 0) {
-          first = receipt; firstCard = 'card' in part ? part.card : undefined
+          first = receipt; patchRoot = 'card' in part ? part.patch : undefined
           if (delivery.channel === 'gui') this.markProcessing(receipt, signal)
         }
       }
       if (!delivery.outputs?.length || !first || generation === undefined) return first
-      // 附件摘要总是补到首片；只有正文未分片时才需要在同一张卡上重新计算 Guard 页脚的空间。
-      const rootApprovals = index === 1 ? delivery.guardApprovals : undefined
       const seen = new Set<string>(), summaries: string[] = []
       let uncertain = false
       for (const asset of delivery.outputs) {
@@ -673,8 +671,8 @@ export class StudioFeishuConversation {
       }
       for (const [page, text] of Array.from(summaryPages(summaries)).entries()) {
         if (!this.mediaActive(generation, signal)) return
-        if (page === 0 && firstCard) {
-          const card = cardWithApprovals({ ...firstCard, body: { ...firstCard.body, elements: [firstCard.body.elements[0], block(text)] } }, rootApprovals)
+        if (page === 0 && patchRoot) {
+          const card = patchRoot(text)
           if (card) {
             try { await this.sdk.patchCard(first, card, signal); continue }
             catch { /* 没有卡片更新权限时，以同一根消息下的文字分片交付摘要。 */ }

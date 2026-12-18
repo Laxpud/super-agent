@@ -10,7 +10,8 @@ import type { ProjectChange } from '../managed-worker/project-store.ts'
 import { verifyWorkspaceIdentity, WorkspacePathError, type WorkspaceBinding } from '../managed-worker/workspace.ts'
 import { currentPresetId } from '../infra/preset-names.ts'
 import type { GuardInterceptionSource, ManagedWorkerStore, StudioStopEvidence, StudioTaskInput, TaskConfirmation } from '../managed-worker/store.ts'
-import { studioDeliverySummary, studioTaskText, type StudioProjectRoute } from './domain.ts'
+import { studioTaskText, type StudioProjectRoute } from './domain.ts'
+import { formatTaskLabel } from './presentation.ts'
 import { confirmStudioModel, defaultStudioModel } from './models.ts'
 import { StudioError, StudioPendingBroker, type StudioAnswerVia } from './pending.ts'
 import { namesConfirmation, ownerTextKey, type TextRouteControl } from './owner-text.ts'
@@ -254,7 +255,8 @@ export class StudioSessions {
     const control = new AbortController()
     const signal = AbortSignal.any([this.stopping, control.signal])
     const decision = waiting ? Promise.withResolvers<boolean>() : undefined
-    const grantVersion = waiting && semantic ? this.domain.task(task.taskId)!.authorizationVersion : undefined
+    const registered = this.domain.task(task.taskId)!
+    const grantVersion = waiting && semantic ? registered.authorizationVersion : undefined
     let timer: ReturnType<typeof setTimeout> | undefined
     const cancelWait = () => decision?.resolve(false)
     if (decision) {
@@ -296,24 +298,20 @@ export class StudioSessions {
       const ready = this.domain.task(task.taskId)
       if (!ready) return
       const guardReceipt = ready.guardAudits?.some(a => a.decision === 'approve' || a.decision === 'deny')
-      const outputTaskId = ready.status === 'delivered' || guardReceipt ? ready.taskId : undefined
-      // 每次交付只链接一条可回传的消息：Assistant 的结果、直接项目的宿主收据，或转发入口的最终通知。
-      const directOutput = ready.projectId ? undefined : outputTaskId
+      const evidence = ready.checkResult, forwarded = this.store.forwardByProjectMessage(message.id)
+      // 转发任务只在入口的最终通知关联证据；直接派工关联当前结果，不再另发一条收据消息。
+      const hasReceipt = evidence && typeof evidence === 'object'
+      const directOutput = !forwarded && (ready.status === 'delivered' || guardReceipt || hasReceipt || ready.blockedReason) ? ready.taskId : undefined
+      const projectReceipt = !!(ready.projectId && directOutput && (ready.outputs?.length || guardReceipt || ready.blockedReason
+        || hasReceipt && (evidence.changedFiles.length || evidence.checks.length)))
       const artifacts = this.domain.studioArtifacts(ready.projectId ?? ASSISTANT_CONVERSATION, fields.sourceMessageId)
       if (ready.status === 'delivered' && artifacts.length) {
-        for (const [i, artifact] of artifacts.entries()) this.store.addReply(message.id, artifact.text, artifact.source, [artifact], false,
+        for (const [i, artifact] of artifacts.entries()) this.store.addReply(message.id, artifact.text, artifact.source, [artifact], i === 0 && projectReceipt,
           i === 0 ? directOutput : undefined)
       } else if (ready.status !== 'waiting_approval' || guardReceipt && directOutput) {
-        this.store.addReply(message.id, ready.resultSummary || ready.blockedReason ? studioTaskText(ready) : `任务 ${task.taskId}：${ready.status}。`,
-          undefined, undefined, false, directOutput)
+        this.store.addReply(message.id, studioTaskText(ready, 'message'), undefined, undefined, projectReceipt, directOutput)
       }
-      const evidence = ready.checkResult
-      if (this.store.forwardByProjectMessage(message.id)) this.notifyForwardTask(task.taskId, ready.status === 'waiting_approval')
-      else if (ready.projectId && ((outputTaskId && (ready.outputs?.length || guardReceipt)) || ready.blockedReason || (evidence && typeof evidence === 'object' && (evidence.changedFiles.length || evidence.checks.length)))) {
-        const summary = ready.blockedReason ? `${ready.blockedReason.obstacle} ${ready.blockedReason.resumeConditions}`
-          : evidence && typeof evidence === 'object' ? studioDeliverySummary(ready, evidence) : `文件产物 ${ready.outputs?.length ?? 0} 项。`
-        this.store.addReply(message.id, `项目任务 ${task.taskId}：${ready.status}\n\n${summary}`, undefined, undefined, true, outputTaskId)
-      }
+      if (forwarded) this.notifyForwardTask(task.taskId, ready.status === 'waiting_approval')
       this.wake()
     }).catch(() => {
       if (signal.aborted) return
@@ -321,7 +319,7 @@ export class StudioSessions {
         const state = this.domain.task(task.taskId)?.status
         if (state === 'queued' || state === 'running') this.domain.invalidateTask(task.taskId, 'interrupted')
         this.notifyForwardTask(task.taskId)
-        this.store.addReply(message.id, `任务 ${task.taskId} 的结果未能确认。请查询原任务，不要重复派发。`)
+        this.store.addReply(message.id, `任务 ${registered.displayCode} 的结果未能确认。请查询原任务，不要重复派发。`)
         this.wake()
       } catch { /* 保留原账本，不自动重复执行。 */ }
     }).finally(() => {
@@ -332,7 +330,7 @@ export class StudioSessions {
     this.background.set(task.taskId, { control, done, origin: { conversationId: message.conversationId, messageId: message.id,
       topicId: message.topicId ?? message.id }, ...(decision && { answerWrite: decision.resolve }), ...(snapshotForStop && { snapshotForStop }) })
     if (waiting && !semantic) this.notifyForwardTask(task.taskId, true)
-    else this.store.addReply(message.id, `已登记任务 ${task.taskId}。处理结果会回到原对话。`)
+    else this.store.addReply(message.id, `已登记任务 ${formatTaskLabel(registered)}，完成后会回到当前对话。`)
     this.wake()
     if (turn.router) { this.releaseForeground(turn.router); this.pumpRouter() }
     return task
@@ -457,7 +455,8 @@ export class StudioSessions {
       const pending = input.pendingId ? this.store.pendingItem(input.pendingId) : undefined
       const state = pending?.state === 'pending' ? '待你确认' : input.taskId ? '已登记，等待任务结果'
         : input.phase === 'queued' ? '已接收，等待路由' : '正在处理'
-      return `${pending?.title ?? compact(input.message.text, 140)} · ${state}（${input.taskId ?? pending?.id ?? input.message.id}）`
+      const code = input.taskId ? this.domain.task(input.taskId)?.displayCode : pending?.taskDisplayCode
+      return `${pending?.title ?? compact(input.message.text, 140)} · ${state}${code ? `（${code}）` : ''}`
     })
   }
 

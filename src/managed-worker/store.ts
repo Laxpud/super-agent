@@ -3,11 +3,12 @@ import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, realpathSync, ren
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { backup, DatabaseSync, type SQLOutputValue } from 'node:sqlite'
-import { studioActiveTasks, studioConsultations, studioArtifacts, studioBlockingItems, studioDeliverySummary, studioHiddenIds, studioPendingRecord, studioProject, studioProjects,
+import { studioActiveTasks, studioConsultations, studioArtifacts, studioBlockingItems, studioDeliveryBody, studioHiddenIds, studioPendingRecord, studioProject, studioProjects,
   studioSession, studioTask, studioTasks, studioTaskStatusLabel } from '../studio/domain.ts'
 import { ASSISTANT_CONVERSATION, GIT_CONFLICT_CHOICES, REGISTER_ARTIFACT, STUDIO_TEXT_LIMIT, GUARD_PENDING_CHOICES, GUARD_PENDING_PREFIX, type StudioBlockedReason, type StudioCheckResult, type StudioTaskSummary, type StudioPending, type StudioRecordRole,
   type StudioConsultation, type StudioModel, type StudioMessage, type StudioProjectSummary, type StudioRole, type StudioTaskScope, type StudioTaskStatus, type StudioWorkerPermission } from '../studio/protocol.ts'
 import { StudioAssetManager, initStudioAssetSchema, studioAssetSummary } from '../studio/assets.ts'
+import { formatLocalTime, formatTaskLabel, parseLegacyReceiptText } from '../studio/presentation.ts'
 import { DEFAULT_ASSET_POLICY, type StudioAssetPolicy } from '../studio/settings-protocol.ts'
 import { STUDIO_OWNER_PREFIX } from '../studio/source.ts'
 import { syncPath } from '../studio/self-update-files.ts'
@@ -301,6 +302,35 @@ function migrateV2(db: DatabaseSync): void {
   db.exec('PRAGMA user_version=2')
 }
 
+/** 在调用方的 IMMEDIATE 写事务内按本地日期分配短号。批量回填时每个日期只查一次最大序号。 */
+function taskCodeAllocator(db: DatabaseSync) {
+  const max = db.prepare(`SELECT max(CAST(substr(display_code, 12) AS INTEGER)) AS seq FROM studio_task WHERE display_code GLOB ?`)
+  const days = new Map<string, number>()
+  return (createdAt: string) => {
+    const day = formatLocalTime(createdAt).slice(0, 10).replaceAll('-', '')
+    if (!/^\d{8}$/u.test(day)) throw new Error('Invalid Studio task creation date')
+    const prefix = `T-${day}-`
+    const next = (days.get(day) ?? Number(max.get(`${prefix}*`)?.seq ?? 0)) + 1
+    days.set(day, next)
+    return prefix + String(next).padStart(2, '0')
+  }
+}
+
+function migrateTaskCodes(db: DatabaseSync): void {
+  if (!db.prepare("SELECT 1 FROM studio_schema_extension WHERE name = 'v2.1-1'").get()) {
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('studio_task') WHERE name='display_code'").get()) {
+      db.exec('ALTER TABLE studio_task ADD COLUMN display_code TEXT')
+    }
+    db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS studio_task_display_code ON studio_task(display_code);
+      CREATE INDEX IF NOT EXISTS studio_execution_session ON studio_task_execution(session_id);
+      INSERT INTO studio_schema_extension VALUES ('v2.1-1');`)
+  }
+  // 回滚到旧宿主后新登记的任务也可能为空；已有编号始终保留，包括宿主切换时区后。
+  const missing = db.prepare('SELECT task_id, created_at FROM studio_task WHERE display_code IS NULL ORDER BY created_at, rowid').all()
+  const allocate = taskCodeAllocator(db), update = db.prepare('UPDATE studio_task SET display_code = ? WHERE task_id = ?')
+  for (const row of missing) update.run(allocate(String(row.created_at)), row.task_id!)
+}
+
 /** 保持 V1.1 的备份格式版本；纯增量扩展在同一启动事务内独立记版，失败时表、列与标记一起回滚。 */
 function migrateStageA(db: DatabaseSync): void {
   db.exec('CREATE TABLE IF NOT EXISTS studio_schema_extension (name TEXT PRIMARY KEY) STRICT')
@@ -412,6 +442,7 @@ export class ManagedWorkerStore {
         if (version === 0) migrateV1(db)
         if (version < 2) migrateV2(db)
         migrateStageA(db)
+        migrateTaskCodes(db)
         initStudioAssetSchema(db)
         db.exec(`CREATE TABLE IF NOT EXISTS studio_directory_wait (task_id TEXT PRIMARY KEY, waiting_on TEXT NOT NULL) STRICT;
           DELETE FROM studio_directory_wait;`)
@@ -722,10 +753,10 @@ export class ManagedWorkerStore {
       }
       const taskId = randomUUID()
       this.#db.prepare(`INSERT INTO studio_task (task_id, project_id, source_message_id, request_key, requester_bot_id, workspace_path,
-        permission, status, title, request_text, created_at, updated_at, source_session_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        permission, status, title, request_text, created_at, updated_at, source_session_id, display_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(taskId, input.projectId, input.sourceMessageId, key, input.requesterBotId, workspace,
           input.permission, confirmation ? 'waiting_approval' : 'queued', input.title ?? input.requestText.slice(0, 120).toWellFormed(),
-          input.requestText, at, at, input.sourceSessionId ?? input.leader?.sessionId ?? null)
+          input.requestText, at, at, input.sourceSessionId ?? input.leader?.sessionId ?? null, taskCodeAllocator(this.#db)(at))
       this.#db.prepare('UPDATE studio_task SET last_strategy_hash = ?, strategy_request = ?, strategy_note = ?, evidence_note = ? WHERE task_id = ?')
         .run(strategyHash(instruction, input.permission, workspace, input.routeId, input.model, input.newStrategy, input.newEvidence), instruction,
           input.newStrategy ?? null, input.newEvidence ?? null, taskId)
@@ -799,14 +830,14 @@ export class ManagedWorkerStore {
     const status = task.status === 'delivered' ? 'delivered' : task.status === 'interrupted' || task.status === 'cancelled' ? 'interrupted' : 'delegated'
     const evidence = task.checkResult
     const detail = task.resultSummary ?? (typeof evidence === 'string' ? evidence : null)
+    const body = detail && (parseLegacyReceiptText(detail)?.bodyText ?? detail)
     // 只回传摘要，完整 Worker 正文、命令输出和原生日志仍通过任务详情查看。
     const summary = task.blockedReason ? `${task.blockedReason.obstacle} ${task.blockedReason.resumeConditions}` : evidence && typeof evidence === 'object'
       ? `改动 ${evidence.changedFiles.length + (evidence.omittedChangedFiles ?? 0)} 项；检查 ${evidence.checks.length + (evidence.omittedChecks ?? 0)} 项（${evidence.overallCheckStatus}）。`
-        + (task.status === 'delivered' && detail?.includes('Worker 正文（不作为宿主证据）：\n')
-          ? `\n${detail.split('Worker 正文（不作为宿主证据）：\n', 2)[1]?.slice(0, 850).toWellFormed() ?? ''}` : '')
-      : detail?.slice(0, 1_000).toWellFormed()
+        + (task.status === 'delivered' && body ? `\n${body.slice(0, 850).toWellFormed()}` : '')
+      : body?.slice(0, 1_000).toWellFormed()
     return this.studio.forwardNoticeInTx(route, `${task.taskId}:${task.status}:${task.authorizationVersion}`,
-      `项目「${route.projectName}」｜受理 ${route.forwardId}｜任务 ${task.taskId}：${studioTaskStatusLabel[task.status]}。${summary ? `\n${summary}` : ''}`,
+      `项目「${route.projectName}」｜${formatTaskLabel(task)}（${studioTaskStatusLabel[task.status]}）${summary ? `\n${summary}` : ''}`,
       status, skipFeishu, task.status === 'delivered' || task.guardAudits?.some(a => a.decision !== 'escalate') ? taskId : undefined)
   }
 
@@ -889,7 +920,7 @@ For all workspace reads, writes, edits, and ${REGISTER_ARTIFACT} calls, use path
       const failure = checkFailure(checkResult) ?? (!result ? runtime ?? runtimeFailure(null, outcome) : undefined)
       const reason = failure && recordFailure(db, task, execution.executionEpoch, failure, checkResult)
       const receipt = mergeReceipts(task.checkResult, checkResult)
-      const summary = receipt ? studioDeliverySummary(task, receipt, result?.text) : result?.text ?? failure?.summary ?? null
+      const summary = result ? studioDeliveryBody(result.text, receipt) : failure?.summary ?? null
       // 有 Worker 正文即已交付；检查失败仍计入止损，可在同一任务上重试。
       const status = reason ? 'blocked' : result ? 'delivered' : 'interrupted'
       db.prepare(`UPDATE studio_task SET status = ?, authorization_version = authorization_version + 1, result_summary = ?,
@@ -999,7 +1030,7 @@ For all workspace reads, writes, edits, and ${REGISTER_ARTIFACT} calls, use path
       const changed = db.prepare(`UPDATE studio_task SET status = ?, authorization_version = ?, updated_at = ?,
         result_summary = coalesce(?, result_summary), check_result = coalesce(?, check_result)
         WHERE task_id = ? AND status = 'running' AND authorization_version = ?`)
-        .run(reason ? 'blocked' : 'waiting_approval', version, at, receipt ? studioDeliverySummary(task, receipt) : null, receipt ? JSON.stringify(receipt) : null,
+        .run(reason ? 'blocked' : 'waiting_approval', version, at, receipt ? (reason ? '任务受阻。' : '任务正在等待确认。') : null, receipt ? JSON.stringify(receipt) : null,
           task.taskId, execution.authorizationVersion)
       if (!changed.changes) return false
       const ended = db.prepare(`UPDATE studio_task_execution SET ended_at = ?, outcome = ?

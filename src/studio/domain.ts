@@ -1,8 +1,9 @@
 /** 只读投影不授予 Bot、会话或任务执行权限。 */
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { z } from 'zod'
+import { formatTaskLabel, normalizeTaskCode, parseLegacyReceiptText } from './presentation.ts'
 import { ASSISTANT_CONVERSATION, GIT_CONFLICT_CHOICES, isStudioInternalSession, STUDIO_ACTIVE_TASK_STATUSES, STUDIO_PAGE_SIZE, STUDIO_TEXT_LIMIT, type StudioArtifact, type StudioConsultation, type StudioCheckResult, type StudioPage,
-  type StudioTaskConcurrencySummary, type StudioGuardAuditSummary, type StudioPending, type StudioProjectSummary, type StudioRecordRole, type StudioSessionRecord, type StudioTaskScope, type StudioTaskStatus, type StudioTaskSummary } from './protocol.ts'
+  type StudioDeliveryReceiptSummary, type StudioTaskConcurrencySummary, type StudioGuardAuditSummary, type StudioPending, type StudioProjectSummary, type StudioRecordRole, type StudioSessionRecord, type StudioTaskScope, type StudioTaskStatus, type StudioTaskSummary } from './protocol.ts'
 
 const at = (value: unknown) => typeof value === 'string' ? Date.parse(value) || 0 : 0
 const nullable = (value: unknown) => typeof value === 'string' ? value : null
@@ -53,13 +54,26 @@ export function studioRecordRole(value: unknown): StudioRecordRole {
   }
 }
 
+// 历史数据可能复用 Worker Session，取最近的执行，避免联表导致分页重复。
+const SESSION_SELECT = `SELECT s.rowid AS cursor, s.*, p.name AS project_name, t.display_code, t.title AS task_title,
+  (s.role = 'leader' AND p.project_id IS NOT NULL AND (p.state != 'active' OR NOT EXISTS (
+    SELECT 1 FROM studio_project_leader l WHERE l.project_id = p.project_id AND l.management_epoch = p.management_epoch
+      AND l.session_id = s.session_id))) AS retired
+  FROM studio_session s LEFT JOIN studio_project p ON p.project_id = s.project_id
+  LEFT JOIN studio_advisor_consultation a ON a.advisor_session_id = s.session_id
+  LEFT JOIN studio_task t ON t.task_id = coalesce(a.task_id, (SELECT e.task_id FROM studio_task_execution e
+    WHERE e.session_id = s.session_id ORDER BY e.rowid DESC LIMIT 1))`
+
 function sessionRow(row: Row): StudioSessionRecord {
   return { id: String(row.session_id), conversationId: nullable(row.project_id) ?? ASSISTANT_CONVERSATION,
-    role: studioRecordRole(row.role), createdAt: at(row.created_at), ...(row.readonly_legacy === 1 ? { readonlyLegacy: true } : {}) }
+    ...(typeof row.project_name === 'string' && { projectName: row.project_name }),
+    ...(typeof row.display_code === 'string' && { taskDisplayCode: row.display_code }),
+    ...(typeof row.task_title === 'string' && { taskTitle: row.task_title }),
+    role: studioRecordRole(row.role), createdAt: at(row.created_at), ...(row.readonly_legacy === 1 || row.retired === 1 ? { readonlyLegacy: true } : {}) }
 }
 
 export function studioSession(db: DatabaseSync, id: string): StudioSessionRecord | undefined {
-  const row = db.prepare('SELECT * FROM studio_session WHERE session_id = ?').get(id)
+  const row = db.prepare(`${SESSION_SELECT} WHERE s.session_id = ?`).get(id)
   return row && sessionRow(row)
 }
 
@@ -70,9 +84,10 @@ function page<T>(rows: Row[], decode: (row: Row) => T): StudioPage<T> {
 
 export function studioRecords(db: DatabaseSync, query?: string, before?: number): StudioPage<StudioSessionRecord> {
   const term = query?.trim().toLowerCase() ?? ''
-  return page(db.prepare(`SELECT rowid AS cursor, * FROM studio_session WHERE (?1 = '' OR instr(lower(session_id), ?1) > 0
-    OR instr(lower(coalesce(project_id, 'assistant')), ?1) > 0 OR instr(lower(role), ?1) > 0)
-    AND (?2 IS NULL OR rowid < ?2) ORDER BY rowid DESC LIMIT ${STUDIO_PAGE_SIZE + 1}`).all({ '1': term, '2': before ?? null }), sessionRow)
+  return page(db.prepare(`${SESSION_SELECT} WHERE (?1 = '' OR instr(lower(s.session_id), ?1) > 0
+    OR instr(lower(coalesce(s.project_id, 'assistant')), ?1) > 0 OR instr(lower(s.role), ?1) > 0
+    OR instr(lower(p.name), ?1) > 0 OR instr(lower(t.title), ?1) > 0 OR instr(lower(t.display_code), ?1) > 0 OR instr(lower(t.task_id), ?1) > 0)
+    AND (?2 IS NULL OR s.rowid < ?2) ORDER BY s.rowid DESC LIMIT ${STUDIO_PAGE_SIZE + 1}`).all({ '1': term, '2': before ?? null }), sessionRow)
 }
 
 const TASK_SELECT = `SELECT t.rowid AS cursor, t.*, p.name AS project_name, e.session_id, e.result_event_seq, e.route_id, e.model_json FROM studio_task t
@@ -112,6 +127,25 @@ function taskCheckResult(value: unknown): StudioTaskSummary['checkResult'] {
   return parsed.success ? parsed.data : value
 }
 
+/** 只批量读取本页交付关联的任务。独立消息库或没有宿主证据的任务不补造空收据。 */
+export function studioDeliveryReceipts(db: DatabaseSync, taskIds: readonly string[]): Map<string, StudioDeliveryReceiptSummary> {
+  const receipts = new Map<string, StudioDeliveryReceiptSummary>()
+  if (!taskIds.length || !db.prepare("SELECT 1 FROM pragma_table_info('studio_task') WHERE name='display_code'").get()) return receipts
+  const rows = db.prepare(`SELECT task_id, display_code, workspace_path, permission, check_result FROM studio_task
+    WHERE task_id IN (SELECT value FROM json_each(?)) AND check_result IS NOT NULL`).iterate(JSON.stringify(taskIds))
+  for (const row of rows) {
+    const taskId = String(row.task_id), result = taskCheckResult(row.check_result)
+    if (result === null) continue
+    const info = { taskId, taskDisplayCode: String(row.display_code), workspacePath: nullable(row.workspace_path), permission: row.permission as StudioTaskSummary['permission'] }
+    if (typeof result === 'string') receipts.set(taskId, { ...info, legacySummary: result, changedFiles: [], checks: [], overallCheckStatus: 'not_run' })
+    else {
+      const { version: _, ...evidence } = result
+      receipts.set(taskId, { ...info, ...evidence })
+    }
+  }
+  return receipts
+}
+
 const excerpt = (text: string, limit: number) => text.length > limit ? `${text.slice(0, limit - 1).toWellFormed()}…` : text
 
 function outputLines(outputs: StudioTaskSummary['outputs']): string[] {
@@ -120,7 +154,14 @@ function outputLines(outputs: StudioTaskSummary['outputs']): string[] {
     ...(outputs.length > 16 ? [`- 另有 ${outputs.length - 16} 个文件。`] : [])]
 }
 
-/** 交付先给出宿主事实，再区分 Worker 原文。跨端摘要截取有限条目；任务 API 保留结构化明细。 */
+/** 消息正文不嵌入收据；没有可显示的 Worker 输出时也不能把失败的检查说成成功。 */
+export function studioDeliveryBody(workerText: string, evidence?: StudioCheckResult): string {
+  if (workerText.trim()) return excerpt(workerText, STUDIO_TEXT_LIMIT)
+  if (!evidence) return '任务已完成，未返回正文。'
+  return evidence.overallCheckStatus === 'failed' ? '任务执行完成，但存在未通过的检查，详见下方执行收据。' : '任务已完成，详见下方执行收据。'
+}
+
+/** 任务读取工具没有折叠面板，需要先给出宿主事实，再区分 Worker 原文。 */
 export function studioDeliverySummary(task: Pick<StudioTaskSummary, 'workspacePath' | 'permission' | 'outputs' | 'concurrency'>, evidence: StudioCheckResult,
   workerText?: string): string {
   const omittedFiles = (evidence.omittedChangedFiles ?? 0) + Math.max(0, evidence.changedFiles.length - 16)
@@ -146,14 +187,17 @@ export function studioDeliverySummary(task: Pick<StudioTaskSummary, 'workspacePa
 }
 
 /** 从统一账本显示状态与已保存的交付，兼容没有收据的历史任务。 */
-export function studioTaskText(task: StudioTaskSummary): string {
-  const detail = task.resultSummary ?? (typeof task.checkResult === 'object' && task.checkResult
-    ? studioDeliverySummary(task, task.checkResult) : task.checkResult)
+export function studioTaskText(task: StudioTaskSummary, mode: 'tool' | 'message' = 'tool'): string {
+  const evidence = task.checkResult, saved = task.resultSummary
+  const body = saved && (parseLegacyReceiptText(saved)?.bodyText ?? saved)
+  const detail = typeof evidence === 'string' || !evidence ? saved ?? evidence
+    : mode === 'tool' ? studioDeliverySummary(task, evidence, body ?? undefined) : body
   const stop = task.blockedReason
   const attempts = task.failureStreak ? `\n连续失败：${task.failureStreak}` : ''
   const block = stop ? `\n障碍：${stop.obstacle}\n${stop.attemptedPaths.join('\n')}\n恢复条件：${stop.resumeConditions}` : ''
   const outputs = detail?.includes('交付文件（在 Web Studio 查看/下载）：') ? '' : outputLines(task.outputs).join('\n')
-  return `${task.taskId}: ${task.status}${attempts}${block}${outputs ? `\n${outputs}` : ''}${detail ? `\n\n${detail}` : ''}`
+  const status = task.concurrency?.mergeStatus === 'conflict' ? '存在合并冲突' : studioTaskStatusLabel[task.status]
+  return `${formatTaskLabel(task)}（${status}）${attempts}${block}${outputs ? `\n${outputs}` : ''}${detail ? `\n\n${detail}` : ''}`
 }
 
 function taskRow(row: Row): StudioTaskSummary {
@@ -166,7 +210,7 @@ function taskRow(row: Row): StudioTaskSummary {
     return typeof artifact?.title === 'string' && typeof artifact.text === 'string' && typeof artifact.source?.sessionId === 'string'
       && Number.isSafeInteger(artifact.source.eventSeq)
   }) : []
-  return { taskId: String(row.task_id), projectId: nullable(row.project_id), projectName: nullable(row.project_name),
+  return { taskId: String(row.task_id), displayCode: String(row.display_code), projectId: nullable(row.project_id), projectName: nullable(row.project_name),
     conversationId: nullable(row.project_id) ?? ASSISTANT_CONVERSATION, sourceSessionId: nullable(row.source_session_id),
     routeId: nullable(row.route_id), model: savedModel.safeParse(json(row.model_json, null)).data ?? null,
     blockedReason: blockedReason.safeParse(json(row.blocked_reason, null)).data ?? null, failureStreak: Number(row.failure_streak ?? 0),
@@ -230,7 +274,10 @@ function attachTaskReceipts(db: DatabaseSync, tasks: StudioTaskSummary[]): void 
 }
 
 export function studioTask(db: DatabaseSync, id: string): StudioTaskSummary | undefined {
-  const row = db.prepare(`${TASK_SELECT} WHERE t.task_id = ?`).get(id)
+  const code = normalizeTaskCode(id)
+  const lookup = db.prepare(`${TASK_SELECT} WHERE ${code ? 't.display_code' : 't.task_id'} = ?`)
+  const row = lookup.get(code ?? id) ?? (/[A-F]/u.test(id) && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/iu.test(id)
+    ? lookup.get(id.toLowerCase()) : undefined)
   if (!row) return
   const task = taskRow(row)
   attachTaskReceipts(db, [task])
@@ -252,10 +299,10 @@ export const studioTaskStatusLabel: Record<StudioTaskStatus, string> = {
 }
 
 /** 直接读取全部在途任务的摘要所需字段，不受历史任务列表分页的影响。 */
-export function studioActiveTasks(db: DatabaseSync): Array<Pick<StudioTaskSummary, 'taskId' | 'title' | 'status'>> {
-  return db.prepare(`SELECT task_id, title, status FROM studio_task
+export function studioActiveTasks(db: DatabaseSync): Array<Pick<StudioTaskSummary, 'taskId' | 'displayCode' | 'title' | 'status'>> {
+  return db.prepare(`SELECT task_id, display_code, title, status FROM studio_task
     WHERE status IN ${activeStatuses} ORDER BY rowid DESC`).all()
-    .map(row => ({ taskId: String(row.task_id), title: String(row.title), status: row.status as StudioTaskSummary['status'] }))
+    .map(row => ({ taskId: String(row.task_id), displayCode: String(row.display_code), title: String(row.title), status: row.status as StudioTaskSummary['status'] }))
 }
 
 /** 这里只读取已经交付的当前任务输出，不读取旧工作表，也不把内部日志当成结果转发。 */
@@ -274,7 +321,7 @@ export function studioBlockingItems(db: DatabaseSync): StudioPending[] {
     WHERE t.status='blocked' ORDER BY t.rowid DESC`).all()
   return rows.map(row => {
     const common = { id: `${BLOCK_PREFIX}${row.task_id}:${row.authorization_version}`, kind: 'blocked' as const, taskId: String(row.task_id),
-      conversationId: nullable(row.project_id) ?? ASSISTANT_CONVERSATION, requester: 'Agent Studio', state: 'pending' as const, createdAt: at(row.updated_at) }
+      taskDisplayCode: String(row.display_code), conversationId: nullable(row.project_id) ?? ASSISTANT_CONVERSATION, requester: 'Agent Studio', state: 'pending' as const, createdAt: at(row.updated_at) }
     if (row.conflict_reason) {
       const files = json(row.conflict_files_json, []), conflict = { reason: String(row.conflict_reason), branchName: String(row.branch_name),
         baseCommit: String(row.base_commit), conflictFiles: Array.isArray(files) ? files.map(String) : [], ...(typeof row.patch_asset_id === 'string' && { patchAssetId: row.patch_asset_id }) }
@@ -283,7 +330,7 @@ export function studioBlockingItems(db: DatabaseSync): StudioPending[] {
         options: [...GIT_CONFLICT_CHOICES], acceptsText: false, mobile: 'card' }
     }
     return { ...common, title: String(row.title || 'Studio task is blocked'),
-      detail: blockedReason.safeParse(json(row.blocked_reason, null)).success ? studioTaskText(taskRow(row)) : nullable(row.check_result) ?? 'Confirm the blocking condition has been resolved. Clearing does not rerun the task.',
+      detail: blockedReason.safeParse(json(row.blocked_reason, null)).success ? studioTaskText(taskRow(row), 'message') : nullable(row.check_result) ?? 'Confirm the blocking condition has been resolved. Clearing does not rerun the task.',
       options: [], acceptsText: true, mobile: 'unsupported' }
   })
 }
