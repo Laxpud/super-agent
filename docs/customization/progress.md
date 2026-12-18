@@ -1,5 +1,22 @@
 # 定制进展与下一步
 
+## 2026-12-18 · V2.1（双端卡片统一与可读标识打磨）实现、离线全量验收与隔离副本真实模型实测记录
+
+按 [V2.1 双端卡片统一与可读标识打磨计划](requirements/v2.1-plan.md) 完成全部实现（代码提交 `b4314a3`：`feat(studio): 实现 V2.1 双端卡片统一与可读标识打磨`，42 个文件变更，新增 [presentation.ts](../../src/studio/presentation.ts)、[receipt.tsx](../../src/studio-web/receipt.tsx)、[studio-v2-1.spec.ts](../../tests/studio-v2-1.spec.ts) 并同步登记至 [007-architecture.md](../007-architecture.md)）、离线全量验收与隔离克隆副本 profile 真实模型端到端实测（测后已自动关闭并清理全部临时副本与工作区，真实 `super-agent` 配置哈希逐字节未变，尚未部署至真实 `super-agent` profile）：
+
+- **实现补充亮点：**
+  - **幂等迁移与短号标识：**保持 `PRAGMA user_version = 2`，通过 `studio_schema_extension` 标记 `v2.1-1` 幂等迁移 `studio_task.display_code`（本地时区 `T-YYYYMMDD-NN` + 唯一索引 + 按 `created_at/rowid` 幂等回填），底层 UUID、64 位 SHA-256 与审计技术标识 100% 保留。
+  - **Git 隔离分支与补丁短号化：**新隔离分支与受管补丁命名为 `studio/T-YYYYMMDD-NN`（重试追加 `-r<epoch>`）与 `T-YYYYMMDD-NN.patch`，完全兼容历史 `studio/task-*` 分支。
+  - **Web 端共享收据与技术详情组件：**新增 [receipt.tsx](../../src/studio-web/receipt.tsx) 复用任务详情的完整收据明细；[ui.tsx](../../src/studio-web/ui.tsx) 统一提供 `CopyTechId` / `TechDetails` 组件（含剪贴板不可用时的只读手动复制回退）。
+  - **飞书端 Card 2.0 一体化拦截卡、双折叠面板与路径脱敏：**飞书端统一红/橙一体化拦截卡与末片双折叠面板（「执行收据」+「Guard 已自动放行」），严守 28,000 UTF-8 字节硬预算与多级降级；同时对飞书「执行收据」折叠面板中的宿主机绝对路径（`workspacePath`、`workdir`、绝对改动路径与历史模板/命令输出路径）做 basename / 相对路径脱敏，避免向外部 IM 泄露本机绝对目录（Web 端仍保留完整绝对路径供本地核对）。
+- **离线全量验收（2026-12-18）：**`git diff --check` 退出 0；`./node_modules/.bin/tsc --noEmit` 零错误；`./node_modules/.bin/vitest run` **87/87 个测试文件、1,801/1,801 项测试全部通过**（含新增 [studio-v2-1.spec.ts](../../tests/studio-v2-1.spec.ts) 17 项、扩展后的 [studio-web.spec.tsx](../../tests/studio-web.spec.tsx) 62 项、[studio-feishu-message.spec.ts](../../tests/studio-feishu-message.spec.ts) 33 项、[studio-feishu.spec.ts](../../tests/studio-feishu.spec.ts) 41 项、[studio-stage-b-feishu.spec.ts](../../tests/studio-stage-b-feishu.spec.ts) 14 项、[docs.spec.ts](../../tests/docs.spec.ts) 6/6、[class-docs.spec.ts](../../tests/class-docs.spec.ts) 1/1）；`./node_modules/.bin/tsdown` 3 组目标全量构建成功；隔离 DSH `0.3.0-rc.2` Host smoke（[studio-runtime.smoke.mjs](../../tests/fixtures/studio-runtime.smoke.mjs)）**20/20 项全部通过**。
+- **隔离克隆 `super-agent` 副本 profile 真实模型端到端实测（2026-12-18）：**遵循 [AGENTS.md](../../AGENTS.md) 规范，从 `~/.dsh/profiles/super-agent` 克隆临时隔离副本（随机空闲端口、独立临时 `stateDir`、加载本仓库最新构建产物、彻底移除 `feishuConversation`/`studioFeishuCredentialId`/`selfUpdate` 并禁用 `dsh-agy-link` 与 `dsh-notify-me`），真实调用 `openai-codex / gpt-6.3-astra (low)`（Assistant / Worker / Advisor）与 `deepseek-account / deepseek-flash (low)`（语义 Guard），测后自动关闭并清理全部临时副本与工作区，核验真实 `~/.dsh/profiles/super-agent/{cordis.yml,cordis.patch.yml,package.json}` 的 SHA-256 哈希逐字节未变：
+  - **场景 1（只读任务 + Advisor 咨询 + 短号 + 收据折叠 + 会话投影）：**真实调用 `studio_consult_advisor` 与只读 `studio_delegate_task`，分配 `T-20261218-01`（完整 UUID 保留）；交付正文无 `宿主执行收据｜`/`Worker 正文（不作为宿主证据）` 与裸露 UUID 且准确返回标记 `V21-ALPHA-9042`；结构化收据折叠摘要为 `执行收据 · 只读 · 未改文件`；`records` 按 `T-20261218-01` 搜索准确命中 Worker 会话，Worker 与 Advisor 会话分别格式化为 `Worker · Assistant · T-20261218-01 ...` 与 `Advisor · Assistant · 2026-12-18 11:17`，无裸露 `agent-studio-*`。
+  - **场景 2（小写短号查询 + 系统禁止受保护路径拦截 + 红顶栏一体化卡片）：**小写短号 `t-20261218-01` 调用 `studio_read_task` 成功；Worker 尝试 `read` 临时 `stateDir/managed-worker.sqlite` 触发真实第 3 层硬红线（`source: 'hard-redline'`，`STUDIO_OUTSIDE_WORKSPACE`），人话化投影为红顶栏「系统禁止此操作」与「已禁止访问受保护的宿主数据或本机凭据」（底层原始英文错误码与 reason 保留）；经 `deliveryParts` 构造单张飞书 Card 2.0 红卡（2,506 字节 ≤ 28,000），含「查看技术详情」与「执行收据」折叠面板且「执行收据」面板已脱敏为工作区目录名 `sample-repo`。
+  - **场景 3（脏 Git 工作区写任务 + 冲突卡 + 分支/补丁短号化 + 丢弃分支）：**脏 Git 主工作区写任务自动隔离至分支 `studio/T-20261218-01`，生成 `dirty_overlap` 冲突待办卡（`taskDisplayCode: T-20261218-01`）与受管补丁 `T-20261218-01.patch`；回复「丢弃任务分支」后待办状态转为 `resolved`，用户本地未提交改动 `user-local-edit` 完好无损，补丁仍可通过受控接口 200 读取且含 Worker 改动。
+  - **场景 4（语义 Guard 自动放行 + 飞书双折叠面板）：**显式授权读取工作区外临时文件后，真实 `deepseek-flash` 语义 Guard 自动放行（1 项操作，标题 `Guard 已自动放行 1 项操作`），Worker 准确返回标记 `EXT-GUARD-OK-2026`；经 `deliveryParts` 构造单张飞书 Card 2.0 卡片（1,780 字节 ≤ 28,000），底部并列脱敏后的「执行收据 · 只读 · 未改文件」与「Guard 已自动放行 1 项操作」折叠面板。
+- **下一步：**待用户确认后经 `scripts/studio-deploy` 受控部署至真实 `super-agent` profile，按 [V2.1 设计与实施计划 §5.3](requirements/v2.1-plan.md#53-真实-super-agent-飞书真机与视觉终验由用户确认) 完成真机 Web 浏览器与飞书客户端最终视觉观感验收。
+
 ## 2026-12-10 · V2 真实 super-agent 真机终验通过与正式收口记录
 
 经受控自举部署更新至真实 `super-agent` profile（`releaseId: 20f4371a`，`ready: true`，`feishu: online`）后，用户已完成 Web 与飞书双端真机终验并正式验收 **Agent Studio V2**（详见 [V2 设计与实施计划 §8.2.2](requirements/v2-plan.md#822-真实-super-agent-飞书真机与视觉终验由用户确认)）：
