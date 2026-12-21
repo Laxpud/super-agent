@@ -1,5 +1,5 @@
 // 在 Linux 上运行：DSH_INSTALL_DIR=/absolute/path/to/@deepseek-ai/dsh STUDIO_SMOKE_BROWSER=/absolute/path/to/chromium node tests/fixtures/studio-self-update.smoke.mjs
-// 依赖 pnpm 11.7.0 及可访问锁文件指定的注册表；不读写检出的 node_modules 或真实用户缓存。
+// 依赖 pnpm 12.30.1 及可访问锁文件指定的注册表；不读写检出的 node_modules 或真实用户缓存。
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'

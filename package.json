@@ -59,7 +59,7 @@
     "node": "^24.22.3 || >=26.13.1",
     "dsh": "^0.3.0-rc.2"
   },
-  "packageManager": "pnpm@11.7.0",
+  "packageManager": "pnpm@12.30.1",
   "dependencies": {
     "@larksuiteoapi/node-sdk": "1.76.0",
     "proper-lockfile": "4.1.2",

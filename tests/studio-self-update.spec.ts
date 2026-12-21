@@ -80,7 +80,7 @@ function fixture(overrides: Partial<StudioSelfUpdateConfig> = {}, failedCheck = 
   for (const name of ['cordis.patch.yml', 'tsdown.config.ts', 'pnpm-lock.yaml', 'src/managed-worker/index.ts', 'src/studio-web/index.tsx']) {
     writeFileSync(join(repoPath, name), '')
   }
-  writeFileSync(join(repoPath, 'package.json'), JSON.stringify({ name: 'agent-studio', packageManager: 'pnpm@11.7.0',
+  writeFileSync(join(repoPath, 'package.json'), JSON.stringify({ name: 'agent-studio', packageManager: 'pnpm@12.30.1',
     scripts: { check: 'node -e "process.exit(17)"' } }))
   const path = join(stateDir, STUDIO_DB), domain = new ManagedWorkerStore(path, stateDir)
   const stop = new AbortController(), handoff = vi.fn(async () => {})
@@ -92,7 +92,8 @@ function fixture(overrides: Partial<StudioSelfUpdateConfig> = {}, failedCheck = 
       // 复用已经运行测试的 pnpm 版本；临时 HOME 不应为单测再次联网安装工具。
       const corepackHome = process.env.COREPACK_HOME ?? join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'node', 'corepack')
       const checked = spawnSync('pnpm', ['check'], { cwd: source, env: { HOME: root, PATH: process.env.PATH,
-        COREPACK_HOME: corepackHome, COREPACK_ENABLE_NETWORK: '0', CI: 'true' }, encoding: 'utf8', timeout: 12_000 })
+        COREPACK_HOME: corepackHome, COREPACK_ENABLE_NETWORK: '0', npm_config_manage_package_manager_versions: 'false',
+        pnpm_config_manage_package_manager_versions: 'false', CI: 'true' }, encoding: 'utf8', timeout: 12_000 })
       if (checked.error) throw checked.error
       exitCode = checked.status
       writeFileSync(log, checked.stdout + checked.stderr)
