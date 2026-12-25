@@ -151,8 +151,10 @@ export function copyRelease(source: string, target: string, buildId: string, exp
 
 export type StudioReloadCommand = NonNullable<StudioSelfUpdateConfig['reloadCommand']>
 
-export function validateReloadCommand(command: StudioReloadCommand): void {
-  if (!isAbsolute(command.executable) || resolve(command.executable) !== command.executable || !lstatSync(realpathSync(command.executable)).isFile() ||
+export function validateReloadCommand(command: StudioReloadCommand, options: { requireExecutableExists?: boolean } = {}): void {
+  const requireExists = options.requireExecutableExists !== false
+  if (!isAbsolute(command.executable) || resolve(command.executable) !== command.executable ||
+    (requireExists && !lstatSync(realpathSync(command.executable)).isFile()) ||
     command.args.some(argument => !argument.isWellFormed() || argument.includes('\0') || argument.includes('--from-default-profile')) ||
     (command.profileName !== undefined && !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u.test(command.profileName))) throw new Error('Invalid Studio reload recipe')
   if (command.cwd !== undefined) canonicalDirectory(command.cwd)

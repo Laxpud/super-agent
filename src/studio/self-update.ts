@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path'
 import { setImmediate as yieldToHost, setTimeout as delay } from 'node:timers/promises'
 import type { ManagedWorkerStore } from '../managed-worker/store.ts'
 import { resolveLoadedBuildInfo } from './build-info.ts'
+import { isDshScriptArg, resolveLiveDshRuntime } from './host-runtime.ts'
 import { StudioError } from './pending.ts'
 import { formatUpdateConfirmation } from './presentation.ts'
 import { ASSISTANT_CONVERSATION, SELF_UPDATE_CHOICES, SELF_UPDATE_PENDING_ID, type StudioBuildInfo, type StudioPending,
@@ -47,6 +48,7 @@ export interface StudioSelfUpdateOptions {
   build: Readonly<StudioBuildInfo>
   runPrecheck?: RunStudioPrecheck
   handoff?: typeof handoffStudioUpdate
+  resolveLiveHostRuntime?: typeof resolveLiveDshRuntime
   drainTimeoutMs?: number
 }
 
@@ -59,11 +61,16 @@ export class StudioSelfUpdate {
   readonly #build: Readonly<StudioBuildInfo>
   readonly #precheck: RunStudioPrecheck
   readonly #handoff: typeof handoffStudioUpdate
+  readonly #resolveLiveHostRuntime: typeof resolveLiveDshRuntime
   #probation = false
 
   constructor(private readonly store: ManagedWorkerStore, private readonly runtime: Runtime, private readonly options: StudioSelfUpdateOptions) {
     this.#config = structuredClone(options.config)
-    if (this.#config.reloadCommand) validateReloadCommand(this.#config.reloadCommand)
+    this.#resolveLiveHostRuntime = options.resolveLiveHostRuntime ?? resolveLiveDshRuntime
+    // 允许跟随宿主运行时的配方在启动阶段跳过旧 executable 存在性检查，避免升级/清理旧 Node 后整个插件无法加载。
+    if (this.#config.reloadCommand) validateReloadCommand(this.#config.reloadCommand, {
+      requireExecutableExists: !this.#canFollowHostRuntime(this.#config.reloadCommand),
+    })
     if (this.#config.healthTimeoutMs !== undefined && (!Number.isSafeInteger(this.#config.healthTimeoutMs) || this.#config.healthTimeoutMs < 1 ||
       this.#config.healthTimeoutMs > 300_000)) throw new Error('Invalid Studio health timeout')
     this.#build = Object.freeze({ ...options.build })
@@ -183,6 +190,11 @@ export class StudioSelfUpdate {
     this.#timers.add(timer)
   }
 
+  /** 判断配方是否允许在运行时替换为当前宿主 Node 与 DSH 入口；兼容未显式固定路径的存量配方。 */
+  #canFollowHostRuntime(recipe: StudioReloadCommand): boolean {
+    return recipe.followHostRuntime === true || (recipe.followHostRuntime !== false && isDshScriptArg(recipe.args[0]))
+  }
+
   #command(): StudioReloadCommand | undefined {
     const recipe = this.#config.reloadCommand
     if (!recipe) return
@@ -190,8 +202,20 @@ export class StudioSelfUpdate {
     if ((home && recipe.dshHome && realpathSync(home) !== recipe.dshHome) || (profile && recipe.profileName && profile !== recipe.profileName)) {
       throw updateError('STUDIO_UPDATE_PROFILE_MISMATCH', 'The reload recipe is not registered for the active Studio profile.')
     }
+    let executable = recipe.executable
+    const args = [...recipe.args]
+    if (this.#canFollowHostRuntime(recipe)) {
+      const live = this.#resolveLiveHostRuntime()
+      if (live) {
+        executable = live.nodePath
+        // 仅替换首个 DSH 脚本参数，保留所有者配置的 --profile/--host/--port/--no-open 等其余参数。
+        if (isDshScriptArg(args[0])) args[0] = live.dshScript
+        else args.unshift(live.dshScript)
+      }
+    }
     const dshHome = recipe.dshHome ?? (home && realpathSync(home)), profileName = recipe.profileName ?? profile
-    const command: StudioReloadCommand = { ...recipe, args: [...recipe.args], ...(dshHome && { dshHome }), ...(profileName && { profileName }) }
+    const command: StudioReloadCommand = { executable, args, ...(recipe.cwd !== undefined && { cwd: recipe.cwd }),
+      ...(dshHome && { dshHome }), ...(profileName && { profileName }) }
     validateReloadCommand(command)
     return command
   }

@@ -27,7 +27,7 @@ export const STUDIO_DB = 'managed-worker.sqlite'
 export interface StudioSelfUpdateConfig {
   repoPath?: string
   installRoot?: string
-  reloadCommand?: { executable: string; args: string[]; cwd?: string; dshHome?: string; profileName?: string }
+  reloadCommand?: { executable: string; args: string[]; cwd?: string; dshHome?: string; profileName?: string; followHostRuntime?: boolean }
   healthTimeoutMs?: number
 }
 

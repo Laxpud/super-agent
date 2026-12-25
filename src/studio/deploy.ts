@@ -16,6 +16,7 @@ import { restoreStudioDatabase, unlinkIfPresent, validateStudioDatabase } from '
 import { clearDeadStudioHostLock, tryStudioStateGuard } from '../managed-worker/state-lock.ts'
 import { BUILD_ID_PATTERN, RELEASE_ASSETS } from './build-info.ts'
 import { isStudioLoopbackOrigin, probeStudioHealth } from './health.ts'
+import { STUDIO_RUNTIME_PEERS } from './host-runtime.ts'
 import { localProcessState, type LocalProcessIdentity } from './local-process.ts'
 import { STUDIO_SELF_UPDATE_FAILURE_CODES, STUDIO_SELF_UPDATE_PHASES, type StudioHealthStatus, type StudioSelfUpdateRecord } from './protocol.ts'
 import { minimalEnvironment, verifySource } from './self-update-build.ts'
@@ -29,7 +30,7 @@ const studioRows = ['agent-studio-managed-worker', 'agent-studio-managed-worker-
 const hostId = studioRows[0]
 const retiredKeys = ['guiDocumentInbox', 'documentContinuations', 'advisor', 'memory', 'feishuDocumentInbox', 'feishuTextInbox']
 const runtimeDeps = ['@larksuiteoapi/node-sdk', 'proper-lockfile', 'zod']
-const runtimePeers = ['@deepseek-ai/cordis', '@deepseek-ai/dsh-host-webserver', '@deepseek-ai/dsh-llm', '@deepseek-ai/dsh-session', '@deepseek-ai/schemastery']
+const runtimePeers = STUDIO_RUNTIME_PEERS
 const profileNamePattern = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u
 const packageNamePattern = /^(?:@[a-z\d_.-]+\/)?[a-z\d_-][a-z\d_.-]*$/u
 const versionPattern = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[a-zA-Z\d-]+(?:\.[a-zA-Z\d-]+)*)?(?:\+[a-zA-Z\d-]+(?:\.[a-zA-Z\d-]+)*)?$/u
@@ -449,8 +450,8 @@ function packageRoot(from: string, name: string): string | undefined {
   }
 }
 
-/** 复制 pnpm 已解析的第三方依赖树；DSH peers 则指向同一 DSH 安装，保持宿主服务与标识符的模块身份。 */
-function prepareRuntime(repo: string, installRoot: string, dsh: DshInstall | undefined): void {
+/** 复制 pnpm 已解析的第三方依赖树；不再写入静态 `@deepseek-ai/*` 软链接，DSH peers 由入口钩子在运行时动态绑定到当前宿主。 */
+function prepareRuntime(repo: string, installRoot: string, hostStopped: boolean): void {
   const target = join(installRoot, 'node_modules')
   const stage = mkdtempSync(join(installRoot, '.modules-'))
   const copy = (from: string, name: string, into: string, inherited: ReadonlyMap<string, string>, optional = false, expectedVersion?: string) => {
@@ -474,16 +475,25 @@ function prepareRuntime(repo: string, installRoot: string, dsh: DshInstall | und
     for (const [name, version] of Object.entries(runtimePins(jsonFile(join(repo, 'package.json'))))) {
       copy(repo, name, stage, new Map(), false, version)
     }
-    if (dsh) for (const name of runtimePeers) {
-      const source = packageRoot(dsh.root, name)
-      if (!source) throw new Error(`Installed DSH is missing runtime peer ${name}`)
-      const link = join(stage, name)
-      privateDirectory(dirname(link)); symlinkSync(source, link, 'dir')
-    }
     if (lstatSync(target, noEntry)) {
-      // 不替换既有共享依赖，以免中断仍加载旧发布的 Host。只接受与这次准备完全相同的依赖树。
       canonicalDirectory(target, true)
-      if (treeHash(target) !== treeHash(stage)) throw new Error('Existing runtime dependencies differ; choose a fresh install root')
+      if (treeHash(target) === treeHash(stage)) return
+      // 仅在宿主已确认停止时允许原地原子替换旧依赖树（例如清理遗留的静态 @deepseek-ai/* 软链接），以免中断运行中的 Host。
+      if (!hostStopped) throw new Error('Existing runtime dependencies differ; stop the Host or choose a fresh install root')
+      const backupTarget = join(installRoot, `.modules-old-${randomUUID()}`)
+      let movedOld = false
+      try {
+        renameSync(target, backupTarget)
+        movedOld = true
+        renameSync(stage, target)
+        syncPath(installRoot)
+      } catch (error) {
+        if (movedOld && !lstatSync(target, noEntry)) {
+          try { renameSync(backupTarget, target); syncPath(installRoot) } catch { /* 保留旧目录备份供人工排查。 */ }
+        }
+        throw error
+      }
+      rmSync(backupTarget, { recursive: true, force: true })
     } else { renameSync(stage, target); syncPath(installRoot) }
   } finally { rmSync(stage, { recursive: true, force: true }) }
 }
@@ -603,7 +613,9 @@ export async function bootstrapStudio(options: DeployBootstrapOptions, dependenc
   optionalCurrent(installRoot)
   const cwd = canonicalDirectory(realpathSync(text(config.studioCwd) || process.cwd()))
   const reloadCommand = { executable: node.path, args: [install.script, '--profile', options.profile, '--host', host, '--port', String(port), '--no-open'],
-    cwd, dshHome: profile.dshHome, profileName: options.profile }
+    cwd, dshHome: profile.dshHome, profileName: options.profile,
+    // 未显式固定 --node-bin/--dsh-bin 时标记为跟随宿主运行时，避免以后升级 Node 小版本后启动失败。
+    ...(options.nodeBin === undefined && options.dshBin === undefined ? { followHostRuntime: true } : {}) }
   validateReloadCommand(reloadCommand)
   const selfUpdate = { repoPath: repo, installRoot, healthTimeoutMs: 30_000, reloadCommand } satisfies StudioSelfUpdateConfig
   const entry = pathToFileURL(join(installRoot, 'current', 'studio-web', 'index.js')).href
@@ -671,7 +683,7 @@ export async function bootstrapStudio(options: DeployBootstrapOptions, dependenc
     const releases = privateDirectory(join(installRoot, 'releases'))
     const previous = optionalCurrent(installRoot)
     const releaseId = buildId, target = join(releases, releaseId)
-    prepareRuntime(repo, installRoot, install)
+    prepareRuntime(repo, installRoot, !existingHost)
     const artifactFingerprint = copyRelease(repo, target, buildId, sourceFingerprint)
     atomicJson(target, releaseReceipt, { buildId, artifactFingerprint })
     const backups = privateDirectory(join(stateDir, 'deploy-backups')), backupDir = join(backups, unique())

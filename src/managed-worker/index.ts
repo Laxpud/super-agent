@@ -92,7 +92,7 @@ const hostFields = s.object({
   studioDirectoryToken: s.string(),
   selfUpdate: s.union([s.const(null), s.object({ repoPath: s.string(), installRoot: s.string(), healthTimeoutMs: s.number().min(1).max(300_000),
     reloadCommand: s.union([s.const(null), s.object({ executable: s.string().required(), args: s.array(s.string()).required(),
-      cwd: s.string(), dshHome: s.string(), profileName: s.string() })]),
+      cwd: s.string(), dshHome: s.string(), profileName: s.string(), followHostRuntime: s.boolean() })]),
   })]).description('Deployment-only registration for Studio self-update. Not writable through the Studio API.'),
   textWorkerRoutes: s.array(LegacyWorkerRouteConfig).max(64).description('Legacy input alias; new writes use workerModelRoutes.'),
   textWorkerDefaults: LegacyWorkerDefaultsConfig.description('Legacy input alias; new writes use workerModelDefaults.'),
@@ -112,7 +112,8 @@ export const Config: s<Record<string, unknown>, StudioHostConfig> = s.transform(
     ...(update.healthTimeoutMs != null && { healthTimeoutMs: update.healthTimeoutMs }),
     ...(recipe && { reloadCommand: { executable: recipe.executable!, args: [...recipe.args!],
       ...(recipe.cwd != null && { cwd: recipe.cwd }), ...(recipe.dshHome != null && { dshHome: recipe.dshHome }),
-      ...(recipe.profileName != null && { profileName: recipe.profileName }) } }),
+      ...(recipe.profileName != null && { profileName: recipe.profileName }),
+      ...(recipe.followHostRuntime != null && { followHostRuntime: recipe.followHostRuntime }) } }),
   } : undefined
   return {
     stateDir: value.stateDir, studioCwd, defaultWorkerPermission: value.defaultWorkerPermission ?? 'read-only',

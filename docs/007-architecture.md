@@ -418,6 +418,7 @@ Approval drains existing work; the Linux controller holds a `flock` on the owner
 | `src/studio/http.ts` | Validates owner cookie admission, same-origin request requirements and input schemas; maintenance gates mutations while leaving reads available |
 | `src/studio/build-info.ts` | Freezes the physically loaded Host identity, hashes the sorted release asset paths and bytes, and verifies the matching Web Client build marker |
 | `src/studio/health.ts` | Serves nonce-bound health snapshots with local Web origin in the private Unix directory and probes with an absolute deadline |
+| `src/studio/host-runtime.ts` | Defines the shared Studio runtime peer list and resolves the active native Node executable and compatible `@deepseek-ai/dsh` installation so managed reloads follow host runtime upgrades |
 | `src/studio/local-process.ts` | Identifies Linux processes by PID, boot ID and start time; holds kernel locks on non-deleted owner-only files |
 | `src/studio/self-update.ts`, `self-update-ledger.ts` | Coordinates request idempotency, source and baseline gates, expiring cross-channel consent and one-use execution qualification without changing the SQLite schema version |
 | `src/studio/self-update-build.ts`, `self-update-files.ts` | Capture the Git worktree in a private copy, run the fixed lockfile-install/check pipeline with an isolated dependency store and a reduced environment, and verify/sync release trees and atomic state files |
