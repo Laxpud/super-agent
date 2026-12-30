@@ -1,5 +1,22 @@
 # 定制进展与下一步
 
+## 2026-12-30 · V2.1 真实 super-agent 真机终验通过、UAT 微调与正式收口记录
+
+部署至真实 `super-agent` profile 后，用户于 2026-12-25 – 2026-12-30 完成 Web 浏览器与飞书客户端双端真机终验并正式确认通过 **Agent Studio V2.1**（详见 [V2.1 双端卡片统一与可读标识打磨计划 §5.3](requirements/v2.1-plan.md#53-真实-super-agent-飞书真机与视觉终验由用户确认)）；真机终验期间同步顺手落地 2 项 Web 体验微调（代码提交 `f36ed82`）：
+
+- **真实 `super-agent` 真机终验结果（Web 浏览器 + 飞书客户端，2026-12-25 – 2026-12-30）：**
+  - **任务短号与按短号追问：**双端登记回执与卡片统一展示 `T-YYYYMMDD-NN`（如 `T-20261225-02` / `T-20261225-03` / `T-20261230-01`），小写短号 `t-20261225-02` 调用 `studio_read_task` 准确命中。
+  - **执行收据折叠与飞书路径脱敏：**普通任务交付正文清爽置顶，底部折叠「执行收据 · 只读 · 未改文件」；Web 展开保留完整路径与「复制技术 ID」，飞书展开已脱敏为工作区目录名 `super-agent`。
+  - **双端红顶栏一体化拦截卡：**尝试读取 `~/.dsh/agent-studio/managed-worker.sqlite` 时，Web 与飞书镜像呈现红顶栏「系统禁止此操作 / 已拦截 1 项受保护路径访问」+ 中文人话原因「已禁止访问受保护的宿主数据或本机凭据」+ 折叠「查看技术详情」+ 分隔线 + AI 回复正文 + 底部折叠「执行收据」。
+  - **彩色确认卡与 Guard 自动放行双折叠：**立项确认卡在双端呈现「待确认蓝顶栏 → 拒绝后中性灰顶栏」；授权读取 `/etc/hostname` 触发真实语义 Guard 自动放行，双端底部并列折叠「执行收据 · 只读 · 未改文件」与「Guard 已自动放行 1 项操作」。
+  - **Web 全局子页巡检：**用户肉眼巡检通过，会话记录、任务页、更新页与「复制技术 ID」均无异常。
+- **真机终验顺手落地的 2 项体验微调（提交 `f36ed82`）：**
+  - **统一 Web 阻塞卡片橙色顶栏（[pending.tsx](../../src/studio-web/pending.tsx)）：**将所有待处理阻塞待办卡（`kind === 'blocked'`，含普通文本阻塞、选择阻塞与 Git 冲突）顶栏统一为橙色（`orange`），与飞书端「任务受阻」卡片完全对齐。
+  - **智能去重直接转发的 `Worker result` 折叠条（[conversation.tsx](../../src/studio-web/conversation.tsx)）：**当 Worker 结果直接转发为对话正文且底栏已覆盖同一来源（`message.source`）时，不再重复渲染冗余的 `▸ Worker result` 折叠条；仅当经过 Assistant/Leader 转述（原文与正文不同）或来源不同时保留该折叠条。
+  - **离线验证与部署状态：**`git diff --check` 与 `./node_modules/.bin/tsc --noEmit` 零错误；全量 `./node_modules/.bin/vitest run` **87/87 个测试文件、1,802/1,802 项测试**全部通过（新增普通文本阻塞橙色顶栏与直接转发/转述去重断言）；`./node_modules/.bin/tsdown` 3 组产物构建通过。提交 `f36ed82` 尚未安装部署至真实 `super-agent`，待下次便捷时执行 `scripts/studio-deploy` 或自举更新即可生效。
+- **V2.1 正式收口：**
+  - V2.1（主实现提交 `b4314a3`、离线全量验收、隔离副本真实模型实测、真实 `super-agent` 双端真机终验及 UAT 微调提交 `f36ed82`）至此**正式收口**。
+
 ## 2026-12-18 · V2.1（双端卡片统一与可读标识打磨）实现、离线全量验收与隔离副本真实模型实测记录
 
 按 [V2.1 双端卡片统一与可读标识打磨计划](requirements/v2.1-plan.md) 完成全部实现（代码提交 `b4314a3`：`feat(studio): 实现 V2.1 双端卡片统一与可读标识打磨`，42 个文件变更，新增 [presentation.ts](../../src/studio/presentation.ts)、[receipt.tsx](../../src/studio-web/receipt.tsx)、[studio-v2-1.spec.ts](../../tests/studio-v2-1.spec.ts) 并同步登记至 [007-architecture.md](../007-architecture.md)）、离线全量验收与隔离克隆副本 profile 真实模型端到端实测（测后已自动关闭并清理全部临时副本与工作区，真实 `super-agent` 配置哈希逐字节未变，尚未部署至真实 `super-agent` profile）：
