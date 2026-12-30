@@ -93,6 +93,10 @@ function Message({ message, group = 'single', quoteRole, inTopic = false, focuse
   const legacy = !message.receipt && message.role !== 'user' ? parseLegacyReceiptText(message.text) : undefined
   const body = legacy?.bodyText ?? message.text
   const text = (legacy || message.receipt) && !body.trim() ? t('receiptOnly') : body
+  // 直接转发的 Worker 交付正文已完整展示且底栏已有来源入口，仅在转述或来源不同时展示原始结果折叠条。
+  const visibleArtifacts = message.artifacts?.filter(artifact => !(artifact.text.trim() === body.trim()
+    && (!artifact.source || (!!message.source && artifact.source.sessionId === message.source.sessionId
+      && artifact.source.eventSeq === message.source.eventSeq))))
   return <article ref={original} className="as-message" aria-label={author} data-role={message.role} data-message-id={message.id}
     data-group={group} data-channel={message.channel} data-focused={focused || undefined} tabIndex={focused ? -1 : undefined}>
     {first && <Avatar role={message.role} />}
@@ -119,8 +123,8 @@ function Message({ message, group = 'single', quoteRole, inTopic = false, focuse
           {message.assets?.map(asset => <AssetCard key={asset.assetId} asset={asset}
             onPinned={!readOnly && asset.storageMode === 'managed' && asset.state === 'available' ? onPinned : undefined} />)}
           {message.error && <p className="as-error">{message.error}</p>}
-          {!!message.artifacts?.length && <div className="as-artifacts">
-            {message.artifacts.map((artifact, index) => <details key={index} className="as-artifact">
+          {!!visibleArtifacts?.length && <div className="as-artifacts">
+            {visibleArtifacts.map((artifact, index) => <details key={index} className="as-artifact">
               <summary>{artifact.title}</summary>
               <div className="as-artifact-body" tabIndex={0} role="region" aria-label={artifact.title}><Markdown text={artifact.text} t={t} /></div>
               <SourceButton source={artifact.source} />

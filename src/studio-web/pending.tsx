@@ -36,7 +36,7 @@ export function PendingCard({ item: snapshot, refresh, onAnswered, inMessage = f
     : value === GIT_CONFLICT_CHOICES[1] ? t('gitDiscardBranch') : value
   const guard = item.id.startsWith(GUARD_PENDING_PREFIX)
   const badge = pendingBadge(item, guard)
-  const tone = item.state === 'pending' ? (item.conflict || choiceBlock ? 'orange' : 'blue')
+  const tone = item.state === 'pending' ? (item.conflict || blocked ? 'orange' : 'blue')
     : badge.tone === 'success' ? 'green' : 'grey'
   const answer = async (value: string) => {
     if (running.current || item.state !== 'pending' || !value.trim()) return

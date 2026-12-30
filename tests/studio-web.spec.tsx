@@ -510,6 +510,7 @@ it.each(['merge_conflict', 'dirty_overlap'] as const)('shows %s as a choice-only
   expect(card.textContent).toContain(branchName); expect(card.textContent).toContain('主工作区未被覆盖，.patch 补丁已保存为任务产物。')
   expect([...card.querySelectorAll('li code')].map(file => file.textContent)).toEqual(files)
   expect(card.querySelector('textarea')).toBeNull(); expect(card.textContent).not.toContain(zh.unblockHint)
+  expect(node('[data-pending-id="manual"]', panel).dataset.cardTone).toBe('orange')
   expect(node('[data-pending-id="manual"] label', panel).textContent).toBe('你已核实的情况')
   expect(node('[data-pending-id="manual"] textarea', panel)).toBeInstanceOf(HTMLTextAreaElement)
   for (const choice of GIT_CONFLICT_CHOICES) expect(button(choice, card).disabled).toBe(false)
@@ -1796,4 +1797,33 @@ it('renders failures and safe log references literally, and requests rollback on
   expect(panel.textContent).toContain(en['updateRecord.rollback'])
   expect(button(en.updateApproveRollback, panel).disabled).toBe(false)
   expect(app.requests.some(item => item.op === 'answer')).toBe(false)
+})
+
+it('hides duplicate direct-relay Worker result folds while keeping paraphrased or distinct-source artifacts', async () => {
+  const workerSource = { sessionId: 'worker-session-1', eventSeq: 9 }, otherSource = { sessionId: 'worker-session-2', eventSeq: 4 }
+  const items = [
+    message('direct', 'Checked package.json: agent-studio@0.1.0', {
+      role: 'assistant', source: workerSource, receipt: deliveryReceipt,
+      artifacts: [{ title: 'Worker result', text: 'Checked package.json: agent-studio@0.1.0', source: workerSource }],
+    }),
+    message('paraphrased', 'Summary: package version is 0.1.0.', {
+      role: 'assistant', source: workerSource,
+      artifacts: [{ title: 'Worker result', text: 'Raw worker report: agent-studio@0.1.0', source: workerSource }],
+    }),
+    message('distinct-source', 'Checked package.json: agent-studio@0.1.0', {
+      role: 'assistant', source: workerSource,
+      artifacts: [{ title: 'Worker result', text: 'Checked package.json: agent-studio@0.1.0', source: otherSource }],
+    }),
+  ]
+  server(({ op }) => op === 'timeline' ? { items } : undefined)
+  const panel = await render(slots().main)
+  const direct = node('[data-message-id="direct"]', panel)
+  expect(direct.querySelector('.as-artifacts')).toBeNull()
+  expect(direct.querySelector('.as-receipt')).not.toBeNull()
+  expect(button(en.source, direct)).not.toBeNull()
+  const paraphrased = node('[data-message-id="paraphrased"]', panel)
+  expect(node('.as-artifact summary', paraphrased).textContent).toBe('Worker result')
+  expect(node('.as-artifact-body', paraphrased).textContent).toContain('Raw worker report')
+  const distinct = node('[data-message-id="distinct-source"]', panel)
+  expect(node('.as-artifact summary', distinct).textContent).toBe('Worker result')
 })
