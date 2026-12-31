@@ -1,5 +1,18 @@
 # 定制进展与下一步
 
+## 2026-12-31 · V2.1.1（Web 话题与回复体验飞书对齐）实现与离线全量验收记录
+
+完成 **Agent Studio V2.1.1** 全部实现、离线全量测试与隔离宿主 smoke 验收：
+
+- **提交：**`5bac5bb`（`feat(studio): 实现 V2.1.1 Web 话题列表、回复详情页与主时间线冒泡对齐飞书`，16 个文件变更，新增 [topics.tsx](../../src/studio-web/topics.tsx) 并已登记至 [007-architecture.md](../007-architecture.md)）。
+- **核心能力（不破坏现有 `topic_id` / `reply_to`、飞书确认卡绑定与飞书 `reply_in_thread` 路由）：**
+  1. **主时间线默认全量冒泡 + 跨设备零重启开关：**在 Studio SQLite 幂等建表 `agent_studio_ui_preference`（保持 `PRAGMA user_version = 2`），默认开启 `showTopicRepliesInMain: true`，在 Web「设置 → 界面偏好」提供即时切换开关并通过 SSE 广播跨设备实时同步（零重启、零插件重载、不与模型草稿 `revision` 冲突）；开启时主时间线传 `includeTopics: true`，话题内回复带可点击的 `| 回复 <作者>: <摘录>` 轻头按时间冒泡显示且待办不重复；关闭时切回纯净模式。
+  2. **主时间线底部直接回复（对齐飞书）：**点击消息「回复」不再强制跳转离开主时间线，改为在底部输入框上方展示紧凑的 `× | 回复 <作者>: <摘录>` 条直接回复；保留「引用」为独立新消息语义。
+  3. **消息底部 `N 条回复` → 仿飞书「详情页」：**`timeline` 补齐 `directReplyCount`（统计直接回复与话题追问）及 `threadRootId` 模式；点击顶层消息下的 `N 条回复` 进入「详情页」，集中查看原消息与全部回复串并在底部继续回复。
+  4. **对话页右上角 `话题 · N` 入口 → 话题列表与仿飞书「话题页」：**新增 `topics` 分页接口与 [topics.tsx](../../src/studio-web/topics.tsx)，仅收录真正产生过 `topic_id` 追问的会话线（不把普通一问一答堆进话题列表），按最新回复倒序排列并显示 `运行中` / `待处理` 徽标；点击进入「话题页」（`话题 · 来自：<对话>` + 根消息 + `N 条话题回复` 分隔线 + `回复话题` 输入框）。
+- **离线与隔离宿主验收：**`git diff --check`、`./node_modules/.bin/tsc --noEmit` 零错误；`./node_modules/.bin/vitest run` **87/87 个测试文件、1,809/1,809 项测试**全部通过；`./node_modules/.bin/tsdown` 3 组产物构建成功；隔离 DSH `0.3.0-rc.2` Host smoke（[studio-runtime.smoke.mjs](../../tests/fixtures/studio-runtime.smoke.mjs)）**20/20 项通过**。
+- **现行状态：**尚未部署至真实 `super-agent` profile，待用户下次更新部署后做 Web 真机体验验收。
+
 ## 2026-12-30 · V2.1 真实 super-agent 真机终验通过、UAT 微调与正式收口记录
 
 部署至真实 `super-agent` profile 后，用户于 2026-12-25 – 2026-12-30 完成 Web 浏览器与飞书客户端双端真机终验并正式确认通过 **Agent Studio V2.1**（详见 [V2.1 双端卡片统一与可读标识打磨计划 §5.3](requirements/v2.1-plan.md#53-真实-super-agent-飞书真机与视觉终验由用户确认)）；真机终验期间同步顺手落地 2 项 Web 体验微调（代码提交 `f36ed82`）：
