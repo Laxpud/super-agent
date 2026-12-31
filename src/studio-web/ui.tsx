@@ -7,10 +7,12 @@ import type { T } from './locales.ts'
 import type { QuerySnapshot } from './query.ts'
 import type { SettingsSection } from './settings-fields.tsx'
 
+/** threadRootId 打开某条消息的回复详情页，topicId 打开话题页；两者都缺省时是主时间线。 */
 export interface ChatView extends Address { kind: 'chat'; cursors?: number[] }
+export interface TopicsView { kind: 'topics'; conversationId: string; cursors?: number[] }
 export interface TasksView { kind: 'tasks'; scope?: StudioTaskScope; conversationId?: string; pageCount?: number; taskId?: string }
 export interface PreferencesView { kind: 'preferences'; projectId?: string; scope?: 'project' }
-export type StudioView = ChatView | TasksView | PreferencesView
+export type StudioView = ChatView | TopicsView | TasksView | PreferencesView
   | { kind: 'original'; conversationId: string; messageId: string }
   | { kind: 'pending'; cursors?: number[] }
   | { kind: 'records'; query?: string; cursors?: number[] }

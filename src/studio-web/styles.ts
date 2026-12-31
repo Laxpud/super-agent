@@ -113,7 +113,18 @@ body[data-ds-dark-theme] .as-studio {
 .as-studio [data-group='start'] .as-bubble { border-radius: 10px 10px 10px 4px; }
 .as-studio [data-group='middle'] .as-bubble { border-radius: 4px 10px 10px 4px; }
 .as-studio [data-group='end'] .as-bubble { border-radius: 4px 10px 10px 10px; }
-.as-studio .as-replies { margin-top: 4px; padding: 2px 4px; min-height: 24px; border: 0; background: transparent; font-size: 13px; color: var(--dsw-alias-state-business-primary, #245bdb); }
+.as-studio .as-replies {
+  display: inline-flex; align-items: center; gap: 4px; margin-top: 4px; padding: 2px 6px; min-height: 24px; border: 0; border-radius: 6px;
+  background: transparent; font-size: 13px; color: var(--dsw-alias-state-business-primary, #245bdb);
+}
+.as-studio .as-replies:not(:disabled):hover { background: var(--dsw-alias-state-business-tertiary, var(--as-web-bubble)); }
+/* 仿飞书轻回复头：竖线加单行摘录，点击打开话题或被回复的消息。 */
+.as-studio .as-reply-context {
+  display: block; min-width: 0; max-width: 100%; padding: 0 8px; text-align: start; font: inherit; font-size: 12px; line-height: 1.6;
+  color: var(--dsw-alias-label-secondary); background: transparent; border: 0; border-inline-start: 2px solid var(--dsw-alias-border-l2, #bbbfc4);
+  cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.as-studio .as-reply-context:hover { color: var(--dsw-alias-state-business-primary, #245bdb); }
 .as-studio .as-bubble :is(.as-fields, .as-artifacts) { grid-template-columns: minmax(0, 1fr); }
 .as-studio .as-message-foot { display: grid; grid-template-rows: 1fr; max-width: 100%; min-width: 0; margin-top: 4px; }
 .as-studio .as-message-foot-row { display: flex; align-items: center; flex-wrap: wrap; row-gap: 2px; min-height: 0; min-width: 0; }
@@ -150,7 +161,8 @@ body[data-ds-dark-theme] .as-studio {
 .as-studio .as-working .as-dot { animation: as-breathe 1.3s ease-in-out infinite alternate; }
 @keyframes as-breathe { from { opacity: .35; } to { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) {
-  .as-studio :is(.as-message, .as-message-foot, .as-message-tools, .as-working) { transition: none; }
+  .as-studio :is(.as-message, .as-message-foot, .as-message-tools, .as-working, .as-switch input) { transition: none; }
+  .as-studio .as-switch input::after { transition: none; }
   .as-studio .as-working .as-dot { animation: none; }
 }
 .as-studio .as-avatar {
@@ -228,7 +240,27 @@ body[data-ds-dark-theme] .as-studio {
 }
 .as-studio .as-end { justify-content: flex-end; }
 .as-studio .as-empty { margin: 12px 0; padding: 12px 4px; color: var(--dsw-alias-label-secondary); }
-.as-studio .as-topic-root { display: grid; padding-bottom: 12px; gap: 6px; border-bottom: 1px solid var(--dsw-alias-border-l2); }
+.as-studio .as-topic-root { display: grid; gap: 6px; }
+.as-studio .as-topic-divider {
+  display: flex; align-items: center; gap: 10px; padding-block: 4px; font-size: 12px; color: var(--dsw-alias-label-secondary);
+}
+.as-studio .as-topic-divider::after { content: ''; flex: 1; border-top: 1px solid var(--dsw-alias-border-l2); }
+.as-studio .as-topic-divider span { display: inline-flex; align-items: center; gap: 4px; }
+.as-studio .as-topic-divider[data-thread] span { color: var(--dsw-alias-state-business-primary, #245bdb); }
+.as-studio .as-topics-entry { margin-inline-start: auto; font-size: 13px; }
+.as-studio .as-topic-list { padding: 0; margin: 0; list-style: none; display: grid; gap: 8px; }
+.as-studio .as-topic-row {
+  width: 100%; padding: 10px 12px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary);
+  border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px; text-align: start; font: inherit; cursor: pointer;
+  display: grid; gap: 5px; min-width: 0; overflow-wrap: anywhere;
+}
+.as-studio .as-topic-row:hover { background: var(--dsw-alias-bg-module-platform); }
+.as-studio :is(.as-topic-row-head, .as-topic-row-foot) { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.as-studio .as-topic-row-latest {
+  padding-inline-start: 8px; border-inline-start: 2px solid var(--dsw-alias-border-l2, #bbbfc4); font-size: 13px;
+  color: var(--dsw-alias-label-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.as-studio .as-topic-row-latest strong { color: var(--dsw-alias-label-primary); font-weight: 600; }
 .as-studio .as-quote {
   display: block; min-width: 0; max-width: 100%; padding: 2px 8px; text-align: start; font: inherit; font-size: 12px;
   color: var(--dsw-alias-label-secondary); background: transparent; border: 0;
@@ -237,6 +269,20 @@ body[data-ds-dark-theme] .as-studio {
 .as-studio .as-quote:hover { background: var(--dsw-alias-bg-overlay); }
 .as-studio .as-reference { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
 .as-studio .as-reference .as-quote { flex: 1 1 11rem; }
+/* 仿飞书底部回复条：左侧关闭，竖线后是单行摘录。 */
+.as-studio .as-reply-bar {
+  display: flex; align-items: center; gap: 6px; min-width: 0; padding: 3px 8px 3px 4px; border-radius: 8px;
+  background: var(--as-mirror-bubble); color: var(--dsw-alias-label-secondary); font-size: 12px;
+}
+.as-studio .as-reply-close {
+  flex: none; display: inline-grid; place-items: center; width: 22px; height: 22px; min-height: 0; padding: 0; border: 0; border-radius: 50%;
+  font: inherit; font-size: 15px; line-height: 1; color: inherit; background: transparent; cursor: pointer;
+}
+.as-studio .as-reply-close:hover { background: var(--dsw-alias-bg-overlay); color: var(--dsw-alias-label-primary); }
+.as-studio .as-reply-bar-text {
+  min-width: 0; padding-inline-start: 8px; border-inline-start: 2px solid var(--dsw-alias-border-l2, #bbbfc4);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 .as-studio .as-artifacts, .as-studio .as-composer, .as-studio .as-fields { display: grid; gap: 7px; min-width: 0; }
 .as-studio .as-composer {
   flex: none; border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px; padding: 9px;
@@ -262,6 +308,18 @@ body[data-ds-dark-theme] .as-studio {
 .as-studio .as-send-mode { color: var(--dsw-alias-label-secondary); font-size: 12px; border-color: transparent; background: transparent; }
 .as-studio .as-send-choices label { display: flex; align-items: center; gap: 6px; width: fit-content; padding-block: 4px; cursor: pointer; }
 .as-studio .as-send-choices input { min-height: 0; }
+.as-studio .as-switch-field { display: grid; gap: 4px; padding-top: 8px; border-top: 1px solid var(--dsw-alias-border-l2); }
+.as-studio .as-switch { display: flex; align-items: center; gap: 8px; width: fit-content; padding-block: 4px; cursor: pointer; }
+.as-studio .as-switch input {
+  appearance: none; flex: none; position: relative; width: 32px; height: 18px; min-height: 0; padding: 0; margin: 0;
+  border: 0; border-radius: 99px; background: var(--dsw-alias-border-l2, #bbbfc4); cursor: pointer; transition: background .16s;
+}
+.as-studio .as-switch input::after {
+  content: ''; position: absolute; top: 2px; inset-inline-start: 2px; width: 14px; height: 14px; border-radius: 50%;
+  background: #ffffff; box-shadow: 0 1px 2px rgb(0 0 0 / .2); transition: inset-inline-start .16s;
+}
+.as-studio .as-switch input:checked { background: var(--dsw-alias-state-business-primary, #245bdb); }
+.as-studio .as-switch input:checked::after { inset-inline-start: 16px; }
 .as-studio .as-artifact { padding: 7px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; }
 .as-studio .as-artifact summary { cursor: pointer; }
 .as-studio :is(.as-guard-disclosure, .as-receipt) { min-width: 0; border-top: 1px solid var(--as-agent-border); font-size: 13px; }
@@ -371,7 +429,9 @@ body[data-ds-dark-theme] .as-studio {
 }
 @media (pointer: coarse) {
   .as-studio :is(button, input, select, summary), .as-studio .as-message-tools .as-button, .as-studio .as-replies,
-  .as-studio .as-send-choices label { min-height: 44px; }
+  .as-studio .as-send-choices label, .as-studio .as-switch { min-height: 44px; }
+  .as-studio .as-reply-close { width: 36px; height: 36px; min-height: 36px; }
+  .as-studio .as-switch input { min-height: 0; }
   .as-studio .as-artifact summary { padding-block: 10px; }
 }
 `

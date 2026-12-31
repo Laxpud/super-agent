@@ -1,9 +1,10 @@
-/** 每条对话、每个话题各自保留草稿；发送结果只更新原来的草稿。 */
+/** 每条对话、每个话题与详情页各自保留草稿；发送结果只更新原来的草稿。 */
 import { STUDIO_TEXT_LIMIT, type StudioAssetSummary, type StudioMessage, type StudioSend } from '../studio/protocol.ts'
 import { sendMessage, type StudioCall } from './api.ts'
 
-export interface Address { conversationId: string; topicId?: string }
-interface Reference { id: string; text: string }
+/** threadRootId 是某条消息的回复详情页；与 topicId 一样只决定默认回复对象，不改变收件对话。 */
+export interface Address { conversationId: string; topicId?: string; threadRootId?: string }
+interface Reference { id: string; text: string; role?: StudioMessage['role'] }
 interface AttachmentRequest { name: string; load: () => Promise<StudioAssetSummary> }
 interface Draft {
   text: string
@@ -19,12 +20,14 @@ interface Draft {
 }
 const empty: Draft = { text: '', version: 0 }
 
-export const addressKey = ({ conversationId, topicId }: Address) => JSON.stringify([conversationId, topicId ?? null])
+// 详情页仅在存在时追加到键尾，保持主时间线与话题草稿的既有键。
+export const addressKey = ({ conversationId, topicId, threadRootId }: Address) =>
+  JSON.stringify(threadRootId ? [conversationId, topicId ?? null, threadRootId] : [conversationId, topicId ?? null])
 export function snippet(text: string, length = 180) {
   const normalized = text.replace(/\s+/g, ' ').trim()
   return normalized.length > length ? `${normalized.slice(0, length)}…` : normalized
 }
-export const reference = (message: StudioMessage): Reference => ({ id: message.id, text: snippet(message.text) })
+export const reference = (message: StudioMessage): Reference => ({ id: message.id, text: snippet(message.text), role: message.role })
 
 export type Drafts = ReturnType<typeof createDrafts>
 export function createDrafts() {
@@ -84,7 +87,7 @@ export function createDrafts() {
       const text = draft.text
       const assetIds = draft.assets?.map(asset => asset.assetId)
       if (draft.sending || draft.attaching || (!text.trim() && !assetIds?.length) || text.length > STUDIO_TEXT_LIMIT) return false
-      const replyTo = draft.reply?.id ?? address.topicId
+      const replyTo = draft.reply?.id ?? address.topicId ?? address.threadRootId
       const quoteId = draft.quote?.id
       // 同一草稿重试时沿用幂等键；请求可能写入后才丢失 HTTP 回执。
       const reuse = draft.attempt?.text === text && draft.attempt.replyTo === replyTo && draft.attempt.quoteId === quoteId

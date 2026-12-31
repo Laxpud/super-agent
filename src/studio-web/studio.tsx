@@ -15,6 +15,7 @@ import { SettingsConfirm } from './settings-fields.tsx'
 import { feishuTone, Settings } from './settings.tsx'
 import { styles } from './styles.ts'
 import { Tasks } from './tasks.tsx'
+import { Topics } from './topics.tsx'
 import { Button, FailureNotice, projectById, StudioContext, type StudioView } from './ui.tsx'
 
 const home = { view: { kind: 'chat', conversationId: ASSISTANT_CONVERSATION } } as const
@@ -28,6 +29,7 @@ function projectList(current: StudioProjectSummary[], receipt: StudioProjectSumm
 function View({ view, settingsDirty, settingsBusy }: { view: StudioView; settingsDirty(value: boolean): void; settingsBusy(value: boolean): void }) {
   switch (view.kind) {
     case 'chat': return <Conversation view={view} key={JSON.stringify([addressKey(view), view.cursors])} />
+    case 'topics': return <Topics view={view} key={JSON.stringify([view.conversationId, view.cursors])} />
     case 'original': return <Original {...view} key={JSON.stringify([view.conversationId, view.messageId])} />
     case 'pending': return <Pending cursors={view.cursors} key={JSON.stringify(view.cursors ?? [])} />
     case 'records': return <Records view={view} key={view.query ?? ''} />
@@ -89,7 +91,9 @@ export function Studio({ t, locale, stateQuery, drafts, call = callStudio }: {
     })
   }, [stateQuery, scope])
   const view = location.view
-  const projectId = (view.kind === 'chat' || view.kind === 'original') && view.conversationId !== ASSISTANT_CONVERSATION ? view.conversationId : ''
+  // 话题列表和原消息仍属于所在对话，左侧导航保持该对话的高亮。
+  const inConversation = view.kind === 'chat' || view.kind === 'original' || view.kind === 'topics'
+  const projectId = inConversation && view.conversationId !== ASSISTANT_CONVERSATION ? view.conversationId : ''
   useEffect(() => { if (projectId) setLastProjectId(projectId) }, [projectId])
   const selectedProject = projectById(state, projectId || lastProjectId)
   const pending = state?.pendingCount ?? 0
@@ -115,7 +119,7 @@ export function Studio({ t, locale, stateQuery, drafts, call = callStudio }: {
       <div className="as-workspace">
         <aside className="as-sidebar">
           <nav className="as-nav" aria-label={t('navigation')}>
-            <Button aria-current={view.kind === 'chat' && view.conversationId === ASSISTANT_CONVERSATION ? 'page' : undefined}
+            <Button aria-current={(view.kind === 'chat' || view.kind === 'topics') && view.conversationId === ASSISTANT_CONVERSATION ? 'page' : undefined}
               disabled={navDisabled} onClick={() => navigate(home)}>{t('assistant')}</Button>
             <Button aria-current={view.kind === 'tasks' ? 'page' : undefined} disabled={navDisabled} onClick={on('tasks')}>{t('tasks')}</Button>
             <Button aria-current={view.kind === 'pending' ? 'page' : undefined} disabled={navDisabled} onClick={on('pending')}>

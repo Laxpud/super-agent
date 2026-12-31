@@ -5,7 +5,7 @@ import { HostSettings } from './configuration.tsx'
 import { setSendKeyMode, useSendKeyMode } from './input-prefs.ts'
 import { createQuery, useQuery, type QuerySnapshot } from './query.ts'
 import { CONFIGURATION_SECTIONS, type ModelCatalog, type SettingsSection } from './settings-fields.tsx'
-import { Button, FailureNotice, PageHeading, QueryStatus, useStudio } from './ui.tsx'
+import { Button, FailureNotice, PageHeading, QueryStatus, useAction, useStudio } from './ui.tsx'
 import { Updates } from './updates.tsx'
 
 const MODEL_ROLES = ['assistant', 'leader'] as const
@@ -141,6 +141,44 @@ function DialogueModels({ models, reload, locked, dirtyChange, busyChange }: {
     </form>
 }
 
+/** 跨设备的展示偏好立即写入，不进入模型设置的修订草稿；在途时先显示目标值，失败则退回宿主快照。 */
+function TopicRepliesPreference() {
+  const { t, state, call, reloadState } = useStudio()
+  const id = useId(), action = useAction()
+  const remote = state?.uiPreferences?.showTopicRepliesInMain ?? true
+  const [target, setTarget] = useState<boolean>()
+  // 写入成功后等待下一份状态快照，避免在重新读取前闪回旧值；之后以宿主为准，响应其他设备的修改。
+  const settledOn = useRef<typeof state>(undefined)
+  useEffect(() => {
+    if (target !== undefined && !action.busy && settledOn.current !== undefined && state !== settledOn.current) {
+      settledOn.current = undefined
+      setTarget(undefined)
+    }
+  }, [state, target, action.busy])
+  const toggle = (next: boolean) => {
+    setTarget(next)
+    void action.run(async () => {
+      try {
+        await call('uiPreferences', { showTopicRepliesInMain: next })
+        settledOn.current = state
+        reloadState()
+      } catch (failure) {
+        setTarget(undefined)
+        throw failure
+      }
+    })
+  }
+  return <div className="as-setting-panel as-switch-field">
+    <label className="as-switch">
+      <input type="checkbox" role="switch" checked={target ?? remote} disabled={action.busy || !state}
+        aria-describedby={`${id}-hint`} onChange={event => toggle(event.currentTarget.checked)} />
+      <span>{t('showTopicReplies')}</span>
+    </label>
+    <p id={`${id}-hint`} className="as-muted">{t('showTopicRepliesHint')}</p>
+    {action.failure !== undefined && <FailureNotice failure={action.failure} summary={t('uiPreferenceFailed')} />}
+  </div>
+}
+
 function InputPreferences() {
   const { t } = useStudio()
   const mode = useSendKeyMode(), id = useId()
@@ -154,6 +192,7 @@ function InputPreferences() {
       </label>)}
     </fieldset>
     <p id={`${id}-hint`} className="as-muted">{t('sendKeyHint')}</p>
+    <TopicRepliesPreference />
   </section>
 }
 

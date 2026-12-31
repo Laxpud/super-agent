@@ -306,15 +306,16 @@ it.each([true, false])('keeps one working row through progress, then falls back 
   expect(panel.querySelector('.as-working')).toBeNull()
 })
 
-it('opens an older quote directly, keeps topic replies off the main timeline, and routes replies separately from quotes', async () => {
+it('opens an older quote directly, keeps topic replies off the main timeline, and replies in place from the bottom composer', async () => {
   const root = message('root', 'Recent root', { channel: 'feishu', replyCount: 1, quote: { messageId: 'old', text: 'Old excerpt' } })
   const old = message('old', 'Original from an older page')
   const reply = message('reply', 'Topic reply', { topicId: root.id, channel: 'studio', role: 'assistant' })
   const app = server(({ op, input }) => {
-    if (op === 'timeline') return input.topicId ? { items: [reply] } : input.before !== undefined ? { items: [old] } : { items: [root], next: 42 }
+    if (op === 'timeline') return input.topicId || input.threadRootId ? { items: [reply] } : input.before !== undefined ? { items: [old] } : { items: [root], next: 42 }
     if (op === 'message') return [root, old, reply].find(item => item.id === input.id)
     if (op === 'send') return message('accepted', String(input.text))
   })
+  const sends = () => app.requests.filter(request => request.op === 'send')
   await render(slots().main)
   expect(document.body.textContent).toContain(en['channel.feishu'])
   expect(document.body.textContent).not.toContain('Topic reply')
@@ -332,23 +333,197 @@ it('opens an older quote directly, keeps topic replies off the main timeline, an
   expect(document.activeElement).toBe(compose())
   await change(compose(), '  Main message with preserved spaces  ')
   await click(en.send)
-  expect(app.requests.find(request => request.op === 'send')?.input).toEqual({ conversationId: 'assistant', quoteId: 'old',
+  expect(sends()[0]?.input).toEqual({ conversationId: 'assistant', quoteId: 'old',
     text: '  Main message with preserved spaces  ', requestId: expect.any(String) })
+  // 仿飞书：主时间线点「回复」留在原页，输入框上方出现可关闭的回复条。
   await click(en.reply, node('[data-message-id="root"]'))
-  expect(node('h2').textContent).toContain(en.topic)
-  expect(node('.as-topic-root').textContent).toContain(root.text)
+  expect(node('h2').textContent).toBe(en.assistant)
   expect(document.activeElement).toBe(compose())
-  await back()
+  expect(node('.as-composer .as-reply-bar').textContent).toBe(`×${t('replyToAuthor', { author: en['role.user'] })}: ${root.text}`)
+  await click(node(`.as-reply-bar button[aria-label="${en.cancelReply}"]`))
+  expect(document.querySelector('.as-reply-bar')).toBeNull()
+  expect(document.activeElement).toBe(compose())
+  await click(en.reply, node('[data-message-id="root"]'))
+  await change(compose(), 'Answer the root')
+  await click(en.send)
+  expect(sends().at(-1)?.input).toMatchObject({ conversationId: 'assistant', replyTo: 'root', text: 'Answer the root' })
+  expect(node('h2').textContent).toBe(en.assistant)
+  expect(document.querySelector('.as-reply-bar')).toBeNull()
+  expect(compose().value).toBe('')
   await click(en.openTopicOne)
+  expect(node('h2').textContent).toBe(en.threadDetail)
   expect(document.activeElement).toBe(node('h2'))
   await click(en.reply, node('[data-message-id="reply"]'))
+  expect(node('h2').textContent).toBe(en.threadDetail)
   expect(document.activeElement).toBe(compose())
   await change(compose(), 'Answer the topic reply')
   await click(en.send)
-  expect(app.requests.filter(request => request.op === 'send').at(-1)?.input).toMatchObject({ conversationId: 'assistant', replyTo: 'reply' })
+  expect(sends().at(-1)?.input).toMatchObject({ conversationId: 'assistant', replyTo: 'reply' })
   await back()
   expect(document.body.textContent).not.toContain(reply.text)
   expect(document.activeElement).toBe(node('h2'))
+})
+
+it('switches topic replies in the main timeline from settings at once, across devices, and restores the switch when saving fails', async () => {
+  let shown = true, reject = false
+  const app = server(({ op, input }) => {
+    if (op === 'state') return { ...app.state, uiPreferences: { showTopicRepliesInMain: shown } }
+    if (op === 'uiPreferences') {
+      if (reject) return Response.json({ error: 'Storage is read-only' }, { status: 500 })
+      shown = input.showTopicRepliesInMain as boolean
+      return { showTopicRepliesInMain: shown }
+    }
+  })
+  const timelines = () => app.requests.filter(request => request.op === 'timeline')
+  const panel = await render(slots().main)
+  expect(timelines().at(-1)?.input).toEqual({ conversationId: 'assistant', includeTopics: true })
+  await click(en.settings, panel)
+  const toggle = () => node<HTMLInputElement>('.as-switch input', panel)
+  expect(node('.as-switch', panel).textContent).toBe(en.showTopicReplies)
+  expect(document.getElementById(toggle().getAttribute('aria-describedby')!)?.textContent).toBe(en.showTopicRepliesHint)
+  expect(toggle().checked).toBe(true)
+  const states = app.requests.filter(request => request.op === 'state').length
+  await click(toggle())
+  expect(app.requests.filter(request => request.op === 'uiPreferences').map(request => request.input)).toEqual([{ showTopicRepliesInMain: false }])
+  expect(app.requests.filter(request => request.op === 'state').length).toBeGreaterThan(states)
+  expect(toggle().checked).toBe(false)
+  expect(node('.as-view-heading', panel).textContent).not.toContain(en.settingsDirty)
+  await click(en.assistant, node('.as-nav', panel))
+  expect(timelines().at(-1)?.input).toEqual({ conversationId: 'assistant', includeTopics: false })
+  await click(en.settings, panel)
+  reject = true
+  await click(toggle())
+  expect(toggle().checked).toBe(false)
+  expect(node('.as-switch-field [role="alert"]', panel).textContent).toContain(en.uiPreferenceFailed)
+  expect(zh.showTopicReplies).toBe('在主时间线中显示话题回复')
+})
+
+it('bubbles topic replies into the main timeline behind a reply header that opens the topic page, and refreshes on topic activity', async () => {
+  const later = at + 60_000
+  const root = message('root', 'Plan the release', { replyCount: 2, directReplyCount: 2 })
+  const first = message('first', 'Working on it', { role: 'assistant', topicId: 'root', replyTo: 'root', createdAt: later, directReplyCount: 1,
+    replyPreview: { messageId: 'root', role: 'user', text: 'Plan the release', topicId: 'root' } })
+  const second = message('second', 'Ship it on Friday', { role: 'assistant', topicId: 'root', replyTo: 'first', createdAt: later,
+    replyPreview: { messageId: 'first', role: 'assistant', text: 'Working on it', topicId: 'root' } })
+  const events = eventStream()
+  const app = server(({ op, input }) => {
+    if (op === 'timeline') return input.topicId ? { items: [first, second] } : { items: [root, first, second], topicCount: 1 }
+    if (op === 'message') return [root, first, second].find(item => item.id === input.id)
+  }, events.open)
+  const timelines = () => app.requests.filter(request => request.op === 'timeline')
+  await render(slots().main)
+  expect(timelines()[0]?.input).toEqual({ conversationId: 'assistant', includeTopics: true })
+  expect(document.querySelector('[data-message-id="root"] .as-reply-context')).toBeNull()
+  expect(node('[data-message-id="first"] .as-bubble > .as-reply-context').textContent)
+    .toContain(`${t('replyToAuthor', { author: en['role.user'] })}: Plan the release`)
+  expect(node('[data-message-id="second"] .as-bubble > .as-reply-context').textContent)
+    .toContain(`${t('replyToAuthor', { author: en['role.assistant'] })}: Working on it`)
+  // 同一话题、同一作者的相邻回复也各自成组，回复头不会被合并到上一条气泡里。
+  expect(Array.from(document.querySelectorAll<HTMLElement>('[data-message-id]'), row => row.dataset.group)).toEqual(['single', 'single', 'single'])
+  expect(document.querySelectorAll('.as-replies')).toHaveLength(1)
+  expect(button(t('openTopic', { count: 2 }), node('[data-message-id="root"]'))).toBeDefined()
+  expect(node('.as-topics-entry').textContent).toBe(t('topicsCount', { count: 1 }))
+  const reads = timelines().length
+  const activity = { kind: 'activity', conversationId: 'assistant', topicId: 'root', messageId: 'second', phase: 'thinking' }
+  await events.frame(activity)
+  expect(timelines()).toHaveLength(reads + 1)
+  await events.frame(activity)
+  expect(timelines()).toHaveLength(reads + 1)
+  expect(document.querySelector('.as-working')).toBeNull()
+  await click(node('[data-message-id="second"] .as-reply-context'))
+  expect(timelines().at(-1)?.input).toEqual({ conversationId: 'assistant', topicId: 'root' })
+  expect(node('h2').textContent).toBe(en.topic)
+  expect(node('.as-view-heading p').textContent).toBe(t('topicFrom', { name: en.assistant }))
+  expect(document.querySelector('.as-topics-entry')).toBeNull()
+  expect(node('.as-topic-root').textContent).toContain(root.text)
+  expect(node('.as-topic-root .as-topic-divider').textContent).toBe(t('topicReplies', { count: 2 }))
+  expect(compose().placeholder).toBe(en.topicComposerPlaceholder)
+  expect(document.querySelector('[data-message-id="first"] .as-reply-context')).toBeNull()
+  await click(node('[data-message-id="second"] .as-reply-context'))
+  expect(app.requests.at(-1)).toMatchObject({ op: 'message', input: { conversationId: 'assistant', id: 'first' } })
+  expect(node('[data-focused][data-message-id="first"]').textContent).toContain(first.text)
+  // 原消息页没有输入框；从这里回复会回到该对话的主时间线并带上回复条。
+  await click(en.reply, node('[data-focused][data-message-id="first"]'))
+  expect(node('h2').textContent).toBe(en.assistant)
+  expect(node('.as-reply-bar').textContent).toContain(`${t('replyToAuthor', { author: en['role.assistant'] })}: Working on it`)
+  expect(compose().placeholder).toBe(en.composerPlaceholder)
+})
+
+it('opens a message’s replies in a details page and keeps replying in that thread from the bottom composer', async () => {
+  const root = message('root', 'Check the build', { replyCount: 1, directReplyCount: 1 })
+  const answer = message('answer', 'Build is green', { role: 'assistant', topicId: 'root', replyTo: 'root', directReplyCount: 0,
+    replyPreview: { messageId: 'root', role: 'user', text: 'Check the build', topicId: 'root' } })
+  const app = server(({ op, input }) => {
+    if (op === 'timeline') return input.threadRootId ? { items: [answer] } : { items: [root] }
+    if (op === 'message') return root
+    if (op === 'send') return message('sent', String(input.text), { topicId: 'root' })
+  })
+  const sends = () => app.requests.filter(request => request.op === 'send')
+  await render(slots().main)
+  expect(node('.as-topics-entry').textContent).toBe(en.topics)
+  await click(en.openTopicOne, node('[data-message-id="root"]'))
+  expect(app.requests.filter(request => request.op === 'timeline').at(-1)?.input).toEqual({ conversationId: 'assistant', threadRootId: 'root' })
+  expect(node('h2').textContent).toBe(en.threadDetail)
+  expect(node('.as-view-heading p').textContent).toBe(en.assistant)
+  expect(node('.as-topic-root').getAttribute('aria-label')).toBe(en.threadDetail)
+  expect(node('.as-topic-root').textContent).toContain(root.text)
+  expect(node('.as-topic-root .as-topic-divider').textContent).toBe(en.openTopicOne)
+  expect(node('.as-topic-root').querySelector('.as-replies')).toBeNull()
+  expect(document.querySelector('[data-message-id="answer"] .as-reply-context')).toBeNull()
+  expect(compose().placeholder).toBe(en.threadComposerPlaceholder)
+  await change(compose(), 'Thanks')
+  await click(en.send)
+  expect(sends().at(-1)?.input).toMatchObject({ conversationId: 'assistant', text: 'Thanks', replyTo: 'root' })
+  expect(node('h2').textContent).toBe(en.threadDetail)
+  await click(en.reply, node('[data-message-id="answer"]'))
+  expect(node('h2').textContent).toBe(en.threadDetail)
+  expect(node('.as-reply-bar').textContent).toContain(`${t('replyToAuthor', { author: en['role.assistant'] })}: ${answer.text}`)
+  await change(compose(), 'Which commit?')
+  await click(en.send)
+  expect(sends().at(-1)?.input).toMatchObject({ text: 'Which commit?', replyTo: 'answer' })
+  expect(document.querySelector('.as-reply-bar')).toBeNull()
+  await back()
+  expect(node('h2').textContent).toBe(en.assistant)
+})
+
+it('lists a conversation’s topics by latest reply with running and pending badges and opens a topic page', async () => {
+  const summary = (id: string, data: object = {}) => ({ topicId: id, conversationId: 'project-a', replyCount: 2, lastActivityAt: at + 1,
+    root: { id, role: 'user', text: `Root ${id}`, createdAt: at }, latestReply: { id: `${id}-reply`, role: 'leader', text: `Latest ${id}`, createdAt: at + 1 },
+    hasActive: false, hasPending: false, ...data })
+  const items = [summary('b', { hasActive: true }), summary('a', { replyCount: 1, hasPending: true })]
+  const app = server(({ op, input }) => {
+    if (op === 'timeline') return input.topicId ? { items: [] } : { items: [], topicCount: 2 }
+    if (op === 'topics') return { items, total: 2, ...(input.before === undefined && { next: 9 }) }
+    if (op === 'message') return message(String(input.id), `Root ${input.id}`, { conversationId: 'project-a', replyCount: 2 })
+  })
+  const panel = await render(slots().main)
+  const project = () => node<HTMLSelectElement>('.as-project-nav select', panel)
+  await change(project(), 'project-a')
+  await click(t('topicsCount', { count: 2 }))
+  expect(app.requests.at(-1)).toEqual(expect.objectContaining({ op: 'topics', input: { conversationId: 'project-a' } }))
+  expect(node('h2').textContent).toBe(en.topics)
+  expect(node('.as-view-heading p').textContent).toBe(t('topicsHint', { name: 'Project A', count: 2 }))
+  expect(project().value).toBe('project-a')
+  const rows = () => Array.from(document.querySelectorAll<HTMLElement>('.as-topic-list .as-topic-row'))
+  expect(rows().map(row => node('.as-topic-row-root', row).textContent)).toEqual(['Root b', 'Root a'])
+  expect(node('.as-topic-row-latest', rows()[0]).textContent).toBe(`${en['role.leader']}: Latest b`)
+  expect(rows()[0]!.textContent).toContain(en['topicState.active'])
+  expect(rows()[0]!.textContent).not.toContain(en['topicState.pending'])
+  expect(rows()[0]!.textContent).toContain(t('topicReplies', { count: 2 }))
+  expect(rows()[1]!.textContent).toContain(en['topicState.pending'])
+  expect(rows()[1]!.textContent).toContain(en.topicRepliesOne)
+  await click(en.olderTopics)
+  expect(app.requests.at(-1)).toEqual(expect.objectContaining({ op: 'topics', input: { conversationId: 'project-a', before: 9 } }))
+  await click(en.newerTopics)
+  await click(rows()[0]!)
+  expect(app.requests.filter(request => request.op === 'timeline').at(-1)?.input).toEqual({ conversationId: 'project-a', topicId: 'b' })
+  expect(node('h2').textContent).toBe(en.topic)
+  expect(node('.as-view-heading p').textContent).toBe(t('topicFrom', { name: 'Project A' }))
+  expect(node('.as-topic-divider').textContent).toBe(t('topicReplies', { count: 2 }))
+  expect(compose().placeholder).toBe(en.topicComposerPlaceholder)
+  expect([zh.topicComposerPlaceholder, zh.topicReplies, zh.threadDetail]).toEqual(['回复话题', '{count} 条话题回复', '详情页'])
+  await back()
+  expect(node('h2').textContent).toBe(en.topics)
 })
 
 it('places pending cards once at their anchors or above the composer and refreshes GUI and Feishu decisions with the global badge', async () => {
@@ -642,7 +817,7 @@ it('moves the single synced badge from the topic root to the latest visible sync
   const replies = [message('pending', 'Waiting', { topicId: root.id, feishuDelivery: 'pending' }),
     message('unconfirmed', 'Check delivery', { topicId: root.id, feishuDelivery: 'unconfirmed' })]
   const events = eventStream()
-  server(({ op, input }) => op === 'message' ? root : op === 'timeline' ? { items: input.topicId ? replies : [root] } : undefined, events.open)
+  server(({ op, input }) => op === 'message' ? root : op === 'timeline' ? { items: input.threadRootId ? replies : [root] } : undefined, events.open)
   const panel = await render(slots().main, { t: translator(zh) }); await click(zh.openTopicOne, panel)
   expect(node('.as-topic-root .as-delivery', panel).textContent).toBe('已同步至飞书')
   for (const id of ['first', 'latest']) replies.push(message(id, id, { topicId: root.id, feishuDelivery: 'sent' }))

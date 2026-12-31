@@ -1,6 +1,7 @@
-/** 主时间线、独立话题和跨分页的原消息入口。 */
+/** 主时间线、话题页、回复详情页和跨分页的原消息入口。 */
 import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
-import { ASSISTANT_CONVERSATION, STUDIO_TEXT_LIMIT, type StudioActivity, type StudioAssetSummary, type StudioMessage, type StudioPending, type StudioResult } from '../studio/protocol.ts'
+import { ASSISTANT_CONVERSATION, STUDIO_TEXT_LIMIT, type StudioActivity, type StudioAssetSummary, type StudioMessage, type StudioPending, type StudioReplyPreview,
+  type StudioResult } from '../studio/protocol.ts'
 import { registerAssetReference, uploadAsset } from './api.ts'
 import { formatGuardApprovalTitle, parseLegacyReceiptText, summarizeGuardInterceptions } from '../studio/presentation.ts'
 import { DeliveryReceipt } from './receipt.tsx'
@@ -14,7 +15,12 @@ import { ProjectBar } from './projects.tsx'
 import { createQuery, nextPage, useQuery } from './query.ts'
 import { Button, chatTitle, FailureNotice, PageHeading, Pager, QueryStatus, SourceButton, Time, projectById, useStudio, type ChatView } from './ui.tsx'
 
-/** 引用不改变收件范围；回复才按原消息的话题发送。 */
+/** 只取视图中决定收件范围的字段；缺省字段不写入，保持路由与草稿键稳定。 */
+function addressOf({ conversationId, topicId, threadRootId }: Address): Address {
+  return { conversationId, ...(topicId ? { topicId } : {}), ...(threadRootId ? { threadRootId } : {}) }
+}
+
+/** 引用不改变收件范围；回复留在当前对话页，由底部输入框带上回复对象，发送后由宿主归入该消息的话题。 */
 function useMessageActions() {
   const { drafts, location, open, back } = useStudio()
   const current = location.view.kind === 'original' ? location.previous?.view : location.view
@@ -24,23 +30,41 @@ function useMessageActions() {
       if (location.view.kind === 'original') back()
       return
     }
-    // 在同一对话的旧页选中引用时回到最新页，以便编辑草稿。开启话题保留原页作为返回位置。
+    // 在同一对话的旧页选中引用或回复时回到最新页，以便编辑草稿。
     open({ kind: 'chat', ...address }, location.view.kind === 'original' || same)
   }
   return {
     reply(message: StudioMessage) {
-      const topicId = message.topicId ?? message.id
-      const address = { conversationId: message.conversationId, topicId }
-      drafts.edit(address, { reply: message.topicId ? reference(message) : undefined }, true)
+      // 原消息页没有输入框，回到该对话的主时间线续写。
+      const view = location.view
+      const address = view.kind === 'chat' && view.conversationId === message.conversationId ? addressOf(view) : { conversationId: message.conversationId }
+      drafts.edit(address, { reply: reference(message) }, true)
       go(address)
     },
     quote(message: StudioMessage) {
-      const address = { conversationId: message.conversationId,
-        topicId: current?.kind === 'chat' && current.conversationId === message.conversationId ? current.topicId : message.topicId }
+      const address = current?.kind === 'chat' && current.conversationId === message.conversationId ? addressOf(current)
+        : { conversationId: message.conversationId, ...(message.topicId ? { topicId: message.topicId } : {}) }
       drafts.edit(address, { quote: reference(message) }, true)
       go(address)
     },
   }
+}
+
+/** 主时间线里点击打开所在话题；话题与详情页里打开被回复的原消息。 */
+function ReplyContext({ message, preview, toTopic }: { message: StudioMessage; preview: StudioReplyPreview; toTopic: boolean }) {
+  const { t, open } = useStudio()
+  return <button type="button" className="as-reply-context" onClick={() => open(toTopic && message.topicId
+    ? { kind: 'chat', conversationId: message.conversationId, topicId: message.topicId }
+    : { kind: 'original', conversationId: message.conversationId, messageId: preview.messageId })}>
+    <span className="as-visually-hidden">{t('openRepliedMessage')}. </span>
+    {t('replyToAuthor', { author: t(`role.${preview.role}`) })}: {snippet(preview.text, 120) || t('noOutput')}
+  </button>
+}
+
+function RepliesIcon() {
+  return <svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round">
+    <path d="M2.5 3h11v7.5h-6l-3 2.5v-2.5h-2Z" />
+  </svg>
 }
 
 /** 摘录快照不含作者。本页找不到原消息时只按 ID 读取，不翻页，也不从摘录猜测作者。 */
@@ -75,8 +99,8 @@ function updateMessageAsset(message: StudioMessage, receipt: StudioAssetSummary)
   return message.assets?.some(asset => asset.assetId === receipt.assetId)
     ? { ...message, assets: message.assets.map(asset => asset.assetId === receipt.assetId ? receipt : asset) } : message
 }
-function Message({ message, group = 'single', quoteRole, inTopic = false, focused = false, readOnly = false, showSynced = true, onPinned, children }: {
-  showSynced?: boolean; onPinned: PinReceipt
+function Message({ message, group = 'single', quoteRole, inTopic = false, replyContext = false, focused = false, readOnly = false, showSynced = true, onPinned, children }: {
+  showSynced?: boolean; onPinned: PinReceipt; replyContext?: boolean
   message: StudioMessage; group?: MessageGroup; quoteRole?: StudioMessage['role']; inTopic?: boolean; focused?: boolean; readOnly?: boolean; children?: ReactNode
 }) {
   const { t, open } = useStudio()
@@ -85,6 +109,7 @@ function Message({ message, group = 'single', quoteRole, inTopic = false, focuse
   useEffect(() => { if (focused) original.current?.focus() }, [focused, message.id])
   const first = group === 'single' || group === 'start'
   const author = t(`role.${message.role}`)
+  const replies = message.directReplyCount ?? message.replyCount
   const delivery = message.feishuDelivery === 'sent' && !showSynced ? undefined : message.feishuDelivery
   const hasTools = !readOnly || !!message.source, hasStatus = !!(message.status || delivery)
   const entries = message.guardInterceptions
@@ -108,6 +133,7 @@ function Message({ message, group = 'single', quoteRole, inTopic = false, focuse
       </header>}
       <div className="as-bubble-wrap">
         <div className="as-bubble" data-card-tone={interception?.template}>
+          {replyContext && message.replyPreview && <ReplyContext message={message} preview={message.replyPreview} toTopic={!inTopic} />}
           {interception && entries && <>
             <header className="as-card-header">
               <svg aria-hidden="true" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
@@ -152,15 +178,15 @@ function Message({ message, group = 'single', quoteRole, inTopic = false, focuse
           </div>}
         </div>
       </div>}
-      {!inTopic && !message.topicId && message.replyCount > 0 && <Button className="as-replies" onClick={() => open({ kind: 'chat',
-        conversationId: message.conversationId, topicId: message.id })}>
-        {message.replyCount === 1 ? t('openTopicOne') : t('openTopic', { count: message.replyCount })}
+      {!inTopic && !message.topicId && replies > 0 && <Button className="as-replies" onClick={() => open({ kind: 'chat',
+        conversationId: message.conversationId, threadRootId: message.id })}>
+        <RepliesIcon />{replies === 1 ? t('openTopicOne') : t('openTopic', { count: replies })}
       </Button>}
     </div>
   </article>
 }
 
-function Composer({ address, refresh, addFiles }: { address: Address; refresh: () => void; addFiles: (files: File[]) => void }) {
+function Composer({ address, refresh, addFiles, placeholder }: { address: Address; refresh: () => void; addFiles: (files: File[]) => void; placeholder: string }) {
   const { drafts, call, t } = useStudio()
   const draft = useSyncExternalStore(drafts.subscribe, () => drafts.get(address), () => drafts.get(address))
   const inputId = useId()
@@ -189,14 +215,17 @@ function Composer({ address, refresh, addFiles }: { address: Address; refresh: (
       <QuoteJump conversationId={address.conversationId} id={draft.quote.id} text={draft.quote.text} drafting />
       <Button onClick={() => drafts.edit(address, { quote: undefined })}>{t('removeQuote')}</Button>
     </div>}
-    {draft.reply && <div className="as-reference as-meta">
-      <span>{t('replyingTo')}: {draft.reply.text}</span>
-      <Button onClick={() => drafts.edit(address, { reply: undefined })}>{t('clearReply')}</Button>
+    {draft.reply && <div className="as-reply-bar">
+      <button type="button" className="as-reply-close" aria-label={t('cancelReply')} title={t('cancelReply')}
+        onClick={() => drafts.edit(address, { reply: undefined }, true)}>×</button>
+      <span className="as-reply-bar-text">
+        {t('replyToAuthor', { author: draft.reply.role ? t(`role.${draft.reply.role}`) : t('original') })}: {snippet(draft.reply.text, 120) || t('noOutput')}
+      </span>
     </div>}
     {draft.failure !== undefined && <FailureNotice failure={draft.failure} summary={t('sendFailed')} />}
     {draft.attachmentErrors?.map(({ name, failure }, index) => <FailureNotice key={index} failure={failure} summary={name ? t('assetAttachFailed', { name }) : undefined} />)}
     <label htmlFor={inputId} className="as-meta">{t('composer')}</label>
-    <textarea ref={input} id={inputId} placeholder={t('composerPlaceholder')} rows={1} maxLength={STUDIO_TEXT_LIMIT}
+    <textarea ref={input} id={inputId} placeholder={placeholder} rows={1} maxLength={STUDIO_TEXT_LIMIT}
       value={draft.text} onChange={event => drafts.edit(address, { text: event.currentTarget.value })}
       onPaste={event => {
         if (draft.sending) return
@@ -250,19 +279,26 @@ function ArchivedComposer() {
   </div>
 }
 
-function TopicRoot({ conversationId, topicId, readOnly, showSynced }: Required<Address> & { readOnly: boolean; showSynced: boolean }) {
+/** 话题页和详情页的顶部原消息；它不在回复分页里，由分隔线引出下方的回复。 */
+function TopicRoot({ conversationId, rootId, thread, readOnly, showSynced }: {
+  conversationId: string; rootId: string; thread: boolean; readOnly: boolean; showSynced: boolean
+}) {
   const { call, t, observe } = useStudio()
-  const query = useMemo(() => createQuery(signal => call('message', { conversationId, id: topicId }, signal)), [call, conversationId, topicId])
+  const query = useMemo(() => createQuery(signal => call('message', { conversationId, id: rootId }, signal)), [call, conversationId, rootId])
   const result = useQuery(query)
   // 话题起点不在回复页里；它的投递状态也要随该对话的更新重新读取。
   useEffect(() => observe(event => {
     if (event.kind === 'update' && (!event.conversationId || event.conversationId === conversationId)) query.reload()
   }), [observe, conversationId, query])
-  return <section className="as-topic-root" aria-label={t('topicRoot')}>
-    <p className="as-meta">{t('topicRoot')}</p>
+  const root = result.data, count = root ? root.directReplyCount ?? root.replyCount : 0
+  return <section className="as-topic-root" aria-label={t(thread ? 'threadDetail' : 'topicRoot')}>
     <QueryStatus query={result} reload={query.reload} />
-    {result.data && <Message message={result.data} readOnly={readOnly} inTopic showSynced={showSynced}
+    {root && <Message message={root} readOnly={readOnly} inTopic showSynced={showSynced}
       onPinned={receipt => query.reconcile(current => current && updateMessageAsset(current, receipt))} />}
+    {count > 0 && <div className="as-topic-divider" data-thread={thread || undefined}>
+      {thread ? <span><RepliesIcon />{count === 1 ? t('openTopicOne') : t('openTopic', { count })}</span>
+        : <span>{count === 1 ? t('topicRepliesOne') : t('topicReplies', { count })}</span>}
+    </div>}
   </section>
 }
 
@@ -272,10 +308,12 @@ function consecutive(a: StudioMessage, b: StudioMessage) {
 }
 
 /** 本页锚点保留待办及其决定：优先替换通知正文，否则挂在来源消息下。只有仍待处理的无锚点项留在输入框之前。 */
-function TimelineItems({ items, pending = [], refresh, readOnly, inTopic, latestSyncedId, onPinned }: {
-  latestSyncedId?: string; onPinned: PinReceipt
+function TimelineItems({ items, pending = [], refresh, readOnly, inTopic, rootId, latestSyncedId, onPinned }: {
+  latestSyncedId?: string; onPinned: PinReceipt; rootId?: string
   items: StudioMessage[]; pending?: StudioPending[]; refresh: () => void; readOnly: boolean; inTopic: boolean
 }) {
+  // 主时间线里冒泡的话题回复都带回复头；话题与详情页仅在回复顶部原消息之外的消息时显示。
+  const hasContext = (message: StudioMessage) => !!message.replyPreview && (inTopic ? message.replyPreview.messageId !== rootId : !!message.topicId)
   const byId = new Map(items.map(message => [message.id, message]))
   const notices = new Map<string, StudioPending>(), attached = new Map<string, StudioPending[]>()
   const remaining: StudioPending[] = []
@@ -288,16 +326,16 @@ function TimelineItems({ items, pending = [], refresh, readOnly, inTopic, latest
     } else if (item.state === 'pending') remaining.push(item)
   }
   const card = (item: StudioPending) => <PendingCard key={item.id} item={item} refresh={refresh} />
-  // 只有消息之后实际插入的兄弟卡片才断组，替换消息正文的内嵌卡片不改变相邻关系。
+  // 只有消息之后实际插入的兄弟卡片才断组，替换消息正文的内嵌卡片不改变相邻关系。带回复头的消息总是另起一组。
   const joinsPrevious = items.map((message, index) => {
     const previous = items[index - 1]
-    return previous && !attached.has(previous.id) && consecutive(previous, message)
+    return previous && !attached.has(previous.id) && !hasContext(message) && consecutive(previous, message)
   })
   return <>{items.map((message, index) => {
     const notice = notices.get(message.id), next = joinsPrevious[index + 1]
     const group = joinsPrevious[index] ? next ? 'middle' : 'end' : next ? 'start' : 'single'
     return <Fragment key={message.id}>
-      <Message message={message} group={group} showSynced={message.id === latestSyncedId} onPinned={onPinned}
+      <Message message={message} group={group} showSynced={message.id === latestSyncedId} onPinned={onPinned} replyContext={hasContext(message)}
         quoteRole={message.quote && byId.get(message.quote.messageId)?.role} readOnly={readOnly} inTopic={inTopic}>
         {notice && <PendingCard item={notice} refresh={refresh} inMessage />}
       </Message>
@@ -335,23 +373,33 @@ function activeWork(page?: StudioResult<'timeline'>) {
     ?? page?.items.findLast(item => item.role === 'user' && item.status === 'queued')
 }
 
-/** 旧页固定在服务端游标上，但和最新页一样刷新卡片状态。原消息按 id 读取，不逐页遍历。 */
+/** 旧页固定在服务端游标上，但和最新页一样刷新卡片状态。原消息按 id 读取，不逐页遍历。话题页与详情页复用同一时间线。 */
 export function Conversation({ view }: { view: ChatView }) {
   const { t, call, state, open, observe, drafts } = useStudio()
-  const { conversationId, topicId, cursors = [] } = view
+  const { conversationId, topicId, threadRootId, cursors = [] } = view
   const before = cursors.at(-1)
-  const query = useMemo(() => createQuery(signal => call('timeline', { conversationId, topicId, before }, signal), 4000), [call, conversationId, topicId, before])
+  const main = !topicId && !threadRootId, scope = topicId ?? threadRootId
+  // 主时间线是否带话题回复由跨设备偏好决定；旧宿主省略偏好时按默认开启读取。
+  const bubbling = main && (state?.uiPreferences?.showTopicRepliesInMain ?? true)
+  const query = useMemo(() => createQuery(signal => call('timeline', topicId ? { conversationId, topicId, before }
+    : threadRootId ? { conversationId, threadRootId, before } : { conversationId, includeTopics: bubbling, before }, signal), 4000),
+  [call, conversationId, topicId, threadRootId, bubbling, before])
   const result = useQuery(query)
   const [activity, setActivity] = useState<{ signal: StudioActivity; snapshot: typeof result.data }>()
+  const refreshed = useRef<string>(undefined)
   useEffect(() => observe(event => {
     if (event.conversationId !== undefined && event.conversationId !== conversationId) return
     if (event.kind === 'update') query.reload()
-    else if (before === undefined && topicId === event.topicId) {
+    else if (before === undefined && scope === event.topicId) {
       const snapshot = query.getSnapshot().data, current = activeWork(snapshot)
       // 工作阶段只细化当前请求；快照尚无活跃项时只接受未知消息，不让已结束的请求重新出现。
       if (current ? current.id === event.messageId : !snapshot?.items.some(item => item.id === event.messageId)) setActivity({ signal: event, snapshot })
+    } else if (before === undefined && bubbling && event.topicId !== undefined) {
+      // 话题内的工作阶段不占用主时间线的占位；冒泡时每个新阶段重读一次，让话题回复及时按时间出现。
+      const key = `${event.messageId}:${event.phase}`
+      if (refreshed.current !== key) { refreshed.current = key; query.reload() }
     }
-  }), [observe, conversationId, topicId, before, query])
+  }), [observe, conversationId, scope, bubbling, before, query])
   const current = activeWork(result.data)
   const phase = activity && (current ? current.id === activity.signal.messageId : activity.snapshot === result.data)
     ? activity.signal.phase : current?.status === 'running' ? 'thinking' : current?.status === 'queued' ? 'queued' : undefined
@@ -389,8 +437,13 @@ export function Conversation({ view }: { view: ChatView }) {
     if (canDrop()) void addFiles(Array.from(event.dataTransfer.files))
   }}>
     {dragging && canCompose && <div className="as-drop-overlay" role="status"><strong>{t('assetDropHere')}</strong></div>}
-    <PageHeading title={topicId ? `${title} · ${t('topic')}` : title}
-      detail={topicId || archived ? undefined : t(conversationId === ASSISTANT_CONVERSATION ? 'assistantHint' : 'projectHint')} />
+    <PageHeading title={topicId ? t('topic') : threadRootId ? t('threadDetail') : title}
+      detail={topicId ? t('topicFrom', { name: title }) : threadRootId ? title
+        : archived ? undefined : t(conversationId === ASSISTANT_CONVERSATION ? 'assistantHint' : 'projectHint')}>
+      {main && <Button className="as-topics-entry" onClick={() => open({ kind: 'topics', conversationId })}>
+        {result.data?.topicCount ? t('topicsCount', { count: result.data.topicCount }) : t('topics')}
+      </Button>}
+    </PageHeading>
     {project && <ProjectBar project={project} refreshTimeline={query.reload} />}
     <Pager previous={cursors.length ? () => open({ ...view, cursors: cursors.slice(0, -1) }, true) : undefined}
       next={next !== undefined ? () => open({ ...view, cursors: [...cursors, next] }, true) : undefined}
@@ -399,15 +452,16 @@ export function Conversation({ view }: { view: ChatView }) {
       const node = event.currentTarget
       atBottom.current = node.scrollHeight - node.scrollTop - node.clientHeight < 64
     }}>
-      {topicId && <TopicRoot conversationId={conversationId} topicId={topicId} readOnly={!writable} showSynced={latestSyncedId === undefined} />}
+      {scope && <TopicRoot conversationId={conversationId} rootId={scope} thread={!topicId} readOnly={!writable} showSynced={latestSyncedId === undefined} />}
       <QueryStatus query={result} reload={query.reload} />
-      {result.data && !result.data.items.length && !result.data.pending?.length && <p className="as-empty">{t(topicId ? 'emptyTopic' : archived ? 'emptyArchivedChat' : 'emptyChat')}</p>}
-      {result.data && <TimelineItems {...result.data} refresh={query.reload} readOnly={!writable} inTopic={topicId !== undefined}
+      {result.data && !result.data.items.length && !result.data.pending?.length && <p className="as-empty">{t(!main ? 'emptyTopic' : archived ? 'emptyArchivedChat' : 'emptyChat')}</p>}
+      {result.data && <TimelineItems {...result.data} refresh={query.reload} readOnly={!writable} inTopic={!main} rootId={scope}
         latestSyncedId={latestSyncedId} onPinned={receipt => query.reconcile(current => current && { ...current,
           items: current.items.map(message => updateMessageAsset(message, receipt)) })} />}
       {before === undefined && <Working role={role} phase={phase} />}
     </div>
-    {archived ? <ArchivedComposer /> : canCompose && <Composer address={view} refresh={query.reload} addFiles={addFiles} />}
+    {archived ? <ArchivedComposer /> : canCompose && <Composer address={view} refresh={query.reload} addFiles={addFiles}
+      placeholder={t(topicId ? 'topicComposerPlaceholder' : threadRootId ? 'threadComposerPlaceholder' : 'composerPlaceholder')} />}
   </section>
 }
 

@@ -39,7 +39,10 @@ const schemas = {
   saveConfiguration: configurationChange,
   feishuCheck,
   settings: z.strictObject({ revision: coord, scope: z.string().regex(/^[a-f0-9]{64}$/u).exactOptional(), assistant: model.nullable(), leader: model.nullable() }),
-  timeline: z.strictObject({ conversationId: id, topicId: id.exactOptional(), before: coord.positive().exactOptional() }),
+  uiPreferences: z.strictObject({ showTopicRepliesInMain: z.boolean().exactOptional() }),
+  timeline: z.strictObject({ conversationId: id, topicId: id.exactOptional(), threadRootId: id.exactOptional(), includeTopics: z.boolean().exactOptional(),
+    before: coord.positive().exactOptional() }).refine(input => input.topicId === undefined || input.threadRootId === undefined),
+  topics: z.strictObject({ conversationId: id, before: coord.positive().exactOptional() }),
   message: z.strictObject({ conversationId: id, id }),
   send: z.strictObject({ conversationId: id, requestId: id, text: validText(STUDIO_TEXT_LIMIT), assetIds: z.array(z.uuid()).max(32).exactOptional(), replyTo: id.exactOptional(), quoteId: id.exactOptional() })
     .refine(value => !!value.text.trim() || !!value.assetIds?.length),
@@ -106,7 +109,7 @@ function dispatch<K extends StudioOp>(op: K, input: unknown, operations: StudioH
   return operations[op](data, signal)
 }
 
-const readOnly = new Set<StudioOp>(['state', 'models', 'configuration', 'timeline', 'message', 'messageStatus', 'feishuMessageStatus',
+const readOnly = new Set<StudioOp>(['state', 'models', 'configuration', 'timeline', 'topics', 'message', 'messageStatus', 'feishuMessageStatus',
   'projectArchive', 'preferences', 'tasks', 'task', 'consultations', 'pending', 'records', 'record', 'selfUpdateStatus'])
 const assetRoute = /^\/agent-studio\/api\/assets\/(upload|reference|storage|gc|([a-f0-9-]{36})\/(content|pin))$/u
 const reference = z.strictObject({ path: text(4096), conversationId: id.exactOptional() })

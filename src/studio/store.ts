@@ -3,12 +3,13 @@ import { updateRecordView } from './self-update-ledger.ts'
 import { formatUpdateConfirmation } from './presentation.ts'
 import { StudioError } from './pending.ts'
 import { randomUUID } from 'node:crypto'
-import type { DatabaseSync } from 'node:sqlite'
+import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
 import { studioDeliveryReceipts, studioGuardAudits, studioRecordRole, studioRecords, studioSession, studioTaskStatusLabel } from './domain.ts'
 import {
-  ASSISTANT_CONVERSATION, SELF_UPDATE_PENDING_ID, GUARD_PENDING_PREFIX, GUARD_PENDING_TEXT_HINT, STUDIO_PAGE_SIZE, STUDIO_TEXT_LIMIT,
+  ASSISTANT_CONVERSATION, SELF_UPDATE_PENDING_ID, GUARD_PENDING_PREFIX, GUARD_PENDING_TEXT_HINT, STUDIO_PAGE_SIZE, STUDIO_TEXT_LIMIT, STUDIO_TOPIC_PAGE_SIZE,
   type StudioAssetSummary, type StudioArtifact, type StudioDeliveryReceiptSummary, type StudioForwardStatus, type StudioForwardSummary, type StudioGuardAuditSummary,
   type StudioMessage, type StudioModel, type StudioPage, type StudioPending, type StudioSend, type StudioSessionRecord, type StudioSelfUpdateRecord, type StudioSettings, type StudioSource,
+  type StudioTimelineInput, type StudioTopicSummary, type StudioUiPreferences,
 } from './protocol.ts'
 
 export interface StudioFeishuInput {
@@ -181,6 +182,13 @@ const FEISHU_AUX_SCHEMA = `
   CREATE INDEX IF NOT EXISTS agent_studio_part_remote ON agent_studio_feishu_delivery_part(remote_id);
 `
 
+// 展示偏好与回复链索引都是辅助结构；旧 Host 不读取它们，仍可打开同一账本。
+const UI_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS agent_studio_ui_preference (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+  CREATE INDEX IF NOT EXISTS agent_studio_reply_link ON agent_studio_message(conversation_id, reply_to);
+`
+const UI_DEFAULTS: StudioUiPreferences = { showTopicRepliesInMain: true }
+
 interface ReplySegment { index: number; text: string; kind: 'progress' | 'final' }
 export const TASK_WRITE_PENDING_PREFIX = 'task-write:'
 
@@ -236,6 +244,12 @@ interface MessageRow {
   output_task_id: string | null
   feishu_delivery: DeliveryState | null
   feishu_generation: number | null
+}
+
+interface TimelineScope { where: string; params: SQLInputValue[] }
+interface TopicRow {
+  id: string; last_seq: number; reply_count: number; root_role: StudioMessage['role']; root_text: string; root_created_at: number
+  latest_id: string; latest_role: StudioMessage['role']; latest_text: string; latest_created_at: number; has_active: number; has_pending: number
 }
 
 interface PendingRow {
@@ -339,10 +353,13 @@ function requireTime(value: number, field: string): void {
 }
 
 /** Capture a short prefix, without ending on half of a Unicode character. */
-function quoteSnippet(text: string): string {
-  const prefix = text.slice(0, 280)
+function quoteSnippet(text: string, limit = 280): string {
+  const prefix = text.slice(0, limit)
   return prefix.isWellFormed() ? prefix : prefix.slice(0, -1)
 }
+
+/** 回复引用和话题列表只展示单行摘录。 */
+const previewSnippet = (text: string): string => quoteSnippet(text.replace(/\s+/gu, ' ').trim(), 120)
 
 /** 网页保留一条可直接回复的确认消息；它与飞书卡片及待处理列表是一项决定，而不是新请求。 */
 function confirmationNotice(item: StudioPending): string {
@@ -360,7 +377,7 @@ export class StudioStore {
     private readonly assertReadable = assertActive, private readonly changed?: () => void, private readonly assets?: StudioAssetManager) {
     this.write(() => {
       if (!unifiedSessions) db.exec(STUDIO_SCHEMA)
-      db.exec(SEGMENT_SCHEMA + FEISHU_AUX_SCHEMA)
+      db.exec(SEGMENT_SCHEMA + FEISHU_AUX_SCHEMA + UI_SCHEMA)
       // 单独保存交付关联，保持已发布消息的原始列不变；没有明确任务来源的旧消息不建立关联。
       db.exec(`CREATE TABLE IF NOT EXISTS agent_studio_delivery_task (
         message_id TEXT PRIMARY KEY REFERENCES agent_studio_message(id), output_task_id TEXT NOT NULL) STRICT`)
@@ -447,6 +464,30 @@ export class StudioStore {
         revision = excluded.revision, assistant = excluded.assistant, leader = excluded.leader`)
         .run(revision, JSON.stringify(input.assistant), JSON.stringify(input.leader))
       return { revision, assistant: input.assistant, leader: input.leader }
+    })
+  }
+
+  /** 未保存或无法识别的偏好项使用缺省值。 */
+  getUiPreferences(): StudioUiPreferences {
+    this.assertReadable()
+    const stored = new Map(this.db.prepare('SELECT key, value FROM agent_studio_ui_preference').all()
+      .map(row => [String(row.key), JSON.parse(String(row.value)) as unknown]))
+    const show = stored.get('showTopicRepliesInMain')
+    return { showTopicRepliesInMain: typeof show === 'boolean' ? show : UI_DEFAULTS.showTopicRepliesInMain }
+  }
+
+  /** 只写入传入的项，不参与模型设置的 revision 比较。 */
+  setUiPreferences(patch: Partial<StudioUiPreferences>): StudioUiPreferences {
+    return this.write(() => {
+      const upsert = this.db.prepare(`INSERT INTO agent_studio_ui_preference VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+      for (const key of Object.keys(UI_DEFAULTS) as (keyof StudioUiPreferences)[]) {
+        const value = patch[key]
+        if (value === undefined) continue
+        if (typeof value !== typeof UI_DEFAULTS[key]) throw new Error('Invalid Studio UI preference')
+        upsert.run(key, JSON.stringify(value))
+      }
+      return this.getUiPreferences()
     })
   }
 
@@ -629,9 +670,13 @@ export class StudioStore {
 
   /** Fetch the newest matching page below the exclusive sequence, then display that page oldest first. */
   messages(conversationId: string, topicId?: string, before?: number): StudioPage<StudioMessage> {
+    return this.messagePage('m.conversation_id = ? AND m.topic_id IS ?', [conversationId, topicId ?? null], before)
+  }
+
+  private messagePage(where: string, params: SQLInputValue[], before?: number): StudioPage<StudioMessage> {
     this.assertReadable()
-    const rows = this.db.prepare(`${MESSAGES} WHERE m.conversation_id = ? AND m.topic_id IS ? ${before === undefined ? '' : 'AND m.sequence < ?'}
-      ORDER BY m.sequence DESC LIMIT ?`).all(conversationId, topicId ?? null, ...(before === undefined ? [] : [before]), STUDIO_PAGE_SIZE + 1) as unknown as MessageRow[]
+    const rows = this.db.prepare(`${MESSAGES} WHERE ${where} ${before === undefined ? '' : 'AND m.sequence < ?'}
+      ORDER BY m.sequence DESC LIMIT ?`).all(...params, ...(before === undefined ? [] : [before]), STUDIO_PAGE_SIZE + 1) as unknown as MessageRow[]
     const taskIds = rows.slice(0, STUDIO_PAGE_SIZE).flatMap(row => row.output_task_id ? [row.output_task_id] : [])
     const evidence = this.deliveryEvidence(taskIds)
     return page(rows, row => this.view(row, evidence), row => row.sequence, true)
@@ -656,6 +701,92 @@ export class StudioStore {
         (COALESCE(p.topic_id, m.topic_id) IS ? OR (? IS NULL AND p.topic_id = m.id AND m.topic_id IS NULL))))
       ORDER BY p.sequence`).all(JSON.stringify(messages.map(message => message.id)), conversationId, topicId ?? null, topicId ?? null) as unknown as PendingRow[]
     return rows.map(this.decodePending)
+  }
+
+  /** 话题页与默认主时间线沿用原查询；回复串与全量冒泡只是额外的读取视图，不改写入侧的 topicId / replyTo。
+   * 顶层根的回复串收录直接回复和话题追问；话题内的根只收录直接回复。 */
+  timeline({ conversationId, topicId, threadRootId, includeTopics, before }: StudioTimelineInput) {
+    this.assertReadable()
+    let scope: TimelineScope | undefined, pending: ((items: StudioMessage[]) => StudioPending[]) | undefined
+    if (threadRootId !== undefined) {
+      const root = this.messageRow(threadRootId, conversationId)
+      if (!root) throw new Error('Studio reply thread root not found')
+      const top = root.topic_id === null
+      scope = top
+        ? { where: 'm.conversation_id = ? AND m.id <> ? AND (m.reply_to = ? OR m.topic_id = ?)', params: [conversationId, threadRootId, threadRootId, threadRootId] }
+        : { where: 'm.conversation_id = ? AND m.id <> ? AND m.reply_to = ?', params: [conversationId, threadRootId, threadRootId] }
+      pending = items => this.scopedPending(conversationId, items, 'p.message_id = ? OR m.reply_to = ? OR (? AND (m.topic_id = ? OR (m.id IS NULL AND p.topic_id = ?)))',
+        [threadRootId, threadRootId, Number(top), threadRootId, threadRootId])
+    } else if (topicId === undefined && includeTopics) {
+      scope = { where: 'm.conversation_id = ?', params: [conversationId] }
+      pending = items => this.scopedPending(conversationId, items, '1', [])
+    }
+    const page = scope ? this.messagePage(scope.where, scope.params, before) : this.messages(conversationId, topicId, before)
+    const active = before !== undefined ? undefined : (scope ? this.scopedActive(scope) : this.activeMessage(conversationId, topicId)) ?? null
+    return { ...page, items: this.replyMeta(conversationId, page.items), ...(active !== undefined && { activeMessage: active }),
+      pending: pending ? pending(page.items) : this.timelinePending(conversationId, topicId, page.items),
+      ...(topicId === undefined && threadRootId === undefined && { topicCount: this.topicCount(conversationId) }) }
+  }
+
+  private scopedActive({ where, params }: TimelineScope) {
+    return this.db.prepare(`SELECT m.id, m.status FROM agent_studio_message m WHERE ${where}
+      AND m.role = 'user' AND m.status IN ('queued', 'running') ORDER BY (m.status = 'running') DESC, m.sequence DESC LIMIT 1`)
+      .get(...params) as { id: string; status: 'queued' | 'running' } | undefined
+  }
+
+  /** 本页锚点保留所有决定；其余只收录仍待处理且属于该视图的项。逐行读取待办表，同一待办不会重复。 */
+  private scopedPending(conversationId: string, messages: StudioMessage[], scope: string, params: SQLInputValue[]): StudioPending[] {
+    const rows = this.db.prepare(`WITH anchors AS (SELECT value FROM json_each(?))
+      SELECT p.* FROM agent_studio_pending p
+      LEFT JOIN agent_studio_message m ON m.id = p.message_id AND m.conversation_id = p.conversation_id
+      WHERE p.conversation_id = ? AND (p.id IN anchors OR p.message_id IN anchors OR (p.state = 'pending' AND (${scope})))
+      ORDER BY p.sequence`).all(JSON.stringify(messages.map(message => message.id)), conversationId, ...params) as unknown as PendingRow[]
+    return rows.map(this.decodePending)
+  }
+
+  /** 回复数同时计入直接回复与话题追问；只有话题内消息附带上级摘录。 */
+  private replyMeta(conversationId: string, items: StudioMessage[]): StudioMessage[] {
+    if (!items.length) return items
+    const counts = new Map(this.db.prepare(`SELECT ids.value AS id, (SELECT COUNT(*) FROM agent_studio_message c WHERE c.conversation_id = ?
+        AND c.id <> ids.value AND (c.reply_to = ids.value OR c.topic_id = ids.value)) AS count FROM json_each(?) ids`)
+      .all(conversationId, JSON.stringify(items.map(item => item.id))).map(row => [String(row.id), Number(row.count)]))
+    const parentIds = [...new Set(items.flatMap(item => item.topicId ? [item.replyTo ?? item.topicId] : []))]
+    const parents = new Map(parentIds.length ? this.db.prepare(`SELECT id, role, text, topic_id FROM agent_studio_message
+      WHERE conversation_id = ? AND id IN (SELECT value FROM json_each(?))`).all(conversationId, JSON.stringify(parentIds))
+      .map(row => [String(row.id), row as unknown as Pick<MessageRow, 'id' | 'role' | 'text' | 'topic_id'>]) : [])
+    return items.map(item => {
+      const parent = item.topicId ? parents.get(item.replyTo ?? item.topicId) : undefined
+      return { ...item, directReplyCount: counts.get(item.id) ?? 0, ...(parent && { replyPreview: { messageId: parent.id, role: parent.role,
+        text: previewSnippet(parent.text), ...(parent.topic_id !== null && { topicId: parent.topic_id }) } }) }
+    })
+  }
+
+  private topicCount(conversationId: string): number {
+    return this.db.prepare('SELECT COUNT(DISTINCT topic_id) AS count FROM agent_studio_message WHERE conversation_id = ? AND topic_id IS NOT NULL')
+      .get(conversationId)?.count as number
+  }
+
+  /** 只收录有话题追问的根消息，按最新追问倒序分页；游标是上一页末尾话题的最新追问序号。 */
+  topics(conversationId: string, before?: number): StudioPage<StudioTopicSummary> & { total: number } {
+    this.assertReadable()
+    const rows = this.db.prepare(`WITH t AS (SELECT topic_id AS id, MAX(sequence) AS last_seq, COUNT(*) AS reply_count
+        FROM agent_studio_message WHERE conversation_id = ? AND topic_id IS NOT NULL GROUP BY topic_id)
+      SELECT t.id, t.last_seq, t.reply_count, r.role AS root_role, r.text AS root_text, r.created_at AS root_created_at,
+        l.id AS latest_id, l.role AS latest_role, l.text AS latest_text, l.created_at AS latest_created_at,
+        EXISTS (SELECT 1 FROM agent_studio_message a WHERE a.conversation_id = ? AND a.topic_id = t.id AND a.status IN ('queued', 'running')) AS has_active,
+        EXISTS (SELECT 1 FROM agent_studio_pending p LEFT JOIN agent_studio_message pm ON pm.id = p.message_id AND pm.conversation_id = p.conversation_id
+          WHERE p.conversation_id = ? AND p.state = 'pending' AND (pm.topic_id = t.id OR (pm.id IS NULL AND p.topic_id = t.id))) AS has_pending
+      FROM t JOIN agent_studio_message r ON r.id = t.id JOIN agent_studio_message l ON l.sequence = t.last_seq
+      ${before === undefined ? '' : 'WHERE t.last_seq < ?'} ORDER BY t.last_seq DESC LIMIT ?`)
+      .all(conversationId, conversationId, conversationId, ...(before === undefined ? [] : [before]), STUDIO_TOPIC_PAGE_SIZE + 1) as unknown as TopicRow[]
+    const items = rows.slice(0, STUDIO_TOPIC_PAGE_SIZE).map(row => ({
+      topicId: row.id, conversationId, replyCount: row.reply_count, lastActivityAt: row.latest_created_at,
+      root: { id: row.id, role: row.root_role, text: previewSnippet(row.root_text), createdAt: row.root_created_at },
+      latestReply: { id: row.latest_id, role: row.latest_role, text: previewSnippet(row.latest_text), createdAt: row.latest_created_at },
+      hasActive: row.has_active === 1, hasPending: row.has_pending === 1,
+    }))
+    const boundary = rows.length > STUDIO_TOPIC_PAGE_SIZE ? rows[STUDIO_TOPIC_PAGE_SIZE - 1] : undefined
+    return { items, ...(boundary !== undefined && { next: boundary.last_seq }), total: this.topicCount(conversationId) }
   }
 
   startMessage(id: string, sessionId: string, parallel = false): void {

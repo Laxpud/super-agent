@@ -502,17 +502,26 @@ export class StudioService {
     state: () => {
       this.refreshBlockers()
       return { projects: this.domain.studioProjects(), archivedProjects: this.domain.studioProjects('archived'), pendingCount: this.store.pendingCount(), settings: this.scoped(this.sessions.settings),
-        feishu: this.feishuState(), ...(this.reactionDegraded && { feishuReactionDegraded: true }), ...(this.mediaDegraded && { feishuMediaDegraded: true }), hiddenSessionIds: this.domain.studioHiddenIds() }
+        feishu: this.feishuState(), ...(this.reactionDegraded && { feishuReactionDegraded: true }), ...(this.mediaDegraded && { feishuMediaDegraded: true }), hiddenSessionIds: this.domain.studioHiddenIds(),
+        uiPreferences: this.store.getUiPreferences() }
     },
     models: (_input, signal) => studioModelOptions(this.ctx, AbortSignal.any([signal, this.stopping])),
     settings: (input, signal) => this.saveSettings(input, signal),
-    timeline: ({ conversationId, topicId, before }) => {
+    // 存储写入提交后会广播更新，其他设备重读 state 即可同步。
+    uiPreferences: input => this.store.setUiPreferences(input),
+    timeline: input => {
+      const { conversationId, topicId, threadRootId } = input
       this.conversation(conversationId)
-      if (topicId && !this.store.message(conversationId, topicId)) throw new StudioError('TOPIC_NOT_FOUND', 'Studio topic not found.', 404)
+      if (topicId !== undefined && threadRootId !== undefined) throw new StudioError('INVALID_INPUT', 'Expected either a topic or a reply thread.')
+      const root = topicId ?? threadRootId
+      if (root && !this.store.message(conversationId, root)) throw new StudioError('TOPIC_NOT_FOUND', 'Studio topic not found.', 404)
       this.refreshBlockers()
-      const page = this.store.messages(conversationId, topicId, before)
-      return { ...page, ...(before === undefined && { activeMessage: this.store.activeMessage(conversationId, topicId) ?? null }),
-        pending: this.store.timelinePending(conversationId, topicId, page.items).map(item => this.pendingSource(item)) }
+      const { pending, ...page } = this.store.timeline(input)
+      return { ...page, pending: pending.map(item => this.pendingSource(item)) }
+    },
+    topics: ({ conversationId, before }) => {
+      this.conversation(conversationId)
+      return this.store.topics(conversationId, before)
     },
     message: ({ conversationId, id }) => {
       this.conversation(conversationId)

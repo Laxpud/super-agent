@@ -8,6 +8,7 @@ export const STUDIO_HEALTH = '/agent-studio/health'
 export const STUDIO_HEADER = 'x-agent-studio-request'
 export const STUDIO_TEXT_LIMIT = 32_000
 export const STUDIO_PAGE_SIZE = 40
+export const STUDIO_TOPIC_PAGE_SIZE = 20
 const INTERNAL_SESSION = /^agent-studio-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u
 
 /** Studio-allocated native identities can be omitted from presentation before their first catalog event. */
@@ -39,6 +40,8 @@ export interface StudioGuardAuditSummary {
   isReview: boolean; reviewAttempt: number; createdAt: number
 }
 export interface StudioQuote { messageId: string; text: string }
+/** 直接上级消息的单行摘录；只用于展示，不改变写入侧的 topicId / replyTo。 */
+export interface StudioReplyPreview { messageId: string; role: StudioMessage['role']; text: string; topicId?: string }
 export interface StudioMessage {
   id: string
   sequence: number
@@ -61,7 +64,26 @@ export interface StudioMessage {
   guardInterceptions?: StudioGuardAuditSummary[]
   receipt?: StudioDeliveryReceiptSummary
   feishuDelivery?: 'pending' | 'sent' | 'unconfirmed'
+  /** 仅时间线读取时填充：话题内消息指向 replyTo ?? topicId 的上级。 */
+  replyPreview?: StudioReplyPreview
+  /** 仅时间线读取时填充：同对话内 replyTo 或 topicId 指向本条的消息数，始终为非负整数。 */
+  directReplyCount?: number
 }
+export interface StudioTopicMessagePreview { id: string; role: StudioMessage['role']; text: string; createdAt: number }
+/** 只收录至少有一条 topicId 追问的主时间线消息；普通一问一答不算话题。 */
+export interface StudioTopicSummary {
+  topicId: string
+  conversationId: string
+  root: StudioTopicMessagePreview
+  latestReply: StudioTopicMessagePreview
+  replyCount: number
+  lastActivityAt: number
+  hasActive?: boolean
+  hasPending?: boolean
+}
+/** 跨设备同步的轻量展示偏好，独立于模型设置的 revision。 */
+export interface StudioUiPreferences { showTopicRepliesInMain: boolean }
+export interface StudioTimelineInput { conversationId: string; topicId?: string; threadRootId?: string; includeTopics?: boolean; before?: number }
 
 export const WORKER_DELEGATE = 'studio_delegate_task'
 export const REGISTER_ARTIFACT = 'studio_register_artifact'
@@ -275,6 +297,7 @@ export interface StudioState {
   feishuMediaDegraded?: boolean
   /** Implicit IDs are self-identifying. This list covers adopted native Sessions without a Studio-allocated ID. */
   hiddenSessionIds?: string[]
+  uiPreferences?: StudioUiPreferences
 }
 
 export const GUARD_PENDING_PREFIX = 'guard-intercept:'
@@ -348,7 +371,9 @@ export interface StudioOperations {
   saveConfiguration: { input: ConfigurationChange; result: ConfigurationReceipt }
   feishuCheck: { input: FeishuCheck; result: FeishuCheckResult }
   settings: { input: StudioSettings; result: StudioSettings }
-  timeline: { input: { conversationId: string; topicId?: string; before?: number }; result: StudioPage<StudioMessage> & { pending?: StudioPending[]; activeMessage?: { id: string; status: 'running' | 'queued' } | null } }
+  uiPreferences: { input: Partial<StudioUiPreferences>; result: StudioUiPreferences }
+  timeline: { input: StudioTimelineInput; result: StudioPage<StudioMessage> & { pending?: StudioPending[]; activeMessage?: { id: string; status: 'running' | 'queued' } | null; topicCount?: number } }
+  topics: { input: { conversationId: string; before?: number }; result: StudioPage<StudioTopicSummary> & { total: number } }
   message: { input: { conversationId: string; id: string }; result: StudioMessage }
   send: { input: StudioSend; result: StudioMessage }
   messageStatus: { input: { conversationId: string; id: string }; result: StudioMessageStatus }

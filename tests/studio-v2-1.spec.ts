@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, type RequestListener } from 'node:http'
 import { devNull, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -12,7 +13,11 @@ import { WorkspaceDispatch } from '../src/managed-worker/workspace-dispatch.ts'
 import { studioDeliveryBody, studioTaskText } from '../src/studio/domain.ts'
 import { formatGuardApprovalTitle, formatGuardInterception, formatReceiptOneLiner, formatSessionRecord, formatUpdateConfirmation,
   parseLegacyReceiptText, summarizeGuardInterceptions } from '../src/studio/presentation.ts'
-import type { StudioCommandCheck, StudioDeliveryReceiptSummary, StudioGuardAuditSummary } from '../src/studio/protocol.ts'
+import type { Context } from '@deepseek-ai/cordis'
+import { registerStudioHttp, type StudioHttpOperations } from '../src/studio/http.ts'
+import { ASSISTANT_CONVERSATION as room, STUDIO_API, STUDIO_HEADER, STUDIO_TOPIC_PAGE_SIZE, type StudioCommandCheck, type StudioDeliveryReceiptSummary,
+  type StudioEvent, type StudioGuardAuditSummary, type StudioPending } from '../src/studio/protocol.ts'
+import { StudioService } from '../src/studio/service.ts'
 import { RELEASE_ASSETS } from '../src/studio/build-info.ts'
 import { verifyRelease } from '../src/studio/self-update-files.ts'
 import { updateRecordView } from '../src/studio/self-update-ledger.ts'
@@ -238,4 +243,150 @@ it('splits only the first legacy separator without rewriting historical messages
   f.restart()
   expect(f.store.studio.message('assistant', old.id)).toMatchObject({ text, receipt: { legacySummary: 'old text\n' } })
   expect(f.sql.prepare('SELECT text FROM agent_studio_message WHERE id=?').get(old.id)?.text).toBe(text)
+})
+
+const feishuScope = 'v211-inbox'
+async function studioHttp() {
+  const f = fixture(), server = createServer(), stop = new AbortController()
+  const peer = { id: 'browser', signal: new AbortController().signal, principal: { kind: 'owner' } }
+  const ctx = { on: () => () => {}, logger: { warn: vi.fn() }, deviceHub: { lookup: () => ({}) }, webServer: {
+    register: ({ handler }: { handler: (...args: [...Parameters<RequestListener>, (typeof peer)?]) => void }) => {
+      const serve: RequestListener = (req, res) => handler(req, res, peer)
+      server.on('request', serve); return () => server.off('request', serve)
+    },
+  } } as unknown as Context
+  const service = new StudioService(ctx, f.store, f.root, { assistant: null, leader: null }, () => false, stop.signal, () => 'online', () => {})
+  vi.spyOn(service.sessions, 'enqueue').mockImplementation(() => {})
+  const close = registerStudioHttp(ctx, () => true, service.operations as StudioHttpOperations, { beginWrite: () => () => {}, health: () => service.health() })
+  await new Promise<void>((done, reject) => server.once('error', reject).listen(0, '127.0.0.1', done))
+  const address = server.address(); if (!address || typeof address === 'string') throw new Error('No loopback port')
+  onTestFinished(async () => { close(); stop.abort(); server.closeAllConnections(); server.close(); await service.sessions.drain() })
+  const call = async (op: string, input: unknown) => {
+    const response = await fetch(`http://127.0.0.1:${address.port}${STUDIO_API}`, { method: 'POST',
+      headers: { [STUDIO_HEADER]: '1', 'content-type': 'application/json' }, body: JSON.stringify({ op, input }) })
+    return { status: response.status, body: await response.json() as Record<string, unknown> }
+  }
+  const studio = f.store.studio, signal = stop.signal
+  const user = (text: string, replyTo?: string) => studio.addUser({ conversationId: room, channel: 'gui', requestId: randomUUID(), text, ...(replyTo && { replyTo }) }).message
+  const ask = (id: string, fields: Partial<StudioPending>) => studio.addPending({ id, conversationId: room, kind: 'question', requester: 'Assistant',
+    title: id, detail: '', options: [], acceptsText: true, mobile: 'topic', state: 'pending', createdAt: Date.now(), ...fields })
+  const ship = (remote: string) => { const item = service.feishu.next(feishuScope)!; service.feishu.finish(item.id, remote); return item }
+  return { ...f, service, api: service.operations, signal, call, studio, user, ask, ship }
+}
+
+it('persists UI preferences beside model settings and broadcasts each saved change', async () => {
+  const f = fixture()
+  expect(f.store.studio.getUiPreferences()).toEqual({ showTopicRepliesInMain: true })
+  expect(f.store.studio.setUiPreferences({})).toEqual({ showTopicRepliesInMain: true })
+  expect(f.store.studio.setUiPreferences({ showTopicRepliesInMain: false })).toEqual({ showTopicRepliesInMain: false })
+  f.restart()
+  expect(f.store.studio.getUiPreferences()).toEqual({ showTopicRepliesInMain: false })
+  expect(f.store.studio.settings({ assistant: null, leader: null }).revision).toBe(0)
+  expect(f.sql.prepare('PRAGMA user_version').get()).toEqual({ user_version: 2 })
+  validateStudioCopy(f.sql)
+
+  const h = await studioHttp(), events: StudioEvent[] = []
+  h.service.subscribe(event => events.push(event))
+  expect((await h.api.state({}, h.signal)).uiPreferences).toEqual({ showTopicRepliesInMain: true })
+  expect(await h.call('uiPreferences', { showTopicRepliesInMain: false })).toEqual({ status: 200, body: { showTopicRepliesInMain: false } })
+  expect(events).toEqual([{ kind: 'update', scope: 'studio' }])
+  expect((await h.call('state', {})).body.uiPreferences).toEqual({ showTopicRepliesInMain: false })
+  for (const input of [{ showTopicRepliesInMain: 'no' }, { showTopicRepliesInMain: null }, { other: true }]) {
+    expect(await h.call('uiPreferences', input)).toMatchObject({ status: 400, body: { code: 'INVALID_INPUT' } })
+  }
+  expect(h.studio.getUiPreferences()).toEqual({ showTopicRepliesInMain: false })
+})
+
+it('bubbles topic replies only on request, counts every reply, and keeps the written coordinates and Feishu threads', async () => {
+  const h = await studioHttp(), { api, signal, studio } = h
+  h.service.feishu.activate(feishuScope, Date.now())
+  const question = await api.send({ conversationId: room, requestId: 'question', text: 'Question' }, signal)
+  h.ship('om_question')
+  const receipt = studio.addReply(question.id, 'Registered'), done = studio.addReply(question.id, 'Delivered')
+  studio.finishMessage(question.id, 'completed')
+  expect(h.ship('om_receipt')).toMatchObject({ parentId: 'om_question', inThread: false })
+  h.ship('om_done')
+  const follow = await api.send({ conversationId: room, requestId: 'follow', text: 'Follow up\non delivery', replyTo: done.id }, signal)
+  const mirrored = h.ship('om_follow')
+  expect(mirrored.parentId).toBe('om_done'); expect(mirrored).not.toHaveProperty('inThread')
+  const answer = studio.addReply(follow.id, 'Topic answer')
+  h.ask('main-question', { messageId: question.id, topicId: question.id })
+  h.ask('topic-question', { messageId: follow.id, topicId: done.id })
+
+  const main = await api.timeline({ conversationId: room }, signal)
+  expect(main.items.map(item => item.text)).toEqual(['Question', 'Registered', 'Delivered'])
+  expect(main.items.map(item => [item.replyCount, item.directReplyCount])).toEqual([[0, 2], [0, 0], [2, 2]])
+  expect(main.items.some(item => item.replyPreview)).toBe(false)
+  expect(main).toMatchObject({ topicCount: 1, activeMessage: null })
+  expect(main.pending?.map(item => item.id)).toEqual(['main-question'])
+  expect(await api.timeline({ conversationId: room, includeTopics: false }, signal)).toEqual(main)
+
+  const all = await api.timeline({ conversationId: room, includeTopics: true }, signal)
+  expect(all.items.map(item => item.id)).toEqual([question.id, receipt.id, done.id, follow.id, answer.id])
+  expect(all.items[3]).toMatchObject({ topicId: done.id, replyTo: done.id, directReplyCount: 1,
+    replyPreview: { messageId: done.id, role: 'assistant', text: 'Delivered' } })
+  expect(all.items[3]!.replyPreview).not.toHaveProperty('topicId')
+  expect(all.items[4]).toMatchObject({ topicId: done.id, replyTo: follow.id, directReplyCount: 0,
+    replyPreview: { messageId: follow.id, role: 'user', text: 'Follow up on delivery', topicId: done.id } })
+  expect(all).toMatchObject({ topicCount: 1, activeMessage: { id: follow.id, status: 'queued' } })
+  expect(all.pending?.map(item => item.id)).toEqual(['main-question', 'topic-question'])
+
+  const topic = await api.timeline({ conversationId: room, topicId: done.id }, signal)
+  expect(topic.items.map(item => item.id)).toEqual([follow.id, answer.id])
+  expect(topic).not.toHaveProperty('topicCount')
+  const thread = await api.timeline({ conversationId: room, threadRootId: done.id }, signal)
+  expect(thread.items.map(item => item.id)).toEqual([follow.id, answer.id])
+  expect(thread).toMatchObject({ activeMessage: { id: follow.id, status: 'queued' } })
+  expect(thread.pending?.map(item => item.id)).toEqual(['topic-question'])
+  const direct = await api.timeline({ conversationId: room, threadRootId: question.id }, signal)
+  expect(direct.items.map(item => item.id)).toEqual([receipt.id, done.id])
+  expect(direct).toMatchObject({ activeMessage: null })
+  expect(direct.pending?.map(item => item.id)).toEqual(['main-question'])
+  expect((await api.timeline({ conversationId: room, threadRootId: follow.id }, signal)).items.map(item => item.id)).toEqual([answer.id])
+
+  expect(await h.call('timeline', { conversationId: room, topicId: done.id, threadRootId: done.id })).toMatchObject({ status: 400, body: { code: 'INVALID_INPUT' } })
+  expect(() => api.timeline({ conversationId: room, topicId: done.id, threadRootId: done.id }, signal)).toThrow(expect.objectContaining({ code: 'INVALID_INPUT', status: 400 }))
+  expect(await h.call('timeline', { conversationId: room, threadRootId: 'missing' })).toMatchObject({ status: 404, body: { code: 'TOPIC_NOT_FOUND' } })
+  expect(await h.call('timeline', { conversationId: room, includeTopics: 'yes' })).toMatchObject({ status: 400, body: { code: 'INVALID_INPUT' } })
+  expect((await h.call('timeline', { conversationId: room, includeTopics: true })).body.items).toHaveLength(5)
+
+  // 读取视图不改写入坐标；话题回复仍在飞书话题内，普通消息读取也不附带展示字段。
+  const reply = h.ship('om_answer')
+  expect(reply.parentId).toBe('om_follow'); expect(reply).not.toHaveProperty('inThread')
+  expect(studio.message(room, answer.id)).toMatchObject({ topicId: done.id, replyTo: follow.id })
+  expect(studio.message(room, done.id)).not.toHaveProperty('directReplyCount')
+  expect(h.sql.prepare('SELECT topic_id, reply_to FROM agent_studio_message WHERE id=?').get(follow.id)).toEqual({ topic_id: done.id, reply_to: done.id })
+})
+
+it('lists only real topics by latest reply, with paging, activity, pending marks and conversation checks', async () => {
+  const h = await studioHttp(), { api, signal, studio, user } = h
+  const old = user(`Old root\n${'x'.repeat(200)}`), extra = Array.from({ length: STUDIO_TOPIC_PAGE_SIZE }, (_, i) => user(`Root ${i}`))
+  const fresh = user('Fresh root'), plain = user('Plain question')
+  studio.addReply(plain.id, 'Plain answer'); studio.addReply(old.id, 'Main answer to old root')
+  for (const [i, root] of extra.entries()) studio.finishMessage(user(`Reply ${i}`, root.id).id, 'completed')
+  const freshReply = user('Fresh follow-up', fresh.id), freshAnswer = studio.addReply(freshReply.id, 'Fresh answer')
+  studio.finishMessage(freshReply.id, 'completed')
+  const oldReply = user('Late follow-up on the old root', old.id)
+  h.ask('fresh-topic-wait', { messageId: freshReply.id, topicId: fresh.id })
+  h.ask('old-main-wait', { messageId: old.id, topicId: old.id })
+
+  const first = await api.topics({ conversationId: room }, signal)
+  expect(first.total).toBe(STUDIO_TOPIC_PAGE_SIZE + 2)
+  expect(first.items).toHaveLength(STUDIO_TOPIC_PAGE_SIZE)
+  expect(first.items.map(item => item.topicId).slice(0, 3)).toEqual([old.id, fresh.id, extra.at(-1)!.id])
+  expect(first.items[0]).toEqual({ topicId: old.id, conversationId: room, replyCount: 1, lastActivityAt: oldReply.createdAt,
+    root: { id: old.id, role: 'user', text: `Old root ${'x'.repeat(111)}`, createdAt: old.createdAt },
+    latestReply: { id: oldReply.id, role: 'user', text: 'Late follow-up on the old root', createdAt: oldReply.createdAt },
+    hasActive: true, hasPending: false })
+  expect(first.items[1]).toMatchObject({ topicId: fresh.id, replyCount: 2, hasActive: false, hasPending: true,
+    latestReply: { id: freshAnswer.id, role: 'assistant', text: 'Fresh answer' } })
+  expect(first.items.map(item => item.topicId)).not.toContain(plain.id)
+  const second = await api.topics({ conversationId: room, before: first.next! }, signal)
+  expect(second).toEqual({ items: [expect.objectContaining({ topicId: extra[1]!.id }), expect.objectContaining({ topicId: extra[0]!.id })],
+    total: STUDIO_TOPIC_PAGE_SIZE + 2 })
+  expect((await api.timeline({ conversationId: room }, signal)).topicCount).toBe(STUDIO_TOPIC_PAGE_SIZE + 2)
+  const project = h.store.projects.create({ name: 'Quiet', objective: 'No topics', leaderSessionId: 'leader' })
+  expect(await h.call('topics', { conversationId: project.id })).toEqual({ status: 200, body: { items: [], total: 0 } })
+  expect(await h.call('topics', { conversationId: 'missing-project' })).toMatchObject({ status: 404, body: { code: 'PROJECT_NOT_FOUND' } })
+  expect(await h.call('topics', { conversationId: room, before: 0 })).toMatchObject({ status: 400, body: { code: 'INVALID_INPUT' } })
 })
